@@ -74,7 +74,7 @@ export interface GrindSettings {
   /** 绩效模式: 积分 = 经验/1万 × exp_per_10k + 收益（金币 + 基础掉落价值）/1万 × income_per_10k. */
   performance?: { enabled: boolean; exp_per_10k: number; income_per_10k: number; cost_per_10k?: number; per_hour?: number; other_per_10k?: number };
   /** 物品排除: item IDs whose loot counts no value / whose use counts no cost (at most 100 each). */
-  exclude_loot?: number[]; exclude_used?: number[];
+  exclude_enabled?: boolean; exclude_loot?: number[]; exclude_used?: number[];
 }
 
 /** The settings change that adds (`exclude`) or takes back `item` in one exclusion list. */

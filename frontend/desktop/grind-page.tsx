@@ -70,8 +70,8 @@ export default function GrindPage({ hidden, theme, lang }: { hidden: boolean; th
     <div className="grind-body">
       {view === 'live' && !run && <BuffStrip live={live ?? null} warn={settings?.buff_warn_seconds ?? 3} />}
       {view === 'live' && <LiveView run={run} live={live ?? null} warn={settings?.buff_warn_seconds ?? 3} rule={pointsRule(settings)}
-        // 物品排除: saved at once; the tracker revalues the whole run and the page polls it within seconds.
-        onExclude={settings ? (kind, item, exclude) => save(exclusionChange(settings, kind, item, exclude)) : undefined} />}
+        // 物品排除 (设置 › 高级, off by default): saved at once; the tracker revalues the whole run and the page polls it within seconds.
+        onExclude={settings?.exclude_enabled ? (kind, item, exclude) => save(exclusionChange(settings, kind, item, exclude)) : undefined} />}
       {view === 'history' && <HistoryView runs={history as any} reload={loadHistory} rule={pointsRule(settings)} />}
       {(view === 'board' || view === 'all') && <SitePage key={view} page={view === 'board' ? 'grind_board' : 'grind_all'} theme={theme} lang={lang} />}
       {view === 'settings' && settings && state && <SettingsView state={state} settings={settings} save={save} refresh={load} />}

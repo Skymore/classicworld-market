@@ -135,6 +135,12 @@ class SettingsSyncTest(unittest.TestCase):
             from grind_settings_sync import valid
             self.assertFalse(valid('exclude_used', too_many['exclude_used']))
             self.assertTrue(valid('exclude_used', list(range(1, 101))))
+            # The 高级 switch is shared too, and only as a bool.
+            pc.save_settings(dict(exclude_enabled=True))
+            pc.shared.step()
+            self.assertIs(account.value['exclude_enabled'], True)
+            self.assertTrue(valid('exclude_enabled', False))
+            self.assertFalse(valid('exclude_enabled', 1))
 
     def test_flat_paths(self):
         self.assertEqual(flat(dict(overlay=dict(fields=['time'], x=1), hotkeys=dict(end='F9'), hp_warn=True)),

@@ -40,3 +40,6 @@
 .grind-exclusions li button{display:inline-flex;padding:2px;border:0;border-radius:50%;background:none;color:var(--ink-3);cursor:pointer}
 .grind-exclusions li button:hover{background:var(--rule);color:var(--ink)}
 .grind-exclusions small{color:var(--ink-3);text-align:right}
+.grind-advanced>summary{cursor:pointer;list-style:none}.grind-advanced>summary::-webkit-details-marker{display:none}
+.grind-advanced>summary::after{content:"▸";margin-left:auto;padding-right:8px;color:var(--ink-3)}.grind-advanced[open]>summary::after{content:"▾"}
+.grind-settings .grind-advanced:not([open]){padding-bottom:0;gap:0}.grind-advanced:not([open])>summary{border-bottom:0}

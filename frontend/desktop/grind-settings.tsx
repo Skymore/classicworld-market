@@ -199,8 +199,6 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
         options={[['typical', '成交中位', 'Median sale'], ['npc', 'NPC 回收价', 'NPC buy-back'], ['none', '不计', 'Ignore']] as const} />
       <NumberField label={tr('高价掉落提醒', 'Highlight loot worth')} unit={tr('金币', 'mesos')} value={settings.notable_value} min={0} max={10_000_000_000} step={10000} onChange={v => save({ notable_value: v })} />
       <Check label={tr('刷图时花掉的金币计入支出', 'Count mesos spent while grinding')} checked={settings.count_mesos_spent} onChange={v => save({ count_mesos_spent: v })} />
-      <ExclusionList label={tr('掉落不计价', 'Loot not valued')} kind="loot" settings={settings} names={knownNames(state?.live)} save={save} />
-      <ExclusionList label={tr('消耗不计价', 'Consumables not costed')} kind="used" settings={settings} names={knownNames(state?.live)} save={save} />
     </section>
     <PerformanceSettings settings={settings} save={save} />
     <section className="well"><div className="well-h"><h3>{tr('自动记录', 'Automatic recording')}</h3></div>
@@ -210,6 +208,15 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
       <NumberField label={tr('暂停后结束本次', 'End when paused for')} unit={tr('秒', 's')} value={settings.end_after_seconds} min={60} max={7200} onChange={v => save({ end_after_seconds: v })} />
       <NumberField label={tr('换图后单独成记录至少', 'New record per map after')} unit={tr('秒', 's')} value={settings.min_record_seconds ?? 60} min={0} max={3600} onChange={v => save({ min_record_seconds: v })} />
     </section>
+    <details className="well grind-advanced">
+      <summary className="well-h"><h3>{tr('高级', 'Advanced')}</h3></summary>
+      <Check label={tr('物品排除：指定物品不计入收益或成本', 'Item exclusion: leave chosen items out of profit or cost')}
+        checked={settings.exclude_enabled === true} onChange={v => save({ exclude_enabled: v })} />
+      {settings.exclude_enabled === true && <>
+        <ExclusionList label={tr('掉落不计价', 'Loot not valued')} kind="loot" settings={settings} names={knownNames(state?.live)} save={save} />
+        <ExclusionList label={tr('消耗不计价', 'Consumables not costed')} kind="used" settings={settings} names={knownNames(state?.live)} save={save} />
+      </>}
+    </details>
     {state && !site && <section className="well"><div className="well-h"><h3>{tr('协议标定', 'Calibration')}</h3>
       <button className="text-link" disabled={state.calibrating} onClick={() => grind('calibrate').then(refresh)}><RefreshCw size={14} />{state.calibrating ? tr('标定中…', 'Calibrating…') : tr('立即标定', 'Calibrate now')}</button></div>
       {calibration.map(row => <div className="grind-cal" key={row.label}><span>{row.label}</span><b className={row.state === '已确认' ? 'ok' : ''}>{row.state}</b></div>)}

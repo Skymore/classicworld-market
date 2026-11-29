@@ -1,6 +1,7 @@
-// 刷图 物品排除（GRIND_ITEM_EXCLUSION.md）in the client: the eye button on a loot or consumable row
-// adds the item to exclude_loot / exclude_used through api.grind('settings', …); the row then shows
-// 不计入 and goes last; 设置 › 估价 lists the item and its × button takes it out again.
+// 刷图 物品排除（GRIND_ITEM_EXCLUSION.md）in the client. Off by default: no eye buttons until
+// 设置 › 高级 turns it on (exclude_enabled). Then the eye button on a loot or consumable row adds
+// the item to exclude_loot / exclude_used through api.grind('settings', …); the row shows 不计入 and
+// goes last; 高级 lists the item and its × button takes it out again.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -37,7 +38,7 @@ const run = {
   ],
   item_names: { 2000002: '白色药水' },
 };
-const settings = { buff_warn_seconds: 10, buff_sound: false, hotkeys: {}, exclude_loot: [], exclude_used: [],
+const settings = { buff_warn_seconds: 10, buff_sound: false, hotkeys: {}, exclude_enabled: false, exclude_loot: [], exclude_used: [],
   overlay: { enabled: false, layout: 'standard', theme: 'dark', opacity: .92, scale: 1, fields: ['time'] } };
 
 try {
@@ -47,7 +48,8 @@ try {
     window.saved = [];
     // What grind_tracker.summarize() reports for the lists in settings: excluded rows at 0, flagged, last.
     const summary = () => {
-      const r = structuredClone(run), out = new Set(settings.exclude_loot), used = new Set(settings.exclude_used);
+      const on = settings.exclude_enabled === true, r = structuredClone(run);
+      const out = new Set(on ? settings.exclude_loot : []), used = new Set(on ? settings.exclude_used : []);
       r.loot = r.loot.map(row => out.has(row.item_id) ? { ...row, value: 0, unit: 0, priced: false, excluded: true } : row);
       r.consumables = r.consumables.map(row => used.has(row.item_id) ? { ...row, cost: 0, excluded: true } : row);
       r.excluded = { loot: [...out], used: [...used] };
@@ -73,14 +75,29 @@ try {
   await page.getByRole('button', { name: '刷图', exact: true }).click();
   const loot = page.locator('section.well', { has: page.getByRole('heading', { name: '本次战利品' }) });
   const used = page.locator('section.well', { has: page.getByRole('heading', { name: '消耗品' }) });
+  const tabs = page.getByRole('navigation', { name: '刷图' });
   await loot.getByText('白色药水').waitFor();
   assert.deepEqual(await loot.locator('.grind-row:not(.grind-mesos) .t b').allInnerTexts(), ['白色药水', '皮革'], 'by value before excluding');
   assert.equal(await loot.getByText('不计入', { exact: true }).count(), 0);
+  assert.equal(await page.locator('.grind-exclude').count(), 0, 'off by default: no eye buttons');
+
+  // 设置 › 高级 is folded; its switch turns 物品排除 on (the lists only show while it is on).
+  await tabs.getByRole('button', { name: '设置' }).click();
+  const advanced = page.locator('details.grind-advanced');
+  await advanced.waitFor();
+  assert.equal(await advanced.evaluate(e => e.open), false, '高级 starts folded');
+  assert.equal(await page.locator('.grind-exclusions').count(), 0);
+  await advanced.locator('summary').click();
+  await advanced.getByLabel('物品排除：指定物品不计入收益或成本').check();
+  assert.deepEqual(await page.evaluate(() => window.saved), [{ exclude_enabled: true }]);
+  await page.locator('.grind-exclusions').first().waitFor();
+  await tabs.getByRole('button', { name: '实时' }).click();
+  await loot.getByText('白色药水').waitFor();
 
   // Leave the self-made potions out of the loot value: saved as exclude_loot, row shows 不计入 and goes last.
   await loot.locator('.grind-row', { hasText: '白色药水' }).getByRole('button', { name: '掉落不计价：不计入收益' }).click();
   await loot.getByText('不计入', { exact: true }).waitFor();
-  assert.deepEqual(await page.evaluate(() => window.saved), [{ exclude_loot: [2000002] }]);
+  assert.deepEqual(await page.evaluate(() => window.saved.at(-1)), { exclude_loot: [2000002] });
   assert.deepEqual(await loot.locator('.grind-row:not(.grind-mesos) .t b').allInnerTexts(), ['皮革', '白色药水'], 'an excluded row goes last');
   const back = loot.locator('.grind-row', { hasText: '白色药水' });
   assert.match(await back.getAttribute('class'), /\bexcluded\b/);
@@ -93,8 +110,9 @@ try {
   assert.deepEqual(await page.evaluate(() => window.saved.at(-1)), { exclude_used: [2000002] });
   assert.deepEqual(await used.locator('.grind-row .t b').allInnerTexts(), ['速度药丸', '白色药水']);
 
-  // 设置 › 估价 lists both, named from the run; × takes the loot one out again.
-  await page.getByRole('navigation', { name: '刷图' }).getByRole('button', { name: '设置' }).click();
+  // 设置 › 高级 lists both, named from the run; × takes the loot one out again.
+  await tabs.getByRole('button', { name: '设置' }).click();
+  if (!await advanced.evaluate(e => e.open)) await advanced.locator('summary').click();
   const lists = page.locator('.grind-exclusions');
   await lists.first().getByText('白色药水').waitFor();
   assert.equal(await lists.count(), 2);
@@ -104,9 +122,19 @@ try {
   await lists.nth(0).getByText('没有。', { exact: false }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.saved.at(-1)), { exclude_loot: [] });
   assert.match(await lists.nth(1).innerText(), /白色药水/, 'the consumable list keeps its item');
+
+  // Off again: the eye buttons go and the kept list no longer applies.
+  await advanced.getByLabel('物品排除：指定物品不计入收益或成本').uncheck();
+  assert.deepEqual(await page.evaluate(() => window.saved.at(-1)), { exclude_enabled: false });
+  assert.equal(await page.locator('.grind-exclusions').count(), 0);
+  await tabs.getByRole('button', { name: '实时' }).click();
+  await used.getByText('白色药水').waitFor();
+  assert.equal(await page.locator('.grind-exclude').count(), 0);
+  // The next poll brings the run revalued without the kept list.
+  await used.getByText('不计入', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   assert.deepEqual(errors, []);
-  console.log('grind exclusion: eye buttons save both lists, excluded rows show 不计入 and go last, settings list removes');
+  console.log('grind exclusion: off by default, 高级 switch shows the eye buttons, both lists saved, 不计入 rows go last, × removes, off again stops applying');
 } finally {
   await browser.close();
   server.close();

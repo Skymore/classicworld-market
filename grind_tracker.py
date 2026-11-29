@@ -32,9 +32,10 @@ import grind_pets
 
 DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, end_after_seconds=600,
                 start_events=3, start_window=60, price_basis='typical', notable_value=500000,
-                # 物品排除: item IDs whose loot is worth nothing / whose use costs nothing in the
-                # run's money (kept in the lists, shown as 不计入). See EXCLUDE_LIMIT.
-                exclude_loot=[], exclude_used=[],
+                # 物品排除 (设置 › 高级, off by default): item IDs whose loot is worth nothing / whose
+                # use costs nothing in the run's money (kept in the lists, shown as 不计入). While
+                # off the lists are kept but not applied. See EXCLUDE_LIMIT.
+                exclude_enabled=False, exclude_loot=[], exclude_used=[],
                 count_mesos_spent=True, min_upload_seconds=300, min_record_seconds=60, buff_warn_seconds=3, buff_warn_version=2, buff_sound=True, hp_warn=True, auto_buff=False, auto_potion=False,
                 hotkeys=dict(overlay='Ctrl+Alt+O', pause='Ctrl+Alt+P', end='Ctrl+Alt+E'),
                 overlay=dict(enabled=True, layout='slim', theme='dark', opacity=0.92, scale=1.0,
@@ -1571,11 +1572,18 @@ class Tracker:
         """The items left out of `run`'s money: the lists it ended with, else the settings'."""
         if run.excluded is not None:
             return Exclusions.of(run.excluded.get('loot'), run.excluded.get('used'))
+        return self.current_exclusions()
+
+    def current_exclusions(self):
+        """The settings' lists while 物品排除 is on, else nothing."""
+        if self.settings.get('exclude_enabled') is not True:
+            return NO_EXCLUSIONS
         return Exclusions.of(self.settings['exclude_loot'], self.settings['exclude_used'])
 
     def snapshot(self, run):
-        """The lists an ending run keeps for good (history is never revalued by later changes)."""
-        return Exclusions.of(self.settings['exclude_loot'], self.settings['exclude_used']).to_json()
+        """The lists an ending run keeps for good (history is never revalued by later changes);
+        empty when it ends with 物品排除 off."""
+        return self.current_exclusions().to_json()
 
     def value(self, run, excluded=None):
         """`excluded`: the Exclusions to apply, `NO_EXCLUSIONS` for the full amounts (the

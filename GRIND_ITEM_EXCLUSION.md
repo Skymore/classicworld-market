@@ -28,12 +28,13 @@
 
 | 编号 | 需求 |
 | --- | --- |
+| FR-0 | 物品排除默认关，在设置页默认折叠的「高级」区里用开关 `exclude_enabled` 打开（同事 review 意见：普通用户界面不变）。关着时实时页不显示眼睛按钮，两个列表保留但不生效（按完整金额）；打开后同样的列表立即生效。开关跟账号同步。 |
 | FR-1 | 设置里有两个独立列表：掉落不计价（`exclude_loot`）、消耗不计价（`exclude_used`），按物品 ID，各最多 **100** 件。同一件物品可以只在一边，也可以两边都在。 |
 | FR-2 | 掉落不计价的物品按 0 计入掉落价值、净收益、每小时净收益、收益曲线、分段统计和绩效积分；不触发高价掉落提醒。 |
 | FR-3 | 消耗不计价的物品按 0 计入消耗成本、净收益和收益曲线；剩余数量和可用时间照常。 |
 | FR-4 | 被排除的物品照样显示在清单里：数量不变，金额位置显示「不计入」，排在计价物品后面。 |
 | FR-5 | 客户端实时页的掉落和消耗清单里，每行可以一键切换「不计入 / 计入」。装备按物品 ID 整类排除。 |
-| FR-6 | 设置页「估价」分组列出两个列表的物品（图标 + 名称），可以逐个移除；网站的刷图设置页同样可以移除。按名称搜索添加放到以后。 |
+| FR-6 | 开关打开后，设置页「高级」区在开关下面列出两个列表的物品（图标 + 名称），可以逐个移除；网站的刷图设置页同样可以移除。按名称搜索添加放到以后。 |
 | FR-7 | 改动立即生效：当前这一场整场按新列表重算（包括改动前拿到的），最多 5 秒内更新。 |
 | FR-8 | 两个列表跟账号同步（`grind_settings_sync`）。 |
 | FR-9 | 每一场结束时把当时生效的两个列表记在这一场的记录里；之后再改列表，已结束的记录不重算。 |
@@ -57,7 +58,8 @@
 - AC-8 账号同步双向生效，非法值被拒绝。
 - AC-9 结束的记录带 `excluded`；之后改列表金额不变；重建和重价也用记录里的列表。
 - AC-10 `queue_upload` 的分段是完整金额。
-- AC-11 前端类型检查通过；实时页切换后几秒内数字更新；`web/tests/grind-exclusion.e2e.mjs` 通过（眼睛按钮写入两个列表、被排除的行显示「不计入」并排在最后、设置页可移除）。
+- AC-11 前端类型检查通过；实时页切换后几秒内数字更新；`web/tests/grind-exclusion.e2e.mjs` 通过（默认没有眼睛按钮；「高级」默认折叠，打开开关后出现眼睛按钮；眼睛按钮写入两个列表、被排除的行显示「不计入」并排在最后、设置页可移除；关掉开关后列表不再生效）。
+- AC-12 `exclude_enabled` 默认 `False`；关着时列表保留但金额与没有列表时相同、行上没有 `excluded`；关着时结束的一场快照为空列表；打开后同样的列表立即生效。
 
 ### 已确认的决定
 
@@ -85,7 +87,7 @@
 
 ### 设置与数据模型
 
-- `grind_tracker.DEFAULTS` 加 `exclude_loot=[]`、`exclude_used=[]`；`EXCLUDE_LIMIT = 100`。
+- `grind_tracker.DEFAULTS` 加 `exclude_enabled=False`、`exclude_loot=[]`、`exclude_used=[]`；`EXCLUDE_LIMIT = 100`。`Tracker.current_exclusions()`：开关打开时取设置里的两个列表，否则 `NO_EXCLUSIONS`；`exclusions()`（进行中）和 `snapshot()`（结束时）都经过它。
 - `exclusion_ids(value)`：只保留 `1 <= id <= 9_999_999` 的整数（bool 不算），去重、排序、截到 100 项。`load_settings` 和 `GrindService.save_settings` 都用它清洗。
 - `Exclusions(loot: frozenset, used: frozenset)`，`NO_EXCLUSIONS` 为空。
 - `Run.excluded`：`None` 表示还在进行、跟随设置；结束后为 `{'loot': [...], 'used': [...]}`。随 `to_json` / `from_json` 保存（`current.json`、更新交接）。
@@ -123,7 +125,7 @@
 | `frontend/desktop/grind.ts` | 类型加可选字段；`exclusionChange()` 生成加入 / 移出某一项后的新列表 |
 | `frontend/desktop/grind-live.tsx` | `LiveView` 可选的 `onExclude`：传了才在行尾显示眼睛按钮（客户端）；不传（网站实时页、分享页）只显示「不计入」 |
 | `frontend/desktop/grind-page.tsx` | 传 `onExclude`，用已有的 `save()` 保存；页面每秒轮询，tracker 最多 5 秒内发布新数字 |
-| `frontend/desktop/grind-settings.tsx` | 「估价」分组里两组物品标签，点 × 移除；名称取当前和最近记录的 `item_names`，没有就显示 `#ID` |
+| `frontend/desktop/grind-settings.tsx` | 新增默认折叠的「高级」区（`details.grind-advanced`）：开关「物品排除」；打开后下面两组物品标签，点 × 移除；名称取当前和最近记录的 `item_names`，没有就显示 `#ID` |
 | `frontend/src/components/grind-run.tsx` | 历史 / 网站记录详情里被排除的行显示「不计入」并排在最后 |
 | `frontend/desktop/overlay-card.tsx` | 悬浮窗的拾取行显示「不计入」 |
 | `style.css`、`grind-settings.css`、`grind-live.css`、`scripts/live-css.py` | 样式；`excluded` 加入网站样式的类名清单 |
@@ -158,4 +160,5 @@
 - [x] T13 文档：`GRIND_TRACKER.md`、本文件
 - [x] T14 验证：相关 Python 单元测试；`tsc` 检查 site 和 desktop；新增 `grind-exclusion.e2e.mjs`；回归 `grind-combat`、`grind-history`、`grind-settings`、`mobile-viewport` e2e 和 `web/tests/*.test.mjs`
 - [x] T15 构建产物：在 Windows 上 `pnpm build` 与 `vite build -c vite.desktop.config.ts`，`desktop_ui/`、`web/react/` 随分支提交（AGENTS.md 第 16 条）
-- [ ] T16 CR：同事 review 后合并
+- [x] T16 review 意见：放进设置「高级」，加开关默认关（FR-0，AC-12）
+- [ ] T17 CR：同事 review 后合并

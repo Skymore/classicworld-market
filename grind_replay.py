@@ -154,7 +154,7 @@ def replay_once(folder, version, stop=None, force=False, fetch=None):
     try:
         settings = load_settings(data / 'settings.json')
         # No exclusions while rebuilding: each record takes its saved lists (ReplayTracker.snapshot).
-        settings.update(enabled=True, record_frames=False, upload=False, exclude_loot=[], exclude_used=[])
+        settings.update(enabled=True, record_frames=False, upload=False, exclude_enabled=False, exclude_loot=[], exclude_used=[])
         prices = Prices(data / 'prices.json', fetch)
         # Rebuilt history uses today's prices: fetch them first rather than
         # pricing with a cache an older client filled.

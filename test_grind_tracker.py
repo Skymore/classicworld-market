@@ -327,10 +327,10 @@ class TrackerTest(unittest.TestCase):
 
 
     # ----- 物品排除（不计价）: GRIND_ITEM_EXCLUSION.md -----------------------
-    def exclude(self, loot=(), used=()):
+    def exclude(self, loot=(), used=(), enabled=True):
         path = self.folder / 'grind' / 'settings.json'
         saved = json.loads(path.read_text(encoding='utf-8'))
-        saved.update(exclude_loot=list(loot), exclude_used=list(used))
+        saved.update(exclude_enabled=enabled, exclude_loot=list(loot), exclude_used=list(used))
         path.write_text(json.dumps(saved), encoding='utf-8')
         self.tracker.reload(force=True)
 
@@ -413,6 +413,28 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(settings['notable_value'], 123)               # the rest still loads
         path.write_text(json.dumps(dict(exclude_used=list(range(1, 300)))), encoding='utf-8')
         self.assertEqual(len(load_settings(path)['exclude_used']), EXCLUDE_LIMIT)
+
+    def test_the_lists_apply_only_while_the_switch_is_on(self):        # AC-12
+        from grind_tracker import load_settings
+        self.assertIs(load_settings(self.folder / 'missing.json')['exclude_enabled'], False)   # off by default
+        full = self.grind_with_loot_and_potions()
+        self.exclude(loot=[4000019], used=[2000000], enabled=False)       # lists kept, switch off
+        summary = self.summary()
+        self.assertEqual((summary['item_value'], summary['consume_cost']), (full['item_value'], full['consume_cost']))
+        self.assertFalse(any(row['excluded'] for row in summary['loot'] + summary['consumables']))
+        self.assertEqual(summary['excluded'], dict(loot=[], used=[]))
+        self.exclude(loot=[4000019], used=[2000000], enabled=True)        # on: the same lists apply
+        summary = self.summary()
+        self.assertEqual(summary['item_value'], full['item_value'] - 5 * 12)
+        self.assertEqual(summary['consume_cost'], 0)
+        self.exclude(loot=[4000019], used=[2000000], enabled=False)       # a run ending while off keeps nothing
+        run = self.current()
+        self.send(portal(100000000), 1)
+        self.clock.t += 700
+        self.tracker.tick()
+        self.assertEqual(run.excluded, dict(loot=[], used=[]))
+        saved, = self.history()
+        self.assertEqual(saved['item_value'], full['item_value'])
 
     def test_an_ended_run_keeps_the_lists_it_ended_with(self):         # AC-9
         from grind_tracker import Run
