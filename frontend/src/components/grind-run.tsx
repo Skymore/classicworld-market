@@ -43,9 +43,10 @@ export interface GrindRun {
   hp_drops?: number;
   deaths?: number;
   /** Equipment rows keep the piece's own stats (grind_tracker.record_loot). */
-  loot?: { item_id: number; name: string | null; quantity: number; value: number; stats?: Stat[] | null; remaining_upgrades?: number | null }[];
+  /** `excluded`: left out of the money by 物品排除 (value 0); the record keeps the lists it ended with. */
+  loot?: { item_id: number; name: string | null; quantity: number; value: number; stats?: Stat[] | null; remaining_upgrades?: number | null; excluded?: boolean }[];
   drops?: { item_id: number; name: string | null; quantity: number; value?: number; stats?: Stat[] | null; remaining_upgrades?: number | null }[];
-  consumables?: { item_id: number; name: string | null; used: number; cost?: number }[];
+  consumables?: { item_id: number; name: string | null; used: number; cost?: number; excluded?: boolean }[];
   /** Valuable drops for the player or the party, whoever picked them up. */
   finds?: { t: number; item_id: number; name: string | null; value?: number | null; by?: "me" | "party" | null; by_name?: string | null; piece?: { stats?: Stat[] | null; remaining_upgrades?: number | null } }[];
   mobs?: { mob_id: number; name: string; kills: number; attack_distribution?: { attacks: number; kills: number }[] }[];
@@ -250,9 +251,12 @@ export function RunDetail({ run, t, english = false, comparison, actions, profit
   const name = run.character?.name || (run.job_name ? t(`一位${run.job_name}`, `A ${run.job_name}`) : t("冒险家", "Adventurer"));
   const levels = run.level_start && run.level && run.level_start !== run.level ? `${run.level_start}→${run.level}` : String(run.level ?? run.character?.level ?? "—");
   // Biggest amounts first in both lists (the data keeps loot newest first for the overlay).
-  const loot = [...(run.loot?.length ? run.loot : run.drops || [])].sort((a, b) => ((b as { value?: number }).value ?? 0) - ((a as { value?: number }).value ?? 0));
+  // Rows left out by 物品排除 come after every counted one.
+  const left = (row: object) => Number(!!(row as { excluded?: boolean }).excluded);
+  const loot = [...(run.loot?.length ? run.loot : run.drops || [])].sort((a, b) => left(a) - left(b) || ((b as { value?: number }).value ?? 0) - ((a as { value?: number }).value ?? 0));
   // A potion counted with no use (bought or moved back) is not a cost.
-  const used = (run.consumables || []).filter((row) => row.used > 0).sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || b.used - a.used);
+  const used = (run.consumables || []).filter((row) => row.used > 0).sort((a, b) => left(a) - left(b) || (b.cost ?? 0) - (a.cost ?? 0) || b.used - a.used);
+  const notCounted = t("不计入", "Not counted");
   const lootTotal = (run.mesos || 0) + (run.item_value || 0);
   const costTotal = (run.consume_cost || 0) + (run.mesos_spent || 0);
   const segments = run.segments || [];
@@ -308,7 +312,7 @@ export function RunDetail({ run, t, english = false, comparison, actions, profit
           <Rows rows={loot} limit={12} render={(row, i) => (
             <EntityRow key={i} kind="item" id={row.item_id} name={row.name} piece={pieceOf(row)}
               note={row.stats?.length ? statText(row.stats, t) : `×${b(row.quantity)}`}
-              value={profit && "value" in row && row.value ? s(row.value) : null} />
+              value={profit && left(row) ? notCounted : profit && "value" in row && row.value ? s(row.value) : null} />
           )} />
           {loot.length > 12 && <p className="gr-more">{t(`还有 ${loot.length - 12} 种`, `${loot.length - 12} more`)}</p>}
           {!loot.length && <p className="gr-more">{t("没有拾取。", "Nothing picked up.")}</p>}
@@ -328,7 +332,7 @@ export function RunDetail({ run, t, english = false, comparison, actions, profit
             <h3>{t("消耗", "Used")}<b className="money">{s(-costTotal)}</b></h3>
             <Rows rows={used} limit={12} render={(row, i) => (
               <EntityRow key={i} kind="item" id={row.item_id} name={row.name} note={`×${b(row.used)}`}
-                value={row.cost ? s(-row.cost) : null} />
+                value={row.excluded ? notCounted : row.cost ? s(-row.cost) : null} />
             )} />
             {(run.mesos_spent || 0) > 0 && <div className="drow"><span className="eicon"><span className="coin" aria-hidden="true" /></span><span className="t"><b>{t("技能花费金币", "Mesos spent")}</b></span><span className="r">{s(-(run.mesos_spent || 0))}</span></div>}
             {!used.length && !run.mesos_spent && <p className="gr-more">{t("没有消耗。", "Nothing used.")}</p>}

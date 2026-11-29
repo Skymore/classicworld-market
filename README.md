@@ -133,6 +133,7 @@ python -m unittest test_scanner_recovery test_scanner_desktop test_unified_clien
 - [PRICE_TRENDS.md](PRICE_TRENDS.md)：价格走势口径
 - [PLAYER_PRESENCE.md](PLAYER_PRESENCE.md)：玩家离场与报价失效
 - [GRIND_TRACKER.md](GRIND_TRACKER.md)：刷图记录、悬浮窗、协议标定与地图实测
+- [GRIND_ITEM_EXCLUSION.md](GRIND_ITEM_EXCLUSION.md)：刷图收益的物品排除（不计价）规格：需求、设计、任务
 
 **采集、扫描与扫货**
 

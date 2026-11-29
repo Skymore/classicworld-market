@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from grind_tracker import DEFAULTS, NESTED, load_settings, write_json
+from grind_tracker import DEFAULTS, NESTED, exclusion_ids, load_settings, write_json
 
 CALIBRATE_EVERY = 300
 CALIBRATE_BYTES = 96 * 1024 * 1024
@@ -145,6 +145,8 @@ class GrindService:
             for key, value in changes.items():
                 if key in NESTED and isinstance(value, dict):
                     current[key].update({k: v for k, v in value.items() if k in DEFAULTS[key]})
+                elif key in ('exclude_loot', 'exclude_used'):
+                    current[key] = exclusion_ids(value)   # 物品排除: item IDs only, never trusted as sent
                 elif key in DEFAULTS and key not in NESTED:
                     current[key] = value
             if not write_json(self.data / 'settings.json', current):

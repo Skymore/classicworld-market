@@ -32,6 +32,9 @@ import grind_pets
 
 DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, end_after_seconds=600,
                 start_events=3, start_window=60, price_basis='typical', notable_value=500000,
+                # 物品排除: item IDs whose loot is worth nothing / whose use costs nothing in the
+                # run's money (kept in the lists, shown as 不计入). See EXCLUDE_LIMIT.
+                exclude_loot=[], exclude_used=[],
                 count_mesos_spent=True, min_upload_seconds=300, min_record_seconds=60, buff_warn_seconds=3, buff_warn_version=2, buff_sound=True, hp_warn=True, auto_buff=False, auto_potion=False,
                 hotkeys=dict(overlay='Ctrl+Alt+O', pause='Ctrl+Alt+P', end='Ctrl+Alt+E'),
                 overlay=dict(enabled=True, layout='slim', theme='dark', opacity=0.92, scale=1.0,
@@ -56,6 +59,31 @@ HISTORY_LIMIT = 500
 # A buff kept on over half the time on a map in the last three days stays on screen there.
 PIN_DAYS, PIN_SHARE, PIN_MIN_SECONDS = 3, 0.5, 600
 ITEM_MATCH_SECONDS = 2
+# Items per exclusion list. The account keeps the shared grind settings in at most 8,192
+# bytes (market-web accounts.rs valid_grind_settings); 2 x 100 item IDs is about 1.6 KB.
+EXCLUDE_LIMIT = 100
+EXCLUDED_LABEL = '不计入'
+
+
+class Exclusions(collections.namedtuple('Exclusions', 'loot used')):
+    """Item IDs left out of a run's money: loot worth nothing, consumables costing nothing."""
+    @classmethod
+    def of(cls, loot, used):
+        return cls(frozenset(exclusion_ids(loot)), frozenset(exclusion_ids(used)))
+
+    def to_json(self):
+        return dict(loot=sorted(self.loot), used=sorted(self.used))
+
+
+def exclusion_ids(value):
+    """A saved or sent exclusion list as sorted, distinct item IDs; anything else is dropped."""
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return []
+    ids = {v for v in value if type(v) is int and 1 <= v <= 9_999_999}
+    return sorted(ids)[:EXCLUDE_LIMIT]
+
+
+NO_EXCLUSIONS = Exclusions(frozenset(), frozenset())
 
 
 def basic_drop(item):
@@ -84,6 +112,8 @@ def load_settings(path):
         # settings saved before then once. Item buffs are said 3 s after (overlay).
         if not isinstance(saved, dict) or saved.get('buff_warn_version', 1) < 2:
             settings['buff_warn_seconds'] = DEFAULTS['buff_warn_seconds']
+    for key in ('exclude_loot', 'exclude_used'):
+        settings[key] = exclusion_ids(settings[key])
     return settings
 
 
@@ -260,6 +290,7 @@ class Run:
         self.casts = collections.Counter()     # skill ID -> casts
         self.combat = combat.Meter()
         self.kill_attacks = {}  # mob -> attack count -> observed solo kills
+        self.excluded = None    # None while open (the settings apply); the lists it ended with
         self.gaps = 0
         self.level_start = character.get('level')
         self.kills_by_exp = None   # last known: kills counted from experience, not kill messages
@@ -363,7 +394,7 @@ class Run:
                                                                    self.bags_seen[3], None],
                     exp_seen=None if self.exp_seen is None else self.exp_seen[:3] + [None],
                     exp_bridged=self.exp_bridged, ended_at=self.ended_at, chain=self.chain,
-                    chain_started=self.chain_started, previous_id=self.previous_id)
+                    chain_started=self.chain_started, previous_id=self.previous_id, excluded=self.excluded)
 
     @classmethod
     def from_json(cls, data):
@@ -389,6 +420,9 @@ class Run:
         if exp_seen and len(exp_seen) >= 3:
             run.exp_seen = [exp_seen[0], exp_seen[1], exp_seen[2], None]   # another process: never the same connection
         run.exp_bridged = data.get('exp_bridged') or 0
+        excluded = data.get('excluded')
+        if isinstance(excluded, dict):
+            run.excluded = Exclusions.of(excluded.get('loot'), excluded.get('used')).to_json()
         return run
 
 
@@ -1518,6 +1552,8 @@ class Tracker:
                 run = before.absorb(run)   # too short to stand alone: back into the record before
             else:
                 self.release(before)
+        # The record keeps the exclusion lists it ended with; later changes never revalue it.
+        run.excluded = self.snapshot(run)
         summary = self.summarize(run, run.ended_at)
         self.finished = [s for s in self.finished if s['id'] != run.id]
         self.finished.insert(0, summary)
@@ -1531,7 +1567,21 @@ class Tracker:
         self.dirty = True
 
     # ----- valuation and summaries --------------------------------------
-    def value(self, run):
+    def exclusions(self, run):
+        """The items left out of `run`'s money: the lists it ended with, else the settings'."""
+        if run.excluded is not None:
+            return Exclusions.of(run.excluded.get('loot'), run.excluded.get('used'))
+        return Exclusions.of(self.settings['exclude_loot'], self.settings['exclude_used'])
+
+    def snapshot(self, run):
+        """The lists an ending run keeps for good (history is never revalued by later changes)."""
+        return Exclusions.of(self.settings['exclude_loot'], self.settings['exclude_used']).to_json()
+
+    def value(self, run, excluded=None):
+        """`excluded`: the Exclusions to apply, `NO_EXCLUSIONS` for the full amounts (the
+        anonymous map statistics); by default the run's own (`exclusions`). The ledger is never
+        changed, so taking an item back restores its amounts."""
+        excluded = self.exclusions(run) if excluded is None else excluded
         # Items already in the ledger are asked again once their price is stale.
         self.prices.want({e['item_id'] for e in run.ledger if e['kind'] in ('loot', 'used')})
         basis = self.settings['price_basis']
@@ -1547,7 +1597,9 @@ class Tracker:
             if kind == 'spent':
                 spent += entry['mesos']
                 continue
-            if kind == 'loot':
+            if entry['item_id'] in (excluded.loot if kind == 'loot' else excluded.used):
+                unit, label = 0, EXCLUDED_LABEL
+            elif kind == 'loot':
                 unit, label = self.prices.loot(entry['item_id'], entry.get('piece'), basis)
             else:
                 unit, label = self.prices.consumable(entry['item_id'])
@@ -1568,7 +1620,8 @@ class Tracker:
         hours = active / 3600 if active > 0 else None
         exp = sum(s.exp for s in run.segments) - run.exp_lost
         kills = sum(s.kills for s in run.segments)
-        money, rows = self.value(run)
+        excluded = self.exclusions(run)
+        money, rows = self.value(run, excluded)
         facts = character.facts() if character else run.character
         level = facts.get('level')
         need = exp_to_next(level)
@@ -1601,8 +1654,9 @@ class Tracker:
             per_hour = count / hours if hours else None
             item_cost = sum(amount for entry, _, _, amount in rows if entry['kind'] == 'used' and entry['item_id'] == item)
             consumables.append(dict(item_id=item, name=self.name(item), used=count, cost=item_cost, acquired=drops[item], remaining=remaining,
-                                    per_hour=per_hour, minutes_left=(remaining / per_hour * 60) if remaining is not None and per_hour else None))
-        consumables.sort(key=lambda row: (-(row['cost'] or 0), -row['used'], row['item_id']))
+                                    per_hour=per_hour, minutes_left=(remaining / per_hour * 60) if remaining is not None and per_hour else None,
+                                    excluded=item in excluded.used))
+        consumables.sort(key=lambda row: (row['excluded'], -(row['cost'] or 0), -row['used'], row['item_id']))
         notable = self.settings['notable_value']
         if character and character.character_id is not None:
             run.combat.player(character.character_id, character.name, True)
@@ -1640,13 +1694,16 @@ class Tracker:
             own_combat.update(dps=None, dps_5m=None, average_dps=None, partial=True)
         loot_events = [dict(t=e['t'], kind=e['kind'], item_id=e.get('item_id'), name=self.name(e.get('item_id')),
                             quantity=e.get('quantity'), unit=unit, basis=label, value=amount,
-                            priced=label not in (None, '无价格'),
+                            priced=label not in (None, '无价格', EXCLUDED_LABEL),
                             stats=(e.get('piece') or {}).get('stats'),
                             # With the stats, prices the row again when history is repriced.
-                            remaining_upgrades=(e.get('piece') or {}).get('remaining_upgrades'), notable=e['kind'] == 'loot' and amount >= notable,
-                            # Picked up and worth showing with its price on the overlay.
-                            alert=e['kind'] == 'loot' and (amount >= notable or (e.get('item_id') or 0) // 1_000_000 == 1
-                                                           or (e.get('item_id') or 0) // 10000 in (204, 207, 233)))
+                            remaining_upgrades=(e.get('piece') or {}).get('remaining_upgrades'),
+                            excluded=label == EXCLUDED_LABEL,
+                            notable=e['kind'] == 'loot' and label != EXCLUDED_LABEL and amount >= notable,
+                            # Picked up and worth showing with its price on the overlay (never one left out).
+                            alert=e['kind'] == 'loot' and label != EXCLUDED_LABEL and (
+                                amount >= notable or (e.get('item_id') or 0) // 1_000_000 == 1
+                                or (e.get('item_id') or 0) // 10000 in (204, 207, 233)))
                        for e, unit, label, amount in rows if e['kind'] == 'loot']
         recent_rows = loot_events[-RECENT:][::-1]
         loot_rows, stack_rows = [], {}
@@ -1666,7 +1723,8 @@ class Tracker:
                 if item // 1000000 != 1:
                     stack_rows[item] = row
         # Biggest amount first everywhere (overlay, live page, history); newest breaks ties.
-        loot_rows.sort(key=lambda row: (-(row['value'] or 0), -row['t']))
+        # Rows left out of the money (不计入) come after every counted one.
+        loot_rows.sort(key=lambda row: (row['excluded'], -(row['value'] or 0), -row['t']))
         cash_events = [(e['t'], e['mesos'] * (1 if e['kind'] == 'mesos' else -1))
                        for e in run.ledger if e['kind'] in ('mesos', 'spent')]
         cash_events += [(e['t'], amount * (1 if e['kind'] == 'loot' else -1)) for e, _, _, amount in rows]
@@ -1723,7 +1781,11 @@ class Tracker:
             in_combat=self.in_combat(character, now),
             channel_change=self.channel_change(run, character, now),
             vitals=self.vitals(character, now),
-            segments=[s.to_json() for s in run.segments])
+            segments=[s.to_json() for s in run.segments],
+            # 物品排除: the lists this record's money leaves out, and their names for the
+            # settings page (which has no price rows of its own).
+            excluded=excluded.to_json(),
+            item_names={str(i): self.name(i) for i in sorted(excluded.loot | excluded.used)})
 
     def timeline(self, run, rows, now, points=48):
         """Chart data for the whole run: a point every 10 seconds (wider for long
@@ -2042,7 +2104,8 @@ class Tracker:
 
     def queue_upload(self, run, summary):
         segments = []
-        _, rows = self.value(run)
+        # The map statistics pool every player's runs: full amounts, whatever this one leaves out.
+        _, rows = self.value(run, NO_EXCLUSIONS)
         for index, s in enumerate(run.segments):
             if s.active_seconds < 60 or s.map_id is None:
                 continue

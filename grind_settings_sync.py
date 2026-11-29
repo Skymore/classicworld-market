@@ -13,7 +13,7 @@ import json
 import threading
 from pathlib import Path
 
-from grind_tracker import DEFAULTS, write_json
+from grind_tracker import DEFAULTS, EXCLUDE_LIMIT, write_json
 
 ROUTE = '/api/v1/collector/grind-settings'
 # Seconds between reads of the account (each request is its own process: collector_http);
@@ -21,9 +21,12 @@ ROUTE = '/api/v1/collector/grind-settings'
 EVERY = 60
 # Shared choices; everything else in settings.json stays on this PC.
 SHARED = ('idle_seconds', 'end_after_seconds', 'start_events', 'start_window', 'price_basis', 'notable_value',
-          'count_mesos_spent', 'min_upload_seconds', 'min_record_seconds', 'buff_warn_seconds', 'buff_sound', 'hp_warn')
+          'count_mesos_spent', 'min_upload_seconds', 'min_record_seconds', 'buff_warn_seconds', 'buff_sound', 'hp_warn',
+          'exclude_loot', 'exclude_used')
 SHARED_NESTED = dict(overlay=('layout', 'theme', 'opacity', 'scale', 'fields'),
                      performance=tuple(DEFAULTS['performance']))
+# 物品排除: lists of item IDs (the other list settings hold short strings).
+EXCLUSION_PATHS = ('exclude_loot', 'exclude_used')
 CHOICES = dict(price_basis=('typical', 'npc', 'none'),
                **{'overlay.layout': ('slim', 'compact', 'standard', 'detailed', 'rail', 'big'),
                   'overlay.theme': ('dark', 'market', 'cute', 'maple')})
@@ -44,6 +47,9 @@ def default(path):
 def valid(path, value):
     """A value of the setting's own type (and one of its choices), else None."""
     base = default(path)
+    if path in EXCLUSION_PATHS:
+        return (isinstance(value, list) and len(value) <= EXCLUDE_LIMIT
+                and all(type(v) is int and 1 <= v <= 9_999_999 for v in value))
     if isinstance(base, bool):
         ok = isinstance(value, bool)
     elif isinstance(base, (int, float)):

@@ -326,6 +326,139 @@ class TrackerTest(unittest.TestCase):
         self.assertFalse(self.tracker.summarize(run, self.clock())['kills_estimated'])
 
 
+    # ----- 物品排除（不计价）: GRIND_ITEM_EXCLUSION.md -----------------------
+    def exclude(self, loot=(), used=()):
+        path = self.folder / 'grind' / 'settings.json'
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        saved.update(exclude_loot=list(loot), exclude_used=list(used))
+        path.write_text(json.dumps(saved), encoding='utf-8')
+        self.tracker.reload(force=True)
+
+    def grind_with_loot_and_potions(self):
+        """An active run: 5 snail shells (12 each), the 900,000 glove, 10 red potions picked
+        up (40 each) and 3 of them drunk (40 each)."""
+        for _ in range(4):
+            self.kill()
+        self.inv.equipment[3] = dict(slot=3, item_id=1082002, stats=[dict(key='weapon_attack', value=3)],
+                                     remaining_upgrades=5, unknown_fields=0)
+        self.inv.give(4000019, 5)
+        self.kill()
+        self.inv.give(2000000, 10)
+        self.kill()
+        self.inv.take(2000000, 3)
+        self.kill()
+        return self.summary()
+
+    def summary(self):
+        return self.tracker.summarize(self.current(), self.clock(), self.tracker.characters['s1'])
+
+    def test_excluded_loot_is_listed_but_worth_nothing(self):          # AC-1, AC-6
+        before = self.grind_with_loot_and_potions()
+        self.assertEqual(before['item_value'], 900000 + 5 * 12 + 10 * 40)
+        self.exclude(loot=[4000019])
+        after = self.summary()
+        self.assertEqual(after['item_value'], 900000 + 10 * 40)
+        self.assertEqual(after['net'], before['net'] - 5 * 12)
+        shells, = [r for r in after['loot'] if r['item_id'] == 4000019]
+        self.assertEqual((shells['quantity'], shells['value'], shells['excluded'], shells['basis']), (5, 0, True, '不计入'))
+        self.assertIs(after['loot'][-1], shells)                         # after every counted row
+        self.assertEqual(after['basic_value'], 10 * 40)                  # 积分: the shells no longer count
+        self.assertEqual(after['timeline']['basic'][-1], 10 * 40)
+        self.assertEqual(after['excluded'], dict(loot=[4000019], used=[]))
+        self.assertEqual(after['item_names'], {'4000019': '蜗牛壳'})
+        self.assertEqual(after['pending_prices'], 0)
+
+    def test_excluded_consumables_cost_nothing_but_keep_their_counts(self):   # AC-2
+        before = self.grind_with_loot_and_potions()
+        self.assertEqual(before['consume_cost'], 3 * 40)
+        self.exclude(used=[2000000])
+        after = self.summary()
+        self.assertEqual(after['consume_cost'], 0)
+        self.assertEqual(after['net'], before['net'] + 3 * 40)
+        potion, = after['consumables']
+        self.assertEqual((potion['item_id'], potion['used'], potion['cost'], potion['excluded']), (2000000, 3, 0, True))
+        self.assertEqual(after['timeline']['cost'][-1], 0)
+
+    def test_the_two_lists_are_independent(self):                       # AC-3
+        before = self.grind_with_loot_and_potions()
+        self.exclude(loot=[2000000])
+        after = self.summary()
+        self.assertEqual(after['item_value'], before['item_value'] - 10 * 40)
+        self.assertEqual(after['consume_cost'], before['consume_cost'])  # still paid for the 3 drunk
+        self.assertFalse(after['consumables'][0]['excluded'])
+
+    def test_taking_an_item_back_restores_every_amount(self):            # AC-4
+        before = self.grind_with_loot_and_potions()
+        self.exclude(loot=[4000019, 1082002], used=[2000000])
+        self.assertNotEqual(self.summary()['net'], before['net'])
+        self.exclude()
+        after = self.summary()
+        for key in ('item_value', 'consume_cost', 'net', 'basic_value', 'timeline', 'rate_history', 'loot', 'consumables'):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_excluded_valuable_loot_is_not_highlighted(self):           # AC-5
+        self.grind_with_loot_and_potions()
+        self.exclude(loot=[1082002])
+        glove, = [r for r in self.summary()['loot'] if r['item_id'] == 1082002]
+        self.assertEqual((glove['notable'], glove['alert'], glove['value']), (False, False, 0))
+
+    def test_settings_keep_only_valid_item_ids(self):                    # AC-7
+        from grind_tracker import EXCLUDE_LIMIT, load_settings
+        path = self.folder / 'grind' / 'settings.json'
+        path.write_text(json.dumps(dict(exclude_loot=[4000019, '4000020', -1, 0, True, 2.5, 4000019, 10 ** 8, 2000000],
+                                        exclude_used='2000000', notable_value=123)), encoding='utf-8')
+        settings = load_settings(path)
+        self.assertEqual(settings['exclude_loot'], [2000000, 4000019])
+        self.assertEqual(settings['exclude_used'], [])
+        self.assertEqual(settings['notable_value'], 123)               # the rest still loads
+        path.write_text(json.dumps(dict(exclude_used=list(range(1, 300)))), encoding='utf-8')
+        self.assertEqual(len(load_settings(path)['exclude_used']), EXCLUDE_LIMIT)
+
+    def test_an_ended_run_keeps_the_lists_it_ended_with(self):         # AC-9
+        from grind_tracker import Run
+        self.grind_with_loot_and_potions()
+        self.exclude(loot=[4000019])
+        run = self.current()
+        self.send(portal(100000000), 1)
+        self.clock.t += 700
+        self.tracker.tick()
+        self.assertIsNone(self.current())
+        saved, = self.history()
+        self.assertEqual(saved['excluded'], dict(loot=[4000019], used=[]))
+        self.assertEqual(run.excluded, dict(loot=[4000019], used=[]))
+        self.exclude(used=[2000000])                                     # changed afterwards
+        money, _ = self.tracker.value(run)
+        self.assertEqual(money['loot'], saved['item_value'])
+        self.assertEqual(money['cost'], saved['consume_cost'])
+        again = Run.from_json(json.loads(json.dumps(run.to_json())))
+        self.assertEqual(again.excluded, run.excluded)
+
+    def test_an_open_run_follows_the_settings_across_a_restart(self):
+        from grind_tracker import Run
+        self.grind_with_loot_and_potions()
+        again = Run.from_json(json.loads(json.dumps(self.current().to_json())))
+        self.assertIsNone(again.excluded)
+
+    def test_anonymous_map_statistics_ignore_the_exclusions(self):     # AC-10
+        self.grind_with_loot_and_potions()
+        self.exclude(loot=[4000019, 1082002, 2000000], used=[2000000])
+        for _ in range(30):
+            self.kill(after=12)
+        self.send(portal(100000000), 1)
+        self.clock.t += 700
+        self.tracker.tick()
+        upload, = [p for p in self.folder.glob('grind_*.json') if p.name != 'grind_state.json']
+        segment, = json.loads(upload.read_text(encoding='utf-8'))['segments']
+        self.assertEqual(segment['item_value'], 900000 + 5 * 12 + 10 * 40)
+        self.assertEqual(segment['consume_cost'], 3 * 40)
+        saved, = self.history()
+        self.assertEqual(saved['item_value'], 0)                         # the player's own record does
+
+    def history(self):
+        with contextlib.closing(sqlite3.connect(self.folder / 'grind' / 'history.sqlite')) as db:
+            return [json.loads(raw) for raw, in db.execute('SELECT summary FROM runs')]
+
+
 class GroupKeyTest(unittest.TestCase):
     def test_matches_the_server_string(self):
         piece = dict(stats=[dict(key='weapon_defense', value=2), dict(key='weapon_attack', value=2),

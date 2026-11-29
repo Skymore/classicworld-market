@@ -13,7 +13,7 @@ CLASSES = {
     'grind-tiles', 'grind-tile', 'grind-who', 'grind-buffs', 'grind-buff-list', 'grind-buff', 'grind-rate-panels',
     'grind-grid', 'grind-accounts', 'grind-account-row', 'grind-mesos', 'grind-kills', 'grind-attack-distribution',
     'grind-follow', 'grind-row', 'grind-combat', 'party-metrics', 'party-heading', 'ov-team-row', 'grind-empty',
-    'well', 'well-h', 'note', 'amount', 'quantity', 'money', 'notable', 'mesos-icon',
+    'well', 'well-h', 'note', 'amount', 'quantity', 'money', 'notable', 'mesos-icon', 'excluded',
 }
 
 

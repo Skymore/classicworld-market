@@ -32,3 +32,11 @@
 .grind-info-h{display:flex;align-items:center;gap:6px}.info-dot{appearance:none;border:0;background:none;padding:0;color:var(--ink-2);cursor:pointer;display:inline-flex}.info-dot[aria-expanded=true]{color:var(--ink)}
 .grind-help{white-space:pre-line;margin:6px 0 8px;line-height:1.6}
 @media (max-width:900px){.grind-settings{grid-template-columns:1fr}}
+
+/* 物品排除: the items each exclusion list leaves out */
+.grind-exclusions{align-items:flex-start}
+.grind-exclusions ul{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;list-style:none;justify-content:flex-end}
+.grind-exclusions li{display:inline-flex;align-items:center;gap:4px;padding:2px 4px 2px 6px;border:1px solid var(--rule);border-radius:12px;font-size:12px}
+.grind-exclusions li button{display:inline-flex;padding:2px;border:0;border-radius:50%;background:none;color:var(--ink-3);cursor:pointer}
+.grind-exclusions li button:hover{background:var(--rule);color:var(--ink)}
+.grind-exclusions small{color:var(--ink-3);text-align:right}

@@ -9,16 +9,27 @@ from pathlib import Path
 
 from grind_frames import RETENTION_SECONDS, current_path, frame_files, frame_name, frame_size, open_frames, recorded_index, server_payload
 from grind_pricing import Prices
-from grind_tracker import Tracker, load_settings, write_json
+from grind_tracker import NO_EXCLUSIONS, Exclusions, Tracker, load_settings, write_json
 from market_inventory import Inventory
 
 
 class ReplayTracker(Tracker):
     read_presets = False
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, saved=(), **kwargs):
+        """`saved`: (character key, started_at, ended_at, excluded) of the saved history, so a
+        rebuilt record keeps the 物品排除 lists the saved one ended with."""
         self.results = []
+        self.saved = list(saved)
         super().__init__(*args, **kwargs)
+
+    def snapshot(self, run):
+        # Same tolerance as pieces_of: a rebuilt record may start a few seconds early.
+        key = run.character.get('key')
+        for owner, start, end, excluded in self.saved:
+            if owner == key and start - 5 <= run.started_at < end and isinstance(excluded, dict):
+                return Exclusions.of(excluded.get('loot'), excluded.get('used')).to_json()
+        return NO_EXCLUSIONS.to_json()   # saved before 物品排除, or not in the history
 
     def save_history(self, summary):
         # A record ended at a change of map is saved again when the next one goes back into it.
@@ -38,7 +49,7 @@ class ReplayTracker(Tracker):
 # r14: the timeline's consumable cost (积分 subtracts it); r15: 南瓜派 at a fixed 750;
 # r16: the timeline's other (non-basic) drops, for 积分's optional term; r17: a change of
 # grinding map splits the record (apply_results), the wait before the end is idle time.
-REPLAY_VERSION = 'r17-2026-11-27'
+REPLAY_VERSION = 'r18-2026-11-29'
 
 
 def file_start(path):
@@ -142,25 +153,27 @@ def replay_once(folder, version, stop=None, force=False, fetch=None):
     progress('running')
     try:
         settings = load_settings(data / 'settings.json')
-        settings.update(enabled=True, record_frames=False, upload=False)
+        # No exclusions while rebuilding: each record takes its saved lists (ReplayTracker.snapshot).
+        settings.update(enabled=True, record_frames=False, upload=False, exclude_loot=[], exclude_used=[])
         prices = Prices(data / 'prices.json', fetch)
         # Rebuilt history uses today's prices: fetch them first rather than
         # pricing with a cache an older client filled.
         prices.refresh_now(list(prices.rows))
-        boundaries = []
+        boundaries, saved = [], []
         if (data / 'history.sqlite').exists():
             with contextlib.closing(sqlite3.connect(data / 'history.sqlite')) as db:
                 for raw, in db.execute('SELECT summary FROM runs'):
                     old = json.loads(raw)
                     if old.get('ended_at') and old.get('started_at'):
                         boundaries.append((old['ended_at'], old['started_at'], old.get('character', {}).get('key')))
+                        saved.append((old.get('character', {}).get('key'), old['started_at'], old['ended_at'], old.get('excluded')))
         boundaries.sort(key=lambda row: row[0], reverse=True)
         from grind_history_repair import HistoryRepair, apply_identities
         spans = [(start, end) for end, start, _ in boundaries]
         for key, group in frame_groups(files, spans):
             if key in done:
                 continue
-            outcome = replay_group(settings, prices, group, list(boundaries), now, stop, HistoryRepair(data))
+            outcome = replay_group(settings, prices, group, list(boundaries), now, stop, HistoryRepair(data), saved)
             if outcome is None:
                 return None   # stopped: finished stretches stay applied, the rest resumes
             runs, first, last, count, repair = outcome
@@ -182,13 +195,13 @@ def replay_once(folder, version, stop=None, force=False, fetch=None):
         return None
 
 
-def replay_group(settings, prices, group, boundaries, now, stop, repair):
+def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=()):
     """One stretch, forward, in a fresh tracker: (runs, first, last, frames, repair),
-    or None when stopped."""
+    or None when stopped. `saved`: see ReplayTracker."""
     with tempfile.TemporaryDirectory(prefix='grind-replay-') as temporary:
         write_json(Path(temporary) / 'grind/settings.json', settings)
         clock = [0.0]
-        tracker = ReplayTracker(temporary, prices, now=lambda: clock[0])
+        tracker = ReplayTracker(temporary, prices, now=lambda: clock[0], saved=saved)
         inventories, first, last = {}, {}, {}
         ticks = count = 0
         for path, size in group:
@@ -274,9 +287,14 @@ def reprice_history(data, prices, version):
     for ident, summary in runs:
         if summary.get('replay_version') == version or summary.get('repriced') == version:
             continue
+        excluded = summary.get('excluded') or {}
+        left_loot, left_used = set(excluded.get('loot') or []), set(excluded.get('used') or [])
         item_value = 0.0
         for row in summary.get('loot') or []:
             item = row.get('item_id')
+            if row.get('excluded') or item in left_loot:
+                row.update(value=0, excluded=True)   # 物品排除: the record's own lists, never today's
+                continue
             gear = bool(item) and item // 1_000_000 == 1
             piece = None
             if gear and row.get('stats') is not None:
@@ -292,6 +310,9 @@ def reprice_history(data, prices, version):
             item_value += row.get('value') or 0
         cost = 0.0
         for row in summary.get('consumables') or []:
+            if row.get('excluded') or row['item_id'] in left_used:
+                row.update(cost=0, excluded=True)
+                continue
             unit, _ = prices.consumable(row['item_id'])
             if unit is not None:
                 row['cost'] = unit * (row.get('used') or 0)

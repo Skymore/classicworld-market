@@ -224,6 +224,10 @@ button:hover:not(:disabled){filter:brightness(.96)}button:disabled{opacity:.48;c
 .grind-grid.grind-accounts{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start}
 .grind-accounts .grind-account-row{grid-template-columns:24px minmax(0,1fr) auto minmax(52px,auto);gap:6px}
 .grind-accounts .grind-account-row .amount small{font-weight:400;color:var(--ink-3)}
+/* 物品排除: a row left out of the money, and the client's toggle beside its amount */
+.grind-row.excluded{opacity:.6}.grind-row.excluded .t b{font-weight:500}
+.grind-exclude{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-left:4px;padding:0;border:0;border-radius:4px;background:none;color:var(--ink-3);cursor:pointer;vertical-align:middle;opacity:.45}
+.grind-row:hover .grind-exclude,.grind-exclude:focus-visible,.grind-row.excluded .grind-exclude{opacity:1}.grind-exclude:hover{background:var(--rule);color:var(--ink)}
 .grind-accounts .grind-kills .grind-row .v{margin-left:auto}
 @media (max-width:760px){.grind-grid.grind-accounts{grid-template-columns:1fr}}
 .grind-buffs .grind-buff-list{grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px 18px}.grind-buff .t{display:flex;align-items:center;gap:5px}

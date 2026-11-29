@@ -6,7 +6,7 @@ import { tr, type Lang } from './i18n';
 import SitePage from './site-page';
 import { SettingsView, type SettingsChanges } from './grind-settings';
 import {
-  channelPrompt, grind, statusLabel,
+  channelPrompt, exclusionChange, grind, statusLabel,
   type GrindSettings, type GrindState, type HotkeyAction, type Live, type RunSummary,
 } from './grind';
 
@@ -69,7 +69,9 @@ export default function GrindPage({ hidden, theme, lang }: { hidden: boolean; th
       <span>{tr('游戏报文格式可能已变化，部分数字暂不可信；已自动开始录制，请把客户端更新到最新版。', 'The game messages may have changed; some numbers are unreliable. Recording started; update the collector.')}</span></div>}
     <div className="grind-body">
       {view === 'live' && !run && <BuffStrip live={live ?? null} warn={settings?.buff_warn_seconds ?? 3} />}
-      {view === 'live' && <LiveView run={run} live={live ?? null} warn={settings?.buff_warn_seconds ?? 3} rule={pointsRule(settings)} />}
+      {view === 'live' && <LiveView run={run} live={live ?? null} warn={settings?.buff_warn_seconds ?? 3} rule={pointsRule(settings)}
+        // 物品排除: saved at once; the tracker revalues the whole run and the page polls it within seconds.
+        onExclude={settings ? (kind, item, exclude) => save(exclusionChange(settings, kind, item, exclude)) : undefined} />}
       {view === 'history' && <HistoryView runs={history as any} reload={loadHistory} rule={pointsRule(settings)} />}
       {(view === 'board' || view === 'all') && <SitePage key={view} page={view === 'board' ? 'grind_board' : 'grind_all'} theme={theme} lang={lang} />}
       {view === 'settings' && settings && state && <SettingsView state={state} settings={settings} save={save} refresh={load} />}

@@ -51,3 +51,5 @@
 .grind-live-view .grind-combat .party-heading{padding:8px 10px 2px}
 .grind-live-view .grind-buff.off{color:var(--ink-3)}
 .grind-live-view .grind-buff.off img{filter:grayscale(1);opacity:.6}
+.grind-live-view .grind-row.excluded{opacity:.6}
+.grind-live-view .grind-row.excluded .t b{font-weight:500}

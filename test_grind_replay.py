@@ -150,6 +150,45 @@ class RepriceTest(unittest.TestCase):
             self.assertEqual(reprice_history(data, prices, 'v'), 0)                # once per version
 
 
+class ExclusionHistoryTest(unittest.TestCase):
+    """物品排除 (GRIND_ITEM_EXCLUSION.md): a record keeps the lists it ended with (AC-9)."""
+    def test_repricing_keeps_excluded_rows_at_nothing(self):
+        from grind_replay import reprice_history
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            run = dict(id='r', started_at=0, active_seconds=3600, mesos=1000, mesos_spent=0,
+                       excluded=dict(loot=[4000019], used=[2000002]),
+                       loot=[dict(item_id=4000019, quantity=10, value=0, excluded=True), dict(item_id=4000000, quantity=2, value=10)],
+                       consumables=[dict(item_id=2000002, used=10, cost=0, excluded=True), dict(item_id=2000000, used=5, cost=200)])
+            with contextlib.closing(sqlite3.connect(data / 'history.sqlite')) as db, db:
+                db.execute('CREATE TABLE runs (id TEXT PRIMARY KEY, summary TEXT)')
+                db.execute('INSERT INTO runs VALUES (?, ?)', ('r', json.dumps(run)))
+            prices = Prices()
+            prices.rows = {4000019: dict(typical=12), 4000000: dict(typical=7), 2000002: dict(typical=300), 2000000: dict(typical=50)}
+            self.assertEqual(reprice_history(data, prices, 'v'), 1)
+            with contextlib.closing(sqlite3.connect(data / 'history.sqlite')) as db:
+                out = json.loads(db.execute('SELECT summary FROM runs').fetchone()[0])
+            self.assertEqual([r['value'] for r in out['loot']], [0, 14])
+            self.assertEqual([r['cost'] for r in out['consumables']], [0, 250])
+            self.assertEqual((out['item_value'], out['consume_cost'], out['net']), (14, 250, 1000 + 14 - 250))
+            self.assertEqual(out['basic_value'], 14)
+
+    def test_rebuilt_records_use_the_saved_records_lists_not_todays(self):
+        from grind_replay import ReplayTracker
+        from grind_tracker import Run
+        with tempfile.TemporaryDirectory() as folder:
+            write_json(Path(folder) / 'grind/settings.json', dict(record_frames=False, exclude_loot=[4000001]))
+            tracker = ReplayTracker(folder, Prices(), saved=[('Tester', 1000.0, 2000.0, dict(loot=[4000019], used=[2000000])),
+                                                             ('Other', 1000.0, 2000.0, dict(loot=[1], used=[]))])
+            inside = Run(dict(key='Tester'), 1500.0)
+            self.assertEqual(tracker.snapshot(inside), dict(loot=[4000019], used=[2000000]))
+            near_start = Run(dict(key='Tester'), 997.0)                 # the rebuild may start a few seconds early
+            self.assertEqual(tracker.snapshot(near_start), dict(loot=[4000019], used=[2000000]))
+            elsewhere = Run(dict(key='Tester'), 2500.0)
+            self.assertEqual(tracker.snapshot(elsewhere), dict(loot=[], used=[]))
+            legacy = ReplayTracker(folder, Prices(), saved=[('Tester', 1000.0, 2000.0, None)])
+            self.assertEqual(legacy.snapshot(inside), dict(loot=[], used=[]))   # saved before the feature
+
 class RepriceEquipmentTest(unittest.TestCase):
     def test_equipment_rows_with_their_upgrades_are_repriced(self):
         import contextlib, json, sqlite3, tempfile

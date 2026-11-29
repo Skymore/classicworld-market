@@ -111,6 +111,31 @@ class SettingsSyncTest(unittest.TestCase):
             pc.save_settings(dict(hp_warn=False))
             self.assertTrue(pc.shared.wake.is_set())
 
+    def test_exclusion_lists_are_shared_and_checked(self):          # 物品排除 AC-8
+        with tempfile.TemporaryDirectory() as folder:
+            account = Account()
+            pc = client(folder, account)
+            pc.shared.step()
+            pc.save_settings(dict(exclude_loot=[4000019, 4000019, 'x', -5, 2000000]))
+            self.assertEqual(pc.settings()['exclude_loot'], [2000000, 4000019])   # cleaned before it is saved
+            pc.shared.step()
+            self.assertEqual(account.value['exclude_loot'], [2000000, 4000019])
+            # Another PC (through the account) leaves potions out of the cost.
+            account.value = {**account.value, 'exclude_used': [2000000]}
+            account.version += 1
+            pc.shared.step()
+            self.assertEqual(pc.settings()['exclude_used'], [2000000])
+            # A bad value in the account is ignored; this PC keeps its own and sends it back.
+            account.value = {**account.value, 'exclude_loot': ['4000019', True]}
+            account.version += 1
+            pc.shared.step()
+            self.assertEqual(pc.settings()['exclude_loot'], [2000000, 4000019])
+            self.assertEqual(account.value['exclude_loot'], [2000000, 4000019])
+            too_many = {**account.value, 'exclude_used': list(range(1, 102))}
+            from grind_settings_sync import valid
+            self.assertFalse(valid('exclude_used', too_many['exclude_used']))
+            self.assertTrue(valid('exclude_used', list(range(1, 101))))
+
     def test_flat_paths(self):
         self.assertEqual(flat(dict(overlay=dict(fields=['time'], x=1), hotkeys=dict(end='F9'), hp_warn=True)),
                          {'overlay.fields': ['time'], 'hp_warn': True})

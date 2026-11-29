@@ -6,8 +6,15 @@ export interface LootRow {
   alert?: boolean;
   t: number; kind: string; item_id: number; name: string | null; quantity: number;
   priced?: boolean; unit: number; basis: string | null; value: number; stats?: { key: string; value: number }[] | null; notable: boolean;
+  /** 物品排除: left out of the run's money (value 0, basis 不计入). */
+  excluded?: boolean;
 }
-export interface Consumable { item_id: number; name: string | null; used: number; cost?: number; acquired?: number; remaining: number | null; per_hour: number | null; minutes_left: number | null }
+export interface Consumable { item_id: number; name: string | null; used: number; cost?: number; acquired?: number; remaining: number | null; per_hour: number | null; minutes_left: number | null;
+  /** 物品排除: its use costs nothing in the run's money. */
+  excluded?: boolean }
+/** 物品排除: item IDs left out of a run's loot value / consumable cost (grind_tracker.Exclusions). */
+export interface Exclusions { loot: number[]; used: number[] }
+export type ExcludeKind = keyof Exclusions;
 /** A valuable item that just fell for this character or its party (grind_tracker.ground_drop). */
 export interface GroundDrop { t: number; object: number; item_id: number; name: string | null; value: number | null; by?: 'me' | 'party' | null; by_name?: string | null;
   gone?: number; how?: 'expired' | 'gone' | 'picked' | 'pet'; taker?: 'me' | 'party' | 'other' | null; taker_name?: string | null }
@@ -43,6 +50,9 @@ export interface RunSummary {
   attack_count: number; attacks: { skill: number; name: string; count: number; follow_up?: boolean }[]; casts: { skill: number; name: string; count: number }[];
   damage?: number | null; dps?: number | null; average_dps?: number | null;
   combat?: CombatRow[]; party_known?: boolean | null;
+  /** 物品排除: the lists this record's money leaves out (an ended record keeps the ones it ended
+   * with) and those items' names. Absent from records saved before the feature. */
+  excluded?: Exclusions; item_names?: Record<string, string | null>;
 }
 export interface Live {
   alive_at: number; stale: boolean; runs: RunSummary[]; finished: RunSummary[]; recording: boolean;
@@ -63,6 +73,16 @@ export interface GrindSettings {
   buff_warn_seconds: number; buff_warn_version?: number; buff_sound: boolean; hp_warn?: boolean; auto_buff: boolean; auto_potion: boolean; hotkeys: Record<HotkeyAction, string>;
   /** 绩效模式: 积分 = 经验/1万 × exp_per_10k + 收益（金币 + 基础掉落价值）/1万 × income_per_10k. */
   performance?: { enabled: boolean; exp_per_10k: number; income_per_10k: number; cost_per_10k?: number; per_hour?: number; other_per_10k?: number };
+  /** 物品排除: item IDs whose loot counts no value / whose use counts no cost (at most 100 each). */
+  exclude_loot?: number[]; exclude_used?: number[];
+}
+
+/** The settings change that adds (`exclude`) or takes back `item` in one exclusion list. */
+export function exclusionChange(settings: GrindSettings, kind: ExcludeKind, item: number, exclude: boolean) {
+  const key = kind === 'loot' ? 'exclude_loot' : 'exclude_used';
+  const now = settings[key] ?? [];
+  const next = exclude ? [...new Set([...now, item])].sort((a, b) => a - b) : now.filter(id => id !== item);
+  return { [key]: next } as Pick<GrindSettings, 'exclude_loot' | 'exclude_used'>;
 }
 export type HotkeyAction = 'overlay' | 'pause' | 'end';
 export interface GrindState {

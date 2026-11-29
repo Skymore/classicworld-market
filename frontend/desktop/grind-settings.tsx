@@ -2,12 +2,13 @@
 // choices, grind_settings_sync.py); this PC's own (overlay position and capture, hotkeys,
 // recording) only in the collector.
 import { useEffect, useState } from 'react';
-import { Info, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { Info, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import { POINTS_HELP } from '../src/components/grind-points';
 import { OverlayCard } from './overlay-card';
 import { sampleLive } from './overlay-sample';
 import { tr } from './i18n';
-import { grind, type GrindSettings, type GrindState, type HotkeyAction, type Live } from './grind';
+import { itemIcon } from './format';
+import { exclusionChange, grind, type ExcludeKind, type GrindSettings, type GrindState, type HotkeyAction, type Live } from './grind';
 import './grind-settings.css';
 
 export type SettingsChanges = Partial<Omit<GrindSettings, 'overlay' | 'hotkeys' | 'performance'>> & { overlay?: Partial<GrindSettings['overlay']>; hotkeys?: Partial<GrindSettings['hotkeys']>; performance?: Partial<NonNullable<GrindSettings['performance']>> };
@@ -18,6 +19,29 @@ function NumberField({ label, unit, value, min, max, step = 1, onChange }: { lab
   return <label className="grind-field"><span>{label}</span>
     <span className="grind-number"><input type="number" value={text} min={min} max={max} step={step} onChange={e => setText(e.target.value)}
       onBlur={() => { const v = Number(text); if (Number.isFinite(v) && v >= min && v <= max) onChange(v); else setText(String(value)); }} />{unit && <small>{unit}</small>}</span></label>;
+}
+
+/** 物品排除: the items one list leaves out, each with a button to count it again. Names come from
+ * the records the client is showing (grind_tracker.summarize item_names); the site has none, so
+ * there the icon and the item ID stand in. */
+function ExclusionList({ label, kind, settings, names, save }: { label: string; kind: ExcludeKind; settings: GrindSettings;
+  names: Record<string, string | null>; save(changes: SettingsChanges): void }) {
+  const items = (kind === 'loot' ? settings.exclude_loot : settings.exclude_used) ?? [];
+  return <div className="grind-field grind-exclusions"><span>{label}</span>
+    {items.length ? <ul>{items.map(item => {
+      const name = names[String(item)] || `#${item}`;
+      return <li key={item}><img src={itemIcon(item)} alt="" width={18} height={18} loading="lazy" /><span>{name}</span>
+        <button type="button" title={tr('重新计入', 'Count it again')} aria-label={tr(`重新计入 ${name}`, `Count ${name} again`)}
+          onClick={() => save(exclusionChange(settings, kind, item, false))}><X size={12} /></button></li>;
+    })}</ul> : <small>{tr('没有。在「实时」页的清单里点物品右边的眼睛图标添加。', 'None. Add one with the eye button beside it on the Live page.')}</small>}
+  </div>;
+}
+
+/** Item names the client knows from the records it is showing. */
+function knownNames(live: Live | null | undefined) {
+  const names: Record<string, string | null> = {};
+  for (const run of [...(live?.finished ?? []), ...(live?.runs ?? [])]) Object.assign(names, run.item_names);
+  return names;
 }
 
 /** One choice out of a few, as joined buttons. */
@@ -175,6 +199,10 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
         options={[['typical', '成交中位', 'Median sale'], ['npc', 'NPC 回收价', 'NPC buy-back'], ['none', '不计', 'Ignore']] as const} />
       <NumberField label={tr('高价掉落提醒', 'Highlight loot worth')} unit={tr('金币', 'mesos')} value={settings.notable_value} min={0} max={10_000_000_000} step={10000} onChange={v => save({ notable_value: v })} />
       <Check label={tr('刷图时花掉的金币计入支出', 'Count mesos spent while grinding')} checked={settings.count_mesos_spent} onChange={v => save({ count_mesos_spent: v })} />
+      <ExclusionList label={tr('掉落不计价', 'Loot not valued')} kind="loot" settings={settings} names={knownNames(state?.live)} save={save} />
+      <ExclusionList label={tr('消耗不计价', 'Consumables not costed')} kind="used" settings={settings} names={knownNames(state?.live)} save={save} />
+      <p className="note">{tr('只影响自己的收益数字；已结束的记录保留结束时的设置，网站地图统计始终按完整金额。',
+        'Only your own numbers change; ended records keep the lists they ended with, and the site\'s map statistics always use full amounts.')}</p>
     </section>
     <PerformanceSettings settings={settings} save={save} />
     <section className="well"><div className="well-h"><h3>{tr('自动记录', 'Automatic recording')}</h3></div>
