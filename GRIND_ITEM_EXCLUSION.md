@@ -57,7 +57,7 @@
 - AC-8 账号同步双向生效，非法值被拒绝。
 - AC-9 结束的记录带 `excluded`；之后改列表金额不变；重建和重价也用记录里的列表。
 - AC-10 `queue_upload` 的分段是完整金额。
-- AC-11 前端类型检查通过；实时页切换后几秒内数字更新。
+- AC-11 前端类型检查通过；实时页切换后几秒内数字更新；`web/tests/grind-exclusion.e2e.mjs` 通过（眼睛按钮写入两个列表、被排除的行显示「不计入」并排在最后、设置页可移除）。
 
 ### 已确认的决定
 
@@ -156,5 +156,6 @@
 - [x] T11 只读展示：`grind-run.tsx`（历史与网站详情）、`overlay-card.tsx`（FR-4）
 - [x] T12 样式：`style.css`、`grind-settings.css`；`grind-live.css` 只追加本功能的两条规则（见 MR 说明）
 - [x] T13 文档：`GRIND_TRACKER.md`、本文件
-- [x] T14 验证：相关 Python 单元测试；`tsc` 检查 site 和 desktop；desktop 试构建
-- [ ] T15 CR：同事 review 后合并；构建产物（`desktop_ui/`、`web/react/`）由站长发版时生成
+- [x] T14 验证：相关 Python 单元测试；`tsc` 检查 site 和 desktop；新增 `grind-exclusion.e2e.mjs`；回归 `grind-combat`、`grind-history`、`grind-settings`、`mobile-viewport` e2e 和 `web/tests/*.test.mjs`
+- [x] T15 构建产物：在 Windows 上 `pnpm build` 与 `vite build -c vite.desktop.config.ts`，`desktop_ui/`、`web/react/` 随分支提交（AGENTS.md 第 16 条）
+- [ ] T16 CR：同事 review 后合并

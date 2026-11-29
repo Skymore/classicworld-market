@@ -33,7 +33,7 @@ function ExclusionList({ label, kind, settings, names, save }: { label: string; 
       return <li key={item}><img src={itemIcon(item)} alt="" width={18} height={18} loading="lazy" /><span>{name}</span>
         <button type="button" title={tr('重新计入', 'Count it again')} aria-label={tr(`重新计入 ${name}`, `Count ${name} again`)}
           onClick={() => save(exclusionChange(settings, kind, item, false))}><X size={12} /></button></li>;
-    })}</ul> : <small>{tr('没有。在「实时」页的清单里点物品右边的眼睛图标添加。', 'None. Add one with the eye button beside it on the Live page.')}</small>}
+    })}</ul> : <small>{tr('没有。在实时页点物品右边的眼睛添加。', 'None. Use the eye button on the Live page.')}</small>}
   </div>;
 }
 
@@ -201,8 +201,6 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
       <Check label={tr('刷图时花掉的金币计入支出', 'Count mesos spent while grinding')} checked={settings.count_mesos_spent} onChange={v => save({ count_mesos_spent: v })} />
       <ExclusionList label={tr('掉落不计价', 'Loot not valued')} kind="loot" settings={settings} names={knownNames(state?.live)} save={save} />
       <ExclusionList label={tr('消耗不计价', 'Consumables not costed')} kind="used" settings={settings} names={knownNames(state?.live)} save={save} />
-      <p className="note">{tr('只影响自己的收益数字；已结束的记录保留结束时的设置，网站地图统计始终按完整金额。',
-        'Only your own numbers change; ended records keep the lists they ended with, and the site\'s map statistics always use full amounts.')}</p>
     </section>
     <PerformanceSettings settings={settings} save={save} />
     <section className="well"><div className="well-h"><h3>{tr('自动记录', 'Automatic recording')}</h3></div>
