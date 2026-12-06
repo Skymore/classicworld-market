@@ -141,6 +141,16 @@ class SettingsSyncTest(unittest.TestCase):
             self.assertIs(account.value['exclude_enabled'], True)
             self.assertTrue(valid('exclude_enabled', False))
             self.assertFalse(valid('exclude_enabled', 1))
+            # 队友打出的掉落也提醒: shared, bool only.
+            pc.save_settings(dict(drop_party=False))
+            pc.shared.step()
+            self.assertIs(account.value['drop_party'], False)
+            self.assertFalse(valid('drop_party', 0))
+            # 掉落分级提醒: shared, bool only.
+            pc.save_settings(dict(drop_tiers=True))
+            pc.shared.step()
+            self.assertIs(account.value['drop_tiers'], True)
+            self.assertFalse(valid('drop_tiers', 'yes'))
 
     def test_flat_paths(self):
         self.assertEqual(flat(dict(overlay=dict(fields=['time'], x=1), hotkeys=dict(end='F9'), hp_warn=True)),

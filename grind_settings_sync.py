@@ -22,7 +22,7 @@ EVERY = 60
 # Shared choices; everything else in settings.json stays on this PC.
 SHARED = ('idle_seconds', 'end_after_seconds', 'start_events', 'start_window', 'price_basis', 'notable_value',
           'count_mesos_spent', 'min_upload_seconds', 'min_record_seconds', 'buff_warn_seconds', 'buff_sound', 'hp_warn',
-          'exclude_enabled', 'exclude_loot', 'exclude_used')
+          'exclude_enabled', 'exclude_loot', 'exclude_used', 'drop_party', 'drop_tiers')
 SHARED_NESTED = dict(overlay=('layout', 'theme', 'opacity', 'scale', 'fields'),
                      performance=tuple(DEFAULTS['performance']))
 # 物品排除: lists of item IDs (the other list settings hold short strings).

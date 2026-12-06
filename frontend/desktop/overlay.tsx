@@ -43,18 +43,23 @@ function Overlay() {
       if (!alive) return;
       setLive(s.live); setSettings(s.settings); applyLanguage(s.language || 'system'); setUpdate(s.update ?? null);
       // A valuable item fell for this character or its party: show it for 8 s and announce it.
-      const drops = (s.live?.characters || []).flatMap(c => c.drops || []);
+      // A drop the settings keep quiet about (alert false: a party kill with 队友掉落 off, a one-star
+      // drop) is neither shown nor announced. Of several new at once, the most stars win (then the newest).
+      const drops = (s.live?.characters || []).flatMap(c => c.drops || []).filter(d => d.alert !== false);
       dropsNow.current = drops;
       const newest = drops.reduce<GroundDrop | null>((best, d) => !best || d.t > best.t ? d : best, null);
       if (dropSeen.current === null) dropSeen.current = newest?.t ?? 0;
       else if (newest && newest.t > dropSeen.current) {
+        const since = dropSeen.current;
+        const shown = drops.filter(d => d.t > since).reduce((best, d) => (d.tier ?? 0) > (best.tier ?? 0) ? d : best, newest);
         dropSeen.current = newest.t;
-        setDrop(newest);
+        setDrop(shown);
         // Named by its clip; an item outside the voice pack by whatever name has arrived by then.
-        if (s.settings.buff_sound) announceDrop(newest.item_id, () => dropsNow.current.find(d => d.object === newest.object && d.t === newest.t)?.name);
+        if (s.settings.buff_sound) announceDrop(shown.item_id, () => dropsNow.current.find(d => d.object === shown.object && d.t === shown.t)?.name, shown.tier);
       } else setDrop(cur => cur && (drops.find(d => d.object === cur.object && d.t === cur.t) || cur)); // name and price arrive a moment later
-      // Picked up something worth showing (equipment, scrolls, stars, bullets, or notable value): name and price.
-      const notable = s.live?.runs?.[0]?.recent?.find(r => r.alert || r.notable);
+      // Picked up something worth showing (equipment, scrolls, stars, bullets, or notable value; with
+      // 掉落分级提醒 two stars and up): name and price.
+      const notable = s.live?.runs?.[0]?.recent?.find(r => r.alert || (r.tier === undefined && r.notable));
       if (notable && notable.t > seen.current) {
         if (seen.current) setToast(notable);
         seen.current = notable.t;

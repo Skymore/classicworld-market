@@ -396,6 +396,18 @@ class TrackerTest(unittest.TestCase):
         for key in ('item_value', 'consume_cost', 'net', 'basic_value', 'timeline', 'rate_history', 'loot', 'consumables'):
             self.assertEqual(after[key], before[key], key)
 
+    def test_drop_tiers_pick_the_pickups_worth_showing_by_unit_price(self):
+        self.grind_with_loot_and_potions()
+        loot = {r['item_id']: r for r in self.summary()['loot']}
+        self.assertNotIn('tier', loot[1082002])                          # off: no stars
+        self.tracker.settings.update(drop_tiers=True)
+        loot = {r['item_id']: r for r in self.summary()['loot']}
+        self.assertEqual((loot[1082002]['tier'], loot[1082002]['alert']), (4, True))   # 900,000 each
+        self.assertEqual((loot[4000019]['tier'], loot[4000019]['alert']), (0, False))
+        self.exclude(loot=[1082002])
+        glove, = [r for r in self.summary()['loot'] if r['item_id'] == 1082002]
+        self.assertEqual((glove.get('tier'), glove['alert']), (None, False))           # left out: never shown
+
     def test_excluded_valuable_loot_is_not_highlighted(self):           # AC-5
         self.grind_with_loot_and_potions()
         self.exclude(loot=[1082002])

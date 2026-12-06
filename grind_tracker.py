@@ -36,6 +36,11 @@ DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, 
                 # use costs nothing in the run's money (kept in the lists, shown as 不计入). While
                 # off the lists are kept but not applied. See EXCLUDE_LIMIT.
                 exclude_enabled=False, exclude_loot=[], exclude_used=[],
+                # 设置 › 高级: whether drops from a party member's kills alert too (on by default).
+                drop_party=True,
+                # 设置 › 高级: 掉落分级提醒 (off by default): ground drops and pickups alert by their
+                # unit price in one to five stars (drop_tier) instead of the one notable rule.
+                drop_tiers=False,
                 count_mesos_spent=True, min_upload_seconds=300, min_record_seconds=60, buff_warn_seconds=3, buff_warn_version=2, buff_sound=True, hp_warn=True, auto_buff=False, auto_potion=False,
                 hotkeys=dict(overlay='Ctrl+Alt+O', pause='Ctrl+Alt+P', end='Ctrl+Alt+E'),
                 overlay=dict(enabled=True, layout='slim', theme='dark', opacity=0.92, scale=1.0,
@@ -60,6 +65,10 @@ HISTORY_LIMIT = 500
 # A buff kept on over half the time on a map in the last three days stays on screen there.
 PIN_DAYS, PIN_SHARE, PIN_MIN_SECONDS = 3, 0.5, 600
 ITEM_MATCH_SECONDS = 2
+# 掉落分级提醒: the least unit price of one to five stars (five: over a million). One star is
+# only listed on the ground; two and up pop up and are announced. Cheaper items are not shown.
+TIER_PRICES = (5_000, 30_000, 100_000, 500_000)
+TIER_TOP = 1_000_000
 # Items per exclusion list. The account keeps the shared grind settings in at most 8,192
 # bytes (market-web accounts.rs valid_grind_settings); 2 x 100 item IDs is about 1.6 KB.
 EXCLUDE_LIMIT = 100
@@ -85,6 +94,20 @@ def exclusion_ids(value):
 
 
 NO_EXCLUSIONS = Exclusions(frozenset(), frozenset())
+
+
+def drop_tier(unit):
+    """Stars (1-5) of an item worth this much each, 0 below 5,000 or while its price is unknown."""
+    if unit is None:
+        return 0
+    if unit > TIER_TOP:
+        return 5
+    return sum(unit >= least for least in TIER_PRICES)
+
+
+def always_shown(item):
+    """Equipment, scrolls, throwing stars and bullets: alerted however cheap (without 掉落分级提醒)."""
+    return item // 1_000_000 == 1 or item // 10000 in (204, 207, 233)
 
 
 def basic_drop(item):
@@ -115,6 +138,9 @@ def load_settings(path):
             settings['buff_warn_seconds'] = DEFAULTS['buff_warn_seconds']
     for key in ('exclude_loot', 'exclude_used'):
         settings[key] = exclusion_ids(settings[key])
+    for key in ('drop_party', 'drop_tiers'):
+        if not isinstance(settings[key], bool):
+            settings[key] = DEFAULTS[key]
     return settings
 
 
@@ -966,7 +992,10 @@ class Tracker:
     def ground_drop(self, character, data, now):
         """Remember a valuable item that just fell for this character or its party
         (a party member's kill included): equipment, scrolls, throwing stars and
-        bullets always, anything else worth at least the notable value."""
+        bullets always, anything else worth at least the notable value. With 掉落分级提醒
+        on, anything worth 5,000 or more each instead, with its stars (drop_tier); one
+        whose price is not known yet counts as two stars if it is always shown, else
+        is left out (as a cheap one would be)."""
         drop = proto.drop(data)
         if not drop or not drop['fresh'] or drop['mesos'] or drop['thrown']:
             return
@@ -982,16 +1011,27 @@ class Tracker:
             run_id, index = death[2]
             if character.run and character.run.id == run_id and index < len(character.run.segments):
                 character.run.segments[index].seen_drops[item] += 1
-        kind = item // 10000
         unit, _ = self.prices.loot(item)
-        valuable = item // 1_000_000 == 1 or kind == 204 or kind in (207, 233)             or (unit or 0) >= self.settings['notable_value']
+        tiers = self.settings['drop_tiers'] is True
+        if tiers:
+            tier = drop_tier(unit) if unit is not None else 2 if always_shown(item) else 0
+            valuable = tier > 0
+        else:
+            tier = None
+            valuable = always_shown(item) or (unit or 0) >= self.settings['notable_value']
         if not valuable or any(d['object'] == drop['object'] for d in character.drops):
             return
         killer = death[1] if death else None
         by = 'me' if killer is not None and killer == character.character_id else 'party' if killer is not None else None
         member = (character.party or {}).get(killer) if by == 'party' else None
+        # With drop_party off, nothing a party member's kill dropped is shown: neither popped up
+        # and announced (alert) nor listed on the ground (listed). A one-star drop is only listed.
+        listed = by != 'party' or self.settings['drop_party'] is True
         found = dict(t=round(now, 2), object=drop['object'], item_id=item, map_id=character.map_id,
-                     name=self.name(item), value=unit, by=by, by_name=member['name'] if member else None)
+                     name=self.name(item), value=unit, by=by, by_name=member['name'] if member else None,
+                     alert=listed and (tier is None or tier >= 2), listed=listed)
+        if tier is not None:
+            found['tier'] = tier
         character.drops.append(found)
         run = character.run
         if run and run.status == 'active' and len(run.finds) < 100:
@@ -1690,6 +1730,7 @@ class Tracker:
                                     excluded=item in excluded.used))
         consumables.sort(key=lambda row: (row['excluded'], -(row['cost'] or 0), -row['used'], row['item_id']))
         notable = self.settings['notable_value']
+        tiers = self.settings['drop_tiers'] is True
         if character and character.character_id is not None:
             run.combat.player(character.character_id, character.name, True)
             for actor, member in (character.party or {}).items():
@@ -1732,10 +1773,12 @@ class Tracker:
                             remaining_upgrades=(e.get('piece') or {}).get('remaining_upgrades'),
                             excluded=label == EXCLUDED_LABEL,
                             notable=e['kind'] == 'loot' and label != EXCLUDED_LABEL and amount >= notable,
-                            # Picked up and worth showing with its price on the overlay (never one left out).
+                            # Picked up and worth showing with its price on the overlay (never one left out):
+                            # with 掉落分级提醒, two stars and up by its unit price, else as on the ground.
                             alert=e['kind'] == 'loot' and label != EXCLUDED_LABEL and (
-                                amount >= notable or (e.get('item_id') or 0) // 1_000_000 == 1
-                                or (e.get('item_id') or 0) // 10000 in (204, 207, 233)))
+                                drop_tier(unit) >= 2 if tiers else
+                                amount >= notable or always_shown(e.get('item_id') or 0)),
+                            **({'tier': drop_tier(unit)} if tiers and label != EXCLUDED_LABEL else {}))
                        for e, unit, label, amount in rows if e['kind'] == 'loot']
         recent_rows = loot_events[-RECENT:][::-1]
         loot_rows, stack_rows = [], {}

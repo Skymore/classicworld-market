@@ -176,3 +176,16 @@
 .ov-buffs .ending{opacity:.75}.ov-buffs .ending b{font-size:.85em}
 /* Clicks come through the system mouse, so hover may never show: keep the switches findable. */
 .ov .ov-switches{opacity:.55}.ov:hover .ov-switches{opacity:1}
+/* 掉落分级提醒: one to five stars (灰 蓝 紫 金 红), muted tones; the light themes take deeper ones. */
+.ov .t1{--tier:#9aa3aa}.ov .t2{--tier:#5b9bd5}.ov .t3{--tier:#a58bd0}.ov .t4{--tier:#e0b04f}.ov .t5{--tier:#e0604c}
+.ov-t-market .t1,.ov-t-cute .t1{--tier:#7d868c}.ov-t-market .t2,.ov-t-cute .t2{--tier:#2f6fae}.ov-t-market .t3,.ov-t-cute .t3{--tier:#7a5aa6}
+.ov-t-market .t4,.ov-t-cute .t4{--tier:#b07d16}.ov-t-market .t5,.ov-t-cute .t5{--tier:#c0392b}
+.ov-stars{flex:none;font-style:normal;color:var(--tier);letter-spacing:-.08em;margin-right:.25em;font-size:.95em}
+.ov-stars.small{font-size:.75em}
+.ov-drop.tier{color:var(--tier);padding:.15em .35em;border-radius:.25em;background:color-mix(in srgb,var(--tier) 16%,transparent);box-shadow:inset 3px 0 0 var(--tier)}
+.ov-drop.t4{animation:ov-tier-flash 1s ease-in-out 2}
+.ov-drop.t5{background:color-mix(in srgb,var(--tier) 26%,transparent);box-shadow:inset 3px 0 0 var(--tier),inset 0 0 0 1px #e0b04f;animation:ov-tier-flash 1s ease-in-out 4}
+.ov-ground-row.tier>span{color:var(--tier)}
+.ov-ground-row.t1>span{opacity:.75}
+.ov-toast.tier{background:color-mix(in srgb,var(--tier) 18%,transparent);border-left-color:var(--tier)}
+@keyframes ov-tier-flash{50%{background:color-mix(in srgb,var(--tier) 40%,transparent)}}

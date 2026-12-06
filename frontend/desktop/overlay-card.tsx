@@ -73,12 +73,54 @@ function chime(source: number, text: string | null | undefined) {
   }, 300);
 }
 
+/** A struck marimba note: instant attack, exponential decay; its 4th and 10th partials die away faster. */
+function strike(audio: AudioContext, out: AudioNode, hz: number, at: number, decay: number, level = 1) {
+  for (const [ratio, part] of [[1, 1], [4, 0.25], [10, 0.03]]) {
+    const tone = audio.createOscillator(), env = audio.createGain();
+    tone.frequency.value = hz * ratio;
+    env.gain.setValueAtTime(0.0001, at);
+    env.gain.exponentialRampToValueAtTime(part * level, at + 0.005);
+    env.gain.exponentialRampToValueAtTime(0.0001, at + decay / Math.sqrt(ratio));
+    tone.connect(env); env.connect(out); tone.start(at); tone.stop(at + decay + 0.05);
+  }
+}
+
+/** 掉落分级提醒: one marimba for every tier; a higher one has more notes, sits higher and plays
+ * faster. Groups go 当当当 · 当当 · 当: notes `step` apart inside a group, groups `gap` apart; the
+ * last note rings out (`ring`) over the `under` notes. */
+const TIER_SOUND: Record<number, { groups: number[][]; step: number; gap: number; ring: number; under: number[]; gain: number }> = {
+  2: { groups: [[262], [392]], step: 0, gap: 0.22, ring: 0.45, under: [], gain: 0.08 },                         // 当 · 当  C4 · G4
+  3: { groups: [[330, 392, 523]], step: 0.13, gap: 0, ring: 0.65, under: [262], gain: 0.09 },                  // 当当当  E4 G4 C5
+  4: { groups: [[392, 523, 659], [784]], step: 0.09, gap: 0.2, ring: 0.9, under: [392], gain: 0.1 },           // 当当当 · 当
+  5: { groups: [[523, 659, 784], [880, 988], [1047]], step: 0.07, gap: 0.17, ring: 1.2, under: [523, 784], gain: 0.11 }, // 当当当 · 当当 · 当
+};
+function tierChime(tier: number) {
+  const sound = TIER_SOUND[Math.min(5, Math.max(2, tier))];
+  try {
+    const audio = new AudioContext(), gain = audio.createGain();
+    gain.gain.value = sound.gain; gain.connect(audio.destination);
+    let at = audio.currentTime + 0.02;
+    sound.groups.forEach((group, g) => {
+      if (g) at += sound.gap;
+      group.forEach((hz, i) => {
+        if (i) at += sound.step;
+        const last = g === sound.groups.length - 1 && i === group.length - 1;
+        strike(audio, gain, hz, at, last ? sound.ring : 0.3);
+        if (last) sound.under.forEach(low => strike(audio, gain, low, at, sound.ring, 0.55));
+      });
+    });
+    setTimeout(() => audio.close(), (at - audio.currentTime + sound.ring) * 1000 + 300);
+  } catch { /* no audio device */ }
+}
+
 /** A valuable drop to pick up: a two-note chime, "有好东西掉了" (voice pack: drop_alert), then
  * the item's name in the same voice (voice/<lang>/item/<id>.mp3). An item outside the pack is
  * read by Windows speech, by the name nameOf() gives once the clip ends (a first drop's name
- * arrives with the price list). No price. */
-export function announceDrop(itemId: number, nameOf: () => string | null | undefined) {
-  try {
+ * arrives with the price list). No price. With 掉落分级提醒 (`tier` 2-5) the marimba of its tier
+ * instead, and "四星掉落" / "五星掉落" (drop_t4, drop_t5) for four and five stars. */
+export function announceDrop(itemId: number, nameOf: () => string | null | undefined, tier?: number) {
+  if (tier) tierChime(tier);
+  else try {
     const audio = new AudioContext(), gain = audio.createGain();
     gain.gain.value = 0.08; gain.connect(audio.destination);
     [988, 1319].forEach((hz, i) => {
@@ -88,19 +130,26 @@ export function announceDrop(itemId: number, nameOf: () => string | null | undef
     setTimeout(() => audio.close(), 600);
   } catch { /* no audio device */ }
   const named = () => { const name = nameOf(); return name && !name.startsWith('#') ? name : null; };
+  const [clip, phrase] = tier && tier >= 5 ? ['drop_t5', tr('五星掉落', 'Five-star drop')]
+    : tier === 4 ? ['drop_t4', tr('四星掉落', 'Four-star drop')] : ['drop_alert', tr('有好东西掉了', 'Valuable drop')];
   setTimeout(() => {
     speaking = speaking.then(async () => {
       const lang = language();
-      const played = await play(`voice/${lang}/drop_alert.mp3`) || (lang === 'ko' && await play('voice/en/drop_alert.mp3'));
+      const played = await play(`voice/${lang}/${clip}.mp3`) || (lang === 'ko' && await play(`voice/en/${clip}.mp3`));
       if (played) {
         if (!await play(`voice/${lang}/item/${itemId}.mp3`)) speak(named());
       } else {
-        const item = named(), phrase = tr('有好东西掉了', 'Valuable drop');
+        const item = named();
         speak(item ? `${phrase}，${item}` : phrase);
       }
     });
   }, 300);
 }
+
+/** 掉落分级提醒: the stars of a drop, in its tier's colour. */
+const Stars = ({ n, small = false }: { n: number; small?: boolean }) =>
+  <i className={'ov-stars' + (small ? ' small' : '')} aria-label={tr(`${n} 星`, `${n} stars`)}>{'★'.repeat(n)}</i>;
+const tierClass = (tier?: number) => tier ? ` tier t${tier}` : '';
 
 let lowHpAt = 0;
 /** "血量低" from the voice pack (voice/<lang>/hp_low.mp3), at most every 8 s. */
@@ -243,7 +292,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
   const box = (content: React.ReactNode) => <div className={`ov ov-${o.layout} ov-t-${o.theme || 'dark'}`} style={style} ref={cardRef}>
     {!run || !['standard', 'detailed', 'slim'].includes(o.layout) ? <div className="ov-site">mxd.ruit.me</div> : null}
     {prompt && <div className="ov-prompt warn" role="alert">⚠ {prompt}</div>}
-    {drop && <div className="ov-drop gold" role="status"><img src={itemIcon(drop.item_id)} alt="" />
+    {drop && <div className={'ov-drop gold' + tierClass(drop.tier)} role="status">{drop.tier ? <Stars n={drop.tier} /> : null}<img src={itemIcon(drop.item_id)} alt="" />
       {drop.by === 'me' ? tr('你打出：', 'You dropped: ') : drop.by === 'party' ? tr(`队友${drop.by_name ? ` ${drop.by_name} ` : ''}打出：`, `${drop.by_name || 'Party'} dropped: `) : tr('掉落：', 'Dropped: ')}
       {drop.name || `#${drop.item_id}`}{drop.value ? <b> {tr('约', '~')}{big(drop.value)}</b> : null}</div>}
     {content}{run && run.status !== 'ended' && <Controls paused={run.status !== 'active'} command={command} />}{grip}</div>;
@@ -279,7 +328,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     <Ground live={live} /></section>}
     {show('profit') && rule && <section className="ov-sec"><RateStat run={run} kind="points" rule={rule} /></section>}
     {show('buffs') && <Buffs live={live} settings={settings} tiles section voice={!!grip} />}
-    {party}{toast && <div className="ov-toast"><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
     <div className="ov-foot"><UpdateButton update={update} onUpdate={onUpdate} /><span className="ov-site">mxd.ruit.me</span></div></>);
   if (o.layout === 'compact') return box(<><div className="ov-line">{dot}
     {show('time') && <span><Clock3 size={I} style={ico} /><b>{clock(run.active_seconds)}</b></span>}
@@ -296,7 +345,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('level') && <div className="ov-row">{level}</div>}
     <Ground live={live} />
     {show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />}
-    {party}{toast && <div className="ov-toast"><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}</>);
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}</>);
   if (o.layout === 'rail') return box(<>
     <div className="ov-cell">{dot}<b>{clock(run.active_seconds)}</b></div>
     {show('exp_rate') && <RateMetrics run={run} kind="exp" />}
@@ -307,7 +356,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('dps') && <div className="ov-cell"><CrosshairIcon /><b>{big(run.dps)}</b><small>DPS</small></div>}
     {show('potions') && potion && <div className="ov-cell"><img src={itemIcon(potion.item_id)} alt="" />{tr('用', 'Used ')}{potion.used}</div>}
     {show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />}
-    {party}{toast && <div className="ov-toast"><img src={itemIcon(toast.item_id)} alt="" /><b>{big(toast.value)}</b></div>}</>);
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" /><b>{big(toast.value)}</b></div>}</>);
   const detailed = o.layout === 'detailed';
   return box(<>
     <div className="ov-head"><div className="ov-site">mxd.ruit.me</div>{dot}<b className="ov-job">{run.job_name || '—'} · Lv.{run.level ?? '—'}</b><span>{mapLabel(run)}</span>
@@ -328,13 +377,14 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     <Ground live={live} />
     {show('buffs') && <Buffs live={live} settings={settings} voice={!!grip} />}
     {party}
-    {toast && <div className="ov-toast"><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
+    {toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
   </>);
 }
 /** Valuable drops of this character or its party (newest first): still on the ground and for
  * how long (they vanish at about 120 s), who picked each up, or that nobody did. */
 function groundRows(live: Live | null) {
-  return (live?.characters || []).flatMap(c => c.drops || []).filter(d => d.how !== 'gone').sort((a, b) => b.t - a.t).slice(0, 4);
+  return (live?.characters || []).flatMap(c => c.drops || []).filter(d => d.how !== 'gone' && (d.listed ?? d.alert !== false))
+    .sort((a, b) => b.t - a.t).slice(0, 4);
 }
 function Ground({ live }: { live: Live | null }) {
   const now = live?.alive_at || Date.now() / 1000;
@@ -350,8 +400,8 @@ function Ground({ live }: { live: Live | null }) {
     return <b className={d.taker === 'other' ? 'warn' : 'ok'}>✓ {d.how === 'pet' ? tr(`${who}的宠物捡了`, `${who}'s pet`) : tr(`${who}捡了`, `${who}`)}</b>;
   };
   return <div className="ov-ground" aria-label={tr('掉落', 'Drops')}>{rows.map(d =>
-    <div className={'ov-ground-row' + (d.how ? ' done' : '')} key={`${d.object}@${d.t}`}>
-      <span><img src={itemIcon(d.item_id)} alt="" />{d.name && !d.name.startsWith('#') ? d.name : `#${d.item_id}`}
+    <div className={'ov-ground-row' + (d.how ? ' done' : '') + tierClass(d.tier)} key={`${d.object}@${d.t}`}>
+      <span>{d.tier ? <Stars n={d.tier} small /> : null}<img src={itemIcon(d.item_id)} alt="" />{d.name && !d.name.startsWith('#') ? d.name : `#${d.item_id}`}
         <small>{d.by === 'me' ? tr('你打的', 'yours') : d.by === 'party' ? d.by_name || tr('队友', 'party') : ''}</small></span>{status(d)}</div>)}</div>;
 }
 /** "更新到 vX" when the collector has a release ready (same as its window's footer). */

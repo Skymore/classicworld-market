@@ -4,6 +4,8 @@ import { language, tr } from './i18n';
 
 export interface LootRow {
   alert?: boolean;
+  /** 掉落分级提醒 on: stars (0-5) by its unit price; absent while off. */
+  tier?: number;
   t: number; kind: string; item_id: number; name: string | null; quantity: number;
   priced?: boolean; unit: number; basis: string | null; value: number; stats?: { key: string; value: number }[] | null; notable: boolean;
   /** 物品排除: left out of the run's money (value 0, basis 不计入). */
@@ -17,7 +19,12 @@ export interface Exclusions { loot: number[]; used: number[] }
 export type ExcludeKind = keyof Exclusions;
 /** A valuable item that just fell for this character or its party (grind_tracker.ground_drop). */
 export interface GroundDrop { t: number; object: number; item_id: number; name: string | null; value: number | null; by?: 'me' | 'party' | null; by_name?: string | null;
-  gone?: number; how?: 'expired' | 'gone' | 'picked' | 'pet'; taker?: 'me' | 'party' | 'other' | null; taker_name?: string | null }
+  gone?: number; how?: 'expired' | 'gone' | 'picked' | 'pet'; taker?: 'me' | 'party' | 'other' | null; taker_name?: string | null;
+  /** false when the overlay neither pops it up nor announces it (a party kill with drop_party off, a
+   * one-star drop); `listed` false: not on the ground list either. Older clients send neither: shown. */
+  alert?: boolean; listed?: boolean;
+  /** 掉落分级提醒 on: stars (1-5) by its unit price; absent while off. */
+  tier?: number }
 /** The player's own pet (grind_pets.view): fullness 0-100, out or back in the bag. */
 export interface Pet { serial: string; item_id: number; name: string | null; level: number | null; fullness: number | null; out: boolean; hungry: boolean }
 export interface Buff { source: number; name: string | null; seconds: number; total: number; item_id: number | null; pinned?: boolean; proc?: boolean; on?: number | null; ending?: boolean }
@@ -75,6 +82,10 @@ export interface GrindSettings {
   performance?: { enabled: boolean; exp_per_10k: number; income_per_10k: number; cost_per_10k?: number; per_hour?: number; other_per_10k?: number };
   /** 物品排除: item IDs whose loot counts no value / whose use counts no cost (at most 100 each). */
   exclude_enabled?: boolean; exclude_loot?: number[]; exclude_used?: number[];
+  /** Whether drops from a party member's kills alert too (default true). */
+  drop_party?: boolean;
+  /** 掉落分级提醒: drops alert in one to five stars by unit price (default false). */
+  drop_tiers?: boolean;
 }
 
 /** The settings change that adds (`exclude`) or takes back `item` in one exclusion list. */
