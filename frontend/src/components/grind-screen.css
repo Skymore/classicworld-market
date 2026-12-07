@@ -1,0 +1,11 @@
+/* 网页读屏 panel on top of 我的记录. */
+.grind-screen{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 14px;border-bottom:1px solid var(--rule);font-size:13px;font-variant-numeric:tabular-nums}
+.grind-screen>b{font-size:14px}
+.grind-screen .hint{color:var(--ink-3);min-width:0;flex:1 1 220px}
+.grind-screen .stats{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;flex:1 1 auto;min-width:0}
+.grind-screen .stats small{color:var(--ink-3)}
+.grind-screen .stats i{font-style:normal;font-weight:700;color:var(--maple-ink)}
+.grind-screen .stats i.warn{color:var(--ink-3)}
+.grind-screen .btn{margin-left:auto}
+.grind-screen .error{flex-basis:100%;margin:0;color:var(--maple-ink);font-size:12px}
+.grind-screen.on{background:var(--maple-tint)}

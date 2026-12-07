@@ -11,12 +11,14 @@
 
 pub mod channel;
 pub mod font;
+pub mod grind;
 pub mod image;
 pub mod map;
 pub mod name;
 pub mod pipeline;
 pub mod row;
 pub mod session;
+pub mod status;
 pub mod templates;
 pub mod window;
 

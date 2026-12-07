@@ -11,6 +11,7 @@ import { RunDetail, Spark, big, clock, signed, span, when, type Comparison, type
 import { GrindHistory } from "../components/grind-history";
 import { listedRun } from "../components/grind-periods";
 import { GrindShare } from "../components/grind-share";
+import { ScreenTracker } from "../components/grind-screen";
 import { embeddedHost } from "../lib/embed";
 import { copyCard, drawCard, saveCard } from "../lib/grind-card";
 import { LiveView as ClientLive } from "../../desktop/grind-live";
@@ -94,6 +95,8 @@ function Hub() {
 }
 
 type ListRun = GrindRun & { row: number; share_code: string | null };
+/** Recorded on the website from a shared game window (EXP only: no loot, money or kills). */
+const screenRun = (run: object) => (run as { source?: string }).source === "screen";
 type OpenRun = GrindRun & { id: string; status?: string; live_at: number };
 
 /** The account's open runs, pushed by its clients every few seconds. */
@@ -102,12 +105,15 @@ function useLive(enabled: boolean) {
     enabled, refetchInterval: 10_000, refetchIntervalInBackground: false, staleTime: 5_000 });
 }
 
+/** Why a run waits, also for runs read from the screen on the website. */
+const SITE_PAUSE_LABELS: Record<string, [string, string]> = { ...PAUSE_LABELS, screen: ["读不到状态栏", "Status bar not visible"] };
+
 function LiveBadge({ run }: { run: OpenRun }) {
   const words = useWords();
   const paused = run.status === "paused";
   // Why it waits: "连接中断" (the capture lost the game connection; a channel change
   // restores it) reads very differently from standing idle.
-  const reason = PAUSE_LABELS[(run as { pause_reason?: string | null }).pause_reason || ""];
+  const reason = SITE_PAUSE_LABELS[(run as { pause_reason?: string | null }).pause_reason || ""];
   return <span className={"grind-live-badge" + (paused ? " paused" : "")}>{paused ? words(...(reason || ["已暂停", "Paused"])) : words("实时", "Live")}</span>;
 }
 
@@ -120,7 +126,7 @@ function LiveStrip({ runs }: { runs: OpenRun[] }) {
       {runs.map((run) => (
         <SiteLink key={run.id} className="grind-live-card" href={`/grind/live/${run.id}`}>
           <LiveBadge run={run} />
-          <span className="who"><b>{run.map_name || "—"}</b> <small>{run.character?.name} · {run.job_name} {run.level ?? ""}</small></span>
+          <span className="who"><b>{run.map_name || (screenRun(run) ? words("网页读屏", "Screen reader") : "—")}</b> <small>{[run.character?.name, run.job_name].filter(Boolean).join(" · ")} {run.level != null ? `Lv ${run.level}` : ""}</small></span>
           <span><small>{words("时长", "Length")}</small> {span(run.active_seconds, en)}</span>
           <span><small>{words("经验", "EXP")}</small> {big(run.exp_per_hour, en)}<small>/{words("时", "h")}</small></span>
           <span className={run.net_per_hour ? "money" : undefined}><small>{words("收益", "Profit")}</small> {signed(run.net_per_hour, en)}<small>/{words("时", "h")}</small></span>
@@ -245,11 +251,13 @@ function MyRuns() {
         </div>
       </div>
     );
+  const tracker = embeddedHost ? null : <ScreenTracker csrf={account.data?.csrf || ""} />;
   if (query.isLoading) return <Loading />;
   if (query.isError) return <ErrorState retry={() => void query.refetch()} />;
   if (!runs.length)
     return (
       <>
+      {tracker}
       <LiveStrip runs={open} />
       {!open.length && <div className="grind-empty">
         <p>{words("还没有同步的记录。在客户端「账号」里登录这个账号，刷完的每一场都会出现在这里。", "No runs yet. Sign in to this account in the client's Account tab and every finished run appears here.")}</p>
@@ -259,6 +267,7 @@ function MyRuns() {
     );
   return (
     <>
+    {tracker}
     <LiveStrip runs={open} />
     <GrindHistory runs={runs} t={words} english={en} idOf={(run) => String(run.row)} shared={(run) => !!run.share_code}
       row={(run, className, children) => <SiteLink className={className} href={`/grind/run/${run.row}`}>{children}</SiteLink>} />

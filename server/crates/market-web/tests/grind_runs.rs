@@ -323,3 +323,55 @@ fn everyone_sees_runs_without_names() {
         (Some("野猪的领土"), Some("野猪"), Some("双枝短刀"))
     ); // items, mobs and maps stay
 }
+
+#[tokio::test]
+async fn screen_runs_belong_to_the_account_without_a_device() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let now = unix_now();
+    let me = account(&db, "screen-me").await;
+    let collector = grind_runs::screen_collector(&db.pool, me).await.unwrap();
+    // One row per account, never active (no token login, not a device, not on the board).
+    assert_eq!(grind_runs::screen_collector(&db.pool, me).await.unwrap(), collector);
+    let (active, source): (bool, String) =
+        sqlx::query_as("SELECT active, source FROM collectors WHERE id=$1")
+            .bind(collector)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!active);
+    assert_eq!(source, "screen");
+
+    // A page may send anything; only what the status bar shows is kept.
+    let posted = json!({"id": "c".repeat(32), "status": "active", "started_at": now - 1800.0,
+        "active_seconds": 1700, "level": 75, "exp": 812345, "exp_per_hour": 1720000,
+        "exp_percent": 59.89, "net": 99999999, "kills": 5000, "map_id": 10004141,
+        "loot": [{"item_id": 4000049, "quantity": 9, "value": 99999999}],
+        "rate_history": [{"t": now - 60.0, "clock": now - 60.0, "exp": 1700000, "net": 5}]});
+    let run = grind_runs::screen_run_value(&posted).unwrap();
+    assert_eq!(run["source"], "screen");
+    assert_eq!(run["net"], 0);
+    assert_eq!(run["kills"], 0);
+    assert!(run.get("loot").is_none() && run.get("map_id").is_none());
+    assert!(run["rate_history"][0].get("net").is_none());
+    assert_eq!(run["character"]["level"], 75);
+    assert_eq!(run["consumables"], json!([]));
+    assert_eq!(run["mobs"], json!([]));
+
+    assert_eq!(grind_runs::store_live(&db.pool, collector, &[run.clone()], now).await.unwrap(), 1);
+    let live = grind_runs::live_of(&db.pool, me).await.unwrap();
+    assert_eq!(live[0]["source"], "screen");
+    assert_eq!(live[0]["exp_percent"], 59.89);
+    let code = grind_runs::live_share_code(&db.pool, me, &"c".repeat(32)).await.unwrap().unwrap();
+    assert_eq!(grind_runs::watch_run(&db.pool, &code).await.unwrap().unwrap().0["level"], 75);
+
+    let mut ended = run.clone();
+    ended["status"] = json!("ended");
+    ended["ended_at"] = json!(now);
+    let row = grind_runs::store(&db.pool, collector, &ended, now).await.unwrap().unwrap();
+    assert!(grind_runs::owns(&db.pool, me, row).await.unwrap());
+    let listed = grind_runs::runs_of(&db.pool, me, 50).await.unwrap();
+    assert_eq!(listed[0]["source"], "screen");
+    assert_eq!(listed[0]["exp"], 812345);
+}

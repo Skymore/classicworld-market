@@ -45,6 +45,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/collector/grind-live", post(live_push))
         .route("/api/v1/grind/share/{code}", get(shared))
         .route("/api/v1/grind/live", get(my_live))
+        .route("/api/v1/grind/screen/live", post(screen_live))
+        .route("/api/v1/grind/screen/run", post(screen_run))
         .route("/api/v1/grind/live/{run}/share", post(share_live))
         .route("/api/v1/grind/watch/{code}", get(watch))
         .route("/api/v1/grind/runs", get(my_runs))
@@ -695,6 +697,129 @@ async fn live_push(State(state): State<AppState>, headers: HeaderMap, body: Byte
     };
     match store_live(&state.db, collector, &runs, unix_now()).await {
         Ok(kept) => Json(json!({"ok": true, "runs": kept})).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// The fields a run read from the screen on the website may carry (only what the status bar
+/// shows: no loot, money or kills, so nothing on the map and money boards comes from a page).
+const SCREEN_FIELDS: [&str; 18] = [
+    "id",
+    "status",
+    "pause_reason",
+    "started_at",
+    "ended_at",
+    "active_seconds",
+    "idle_seconds",
+    "level",
+    "level_start",
+    "exp",
+    "exp_now",
+    "exp_percent",
+    "exp_per_hour",
+    "exp_per_hour_5m",
+    "exp_per_hour_1m",
+    "percent_per_hour",
+    "eta_seconds",
+    "rate_history",
+];
+
+/// A run from the website's screen reader, cut down to `SCREEN_FIELDS` and marked
+/// `source: "screen"`; None when it is not an object.
+pub fn screen_run_value(run: &Value) -> Option<Value> {
+    let fields = run.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in SCREEN_FIELDS {
+        if let Some(value) = fields.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(Value::Array(points)) = out.get_mut("rate_history") {
+        // Only the EXP rate is read; each point keeps its times and EXP.
+        points.truncate(64);
+        for point in points.iter_mut() {
+            if let Some(object) = point.as_object_mut() {
+                object.retain(|k, _| matches!(k.as_str(), "t" | "clock" | "exp"));
+            }
+        }
+    }
+    let level = out.get("level").cloned().unwrap_or(Value::Null);
+    out.insert("character".into(), json!({"level": level}));
+    out.insert("source".into(), json!("screen"));
+    out.insert("kills".into(), json!(0));
+    out.insert("net".into(), json!(0));
+    // The pages draw these lists for every run.
+    for key in ["consumables", "mobs", "drops", "segments", "buffs", "attacks", "casts"] {
+        out.insert(key.into(), json!([]));
+    }
+    Some(Value::Object(out))
+}
+
+/// The account's own row for runs read from the screen on the website. Never active: it
+/// has no usable token, is not a device and is not on the contributor board; it only owns
+/// runs, so the account's live view, history and share links treat them like a client's.
+pub async fn screen_collector(db: &PgPool, account: i64) -> sqlx::Result<i64> {
+    let mut token = [0u8; 32];
+    getrandom::getrandom(&mut token).expect("rng");
+    sqlx::query_scalar(
+        "INSERT INTO collectors (public_id, token_hash, source, account_id, active, listed)
+         VALUES ($1, $2, 'screen', $3, false, false)
+         ON CONFLICT (public_id) DO UPDATE SET account_id = excluded.account_id
+         RETURNING id",
+    )
+    .bind(format!("web-grind-{account}"))
+    .bind(crate::auth::token_hash(&hex::encode(token)))
+    .bind(account)
+    .fetch_one(db)
+    .await
+}
+
+async fn screen_account(state: &AppState, headers: &HeaderMap, scope: &str, per_minute: usize) -> Result<i64, Response> {
+    let session = crate::contributors::writable(state, headers).await?;
+    if !state.limiter.allow(&format!("{scope}:{}", session.id), per_minute) {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, "Rate limited"));
+    }
+    screen_collector(&state.db, session.id).await.map_err(internal)
+}
+
+/// `POST /api/v1/grind/screen/live {runs: [run]}`: the open run of the website's screen
+/// reader (an empty list when it stops), shown in the account's live view and watch links.
+async fn screen_live(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let collector = match screen_account(&state, &headers, "grind-screen-live", 30).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let runs = (body.len() <= MAX_RUN)
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+        .and_then(|v| v.get("runs").and_then(Value::as_array).cloned());
+    let Some(runs) = runs else {
+        return error(StatusCode::BAD_REQUEST, "Invalid live runs");
+    };
+    let runs: Vec<Value> = runs.iter().take(1).filter_map(screen_run_value).collect();
+    match store_live(&state.db, collector, &runs, unix_now()).await {
+        Ok(kept) => Json(json!({"ok": true, "runs": kept})).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// `POST /api/v1/grind/screen/run {run}`: a finished run of the website's screen reader,
+/// kept in the account's history; also clears its live row.
+async fn screen_run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let collector = match screen_account(&state, &headers, "grind-screen-run", 20).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some(run) = body_run(&body).and_then(|run| screen_run_value(&run)) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid grind run");
+    };
+    let now = unix_now();
+    match store(&state.db, collector, &run, now).await {
+        Ok(Some(id)) => {
+            let _ = store_live(&state.db, collector, &[], now).await;
+            Json(json!({"ok": true, "row": id})).into_response()
+        }
+        Ok(None) => error(StatusCode::BAD_REQUEST, "Invalid grind run"),
         Err(e) => internal(e),
     }
 }

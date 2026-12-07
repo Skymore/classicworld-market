@@ -1,0 +1,37 @@
+[
+ {
+  "file": "n27-a.gray",
+  "w": 1080,
+  "h": 80,
+  "level": 75,
+  "exp_percent": 59.89
+ },
+ {
+  "file": "n27-b.gray",
+  "w": 1080,
+  "h": 80,
+  "level": 75,
+  "exp_percent": 60.64
+ },
+ {
+  "file": "w-a.gray",
+  "w": 1080,
+  "h": 80,
+  "level": 74,
+  "exp_percent": 90.55
+ },
+ {
+  "file": "w-b.gray",
+  "w": 1080,
+  "h": 80,
+  "level": 74,
+  "exp_percent": 90.71
+ },
+ {
+  "file": "black.gray",
+  "w": 1080,
+  "h": 80,
+  "level": null,
+  "exp_percent": null
+ }
+]

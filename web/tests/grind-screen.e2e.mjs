@@ -1,0 +1,154 @@
+// 网页读屏 on /grind: the shared window is a canvas showing real status bar frames
+// (server/crates/market-core/tests/data/status, a 2560x1440 recording, name blanked) at the bottom
+// of a game-sized picture. The page's worker reads level and EXP % with web/grind/reader.wasm,
+// pushes the open run, and saves it when stopped; the live page and the run page show it.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const web = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const frames = fileURLToPath(new URL('../../server/crates/market-core/tests/data/status/', import.meta.url));
+const gray = async (name) => [...await readFile(path.join(frames, name))];
+const bars = { a: await gray('n27-a.gray'), b: await gray('n27-b.gray') };   // Lv 75 at 59.89% and 60.64%
+
+// What the site keeps of a run read from the screen (grind_runs::screen_run_value).
+const FIELDS = ['id', 'status', 'pause_reason', 'started_at', 'ended_at', 'active_seconds', 'idle_seconds', 'level', 'level_start',
+  'exp', 'exp_now', 'exp_percent', 'exp_per_hour', 'exp_per_hour_5m', 'exp_per_hour_1m', 'percent_per_hour', 'eta_seconds', 'rate_history'];
+const kept = (run) => ({ ...Object.fromEntries(FIELDS.filter((k) => k in run).map((k) => [k, run[k]])),
+  character: { level: run.level }, source: 'screen', kills: 0, net: 0,
+  consumables: [], mobs: [], drops: [], segments: [], buffs: [], attacks: [], casts: [] });
+let live = [];
+const saved = [];
+const pushes = [];
+
+const json = (res, data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
+const type = (file) => file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.wasm') ? 'application/wasm'
+  : file.endsWith('.svg') ? 'image/svg+xml' : 'text/html';
+const body = (req) => new Promise((resolve) => { let s = ''; req.on('data', (c) => { s += c; }); req.on('end', () => resolve(JSON.parse(s || '{}'))); });
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://fixture');
+  if (url.pathname === '/api/v1/account') return json(res, { signed_in: true, public_id: 'me', csrf: 'token', nickname: '测试', stats: {} });
+  if (url.pathname === '/api/v1/grind/screen/live') {
+    assert.equal(req.headers['x-csrf-token'], 'token');
+    const { runs } = await body(req);
+    pushes.push(runs);
+    live = runs.map((r) => ({ ...kept(r), live_at: Date.now() / 1000 }));
+    return json(res, { ok: true, runs: live.length });
+  }
+  if (url.pathname === '/api/v1/grind/screen/run') {
+    const { run } = await body(req);
+    saved.push(kept(run));
+    live = [];
+    return json(res, { ok: true, row: saved.length });
+  }
+  if (url.pathname === '/api/v1/grind/live') return json(res, { runs: live });
+  if (url.pathname === '/api/v1/grind/runs') return json(res, { runs: saved.map((r, i) => ({ ...r, row: i + 1, share_code: null, segment_count: 0 })) });
+  const one = url.pathname.match(/^\/api\/v1\/grind\/runs\/(\d+)$/);
+  if (one) return json(res, { row: Number(one[1]), run: saved[Number(one[1]) - 1], share_code: null, comparison: null });
+  if (url.pathname.endsWith('/events')) { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(': ok\n\n'); return; }
+  if (url.pathname.startsWith('/api/')) return json(res, {});
+  const rel = url.pathname.startsWith('/web/') ? url.pathname.slice(5) : 'index.html';
+  const file = path.resolve(web, rel);
+  if (!file.startsWith(web)) { res.writeHead(404); return res.end(); }
+  try { res.setHeader('Content-Type', type(file)); res.end(await readFile(file)); } catch { res.writeHead(404); res.end(); }
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const origin = `http://127.0.0.1:${server.address().port}`;
+const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+
+try {
+  const errors = [];
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.clock.install();
+  await page.addInitScript(({ bars }) => {
+    // The "game window": a busy picture with the status bar strip at the bottom.
+    const canvas = document.createElement('canvas');
+    canvas.width = 1600; canvas.height = 900;
+    const g = canvas.getContext('2d');
+    const draw = (which) => {
+      for (let y = 0; y < 820; y += 20) for (let x = 0; x < 1600; x += 20) {
+        g.fillStyle = `hsl(${(x * 7 + y * 13) % 360} 60% ${30 + ((x + y) % 40)}%)`;
+        g.fillRect(x, y, 20, 20);
+      }
+      const bar = g.createImageData(1080, 80), src = bars[which];
+      for (let i = 0; i < src.length; i++) { bar.data[i * 4] = bar.data[i * 4 + 1] = bar.data[i * 4 + 2] = src[i]; bar.data[i * 4 + 3] = 255; }
+      g.putImageData(bar, 260, 820);
+    };
+    draw('a');
+    window.__showBar = draw;
+    window.__shared = 0;
+    // A stream of a canvas made at the call (one made by an init script crashes headless Edge), copying the picture.
+    navigator.mediaDevices.getDisplayMedia = async () => {
+      window.__shared++;
+      const shown = document.createElement('canvas');
+      shown.width = canvas.width; shown.height = canvas.height;
+      const copy = () => shown.getContext('2d').drawImage(canvas, 0, 0);
+      copy();
+      setInterval(copy, 100);
+      return shown.captureStream(5);
+    };
+  }, { bars });
+  await page.goto(origin + '/grind?lang=zh');
+  const panel = page.locator('[data-grind-screen]');
+  await panel.waitFor();
+  assert.match(await panel.innerText(), /网页读屏/);
+  await page.locator('[data-screen-start]').click();
+  const stats = page.locator('[data-screen-stats]');
+  // Frames go to the worker every 0.5 s of the page's (installed) clock.
+  const until = async (pattern, what) => {
+    for (let i = 0; i < 80; i++) {
+      await page.clock.runFor(500);
+      await page.waitForTimeout(150);
+      if (pattern.test(await stats.innerText().catch(() => ''))) return;
+    }
+    throw new Error(`${what}: ${await stats.innerText().catch(() => '')}`);
+  };
+  await until(/Lv 75\s*59\.89%/, 'first reading');
+  await page.evaluate(() => window.__showBar('b'));
+  await until(/60\.64%/, 'the EXP went up');
+  // Keep reading for over a minute of active time (5 s steps: no gap) so the run is kept.
+  for (let i = 0; i < 14; i++) { await page.clock.runFor(5000); await page.waitForTimeout(250); }
+  assert.ok(pushes.length >= 1, 'the open run was pushed');
+  const pushed = pushes.at(-1)[0];
+  assert.equal(pushed.level, 75);
+  assert.equal(pushed.exp_percent, 60.64);
+  assert.equal(pushed.exp, Math.round(0.0075 * 2693603), 'the gain between the two readings');
+  assert.equal(await page.evaluate(() => window.__shared), 1);
+  // The open run is on the list as a live card, linking to its live page.
+  await page.clock.runFor(10_000);
+  const card = page.locator('.grind-live-card');
+  await card.waitFor();
+  assert.match(await card.innerText(), /网页读屏/);
+  assert.match(await card.innerText(), /Lv 75/);
+  if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-on.png') });
+
+  await page.locator('[data-screen-stop]').click();
+  await page.locator('[data-screen-start]').waitFor();
+  assert.equal(saved.length, 1, 'stopping saves the run');
+  assert.equal(saved[0].status, 'ended');
+  assert.ok(saved[0].active_seconds >= 60, String(saved[0].active_seconds));
+  assert.equal(saved[0].exp, pushed.exp);
+  assert.equal(live.length, 0);
+
+  // The live page (the client's live view) and the run page draw a run with EXP only.
+  live = [{ ...kept(pushed), live_at: Date.now() / 1000 }];
+  await page.goto(origin + `/grind/live/${pushed.id}?lang=zh`);
+  await page.locator('.grind-live-view').waitFor();
+  assert.match(await page.locator('.grind-page-run').innerText(), /分享实时链接/);
+  if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-live.png'), fullPage: true });
+  live = [];
+  await page.goto(origin + '/grind/run/1?lang=zh');
+  await page.locator('.grind-page-run').waitFor();
+  await page.waitForTimeout(300);
+  if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-run.png'), fullPage: true });
+  assert.deepEqual(errors, []);
+  console.log('grind-screen e2e: ok');
+} finally {
+  await browser.close();
+  server.close();
+}

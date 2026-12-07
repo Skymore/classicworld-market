@@ -9,3 +9,6 @@
 
 # Generated vendor chunks; review the frontend TypeScript sources.
 web/react/chunks/*.js -diff linguist-generated=true
+
+# Raw status bar frames for the grind screen reader's tests: bytes, not text.
+/server/crates/market-core/tests/data/status/*.gray binary

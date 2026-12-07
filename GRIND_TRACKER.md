@@ -244,6 +244,17 @@ v0.7.15 刷图页“战斗统计”显示角色、近 30 秒 DPS、总伤害和�
 
 迁移 `0053_grind_runs.sql` 新增 `grind_runs`、`grind_shares`。
 
+### 网页读屏
+
+不装客户端也能在网站记录一场（参照枫记 fj.need.run 和 metaroad.gg 的做法）：`/grind`「我的记录」顶部的“网页读屏”，点“共享游戏窗口”用浏览器的屏幕共享（`getDisplayMedia`）选游戏窗口，浏览器每 0.5 秒取一帧交给 Web Worker（`web/grind/reader-worker.js`）里的 `web/grind/reader.wasm` 读底部状态栏。画面只在浏览器里处理，上传的只有读出的数字。需要登录（上传要会话和 CSRF）；手机浏览器没有屏幕共享，不显示。
+
+- 读什么（`server/crates/market-core/src/reader/status.rs`）：状态栏“EXP.”标签定位（UI 缩放 0.7～3.2 倍，先缩到 1 倍粗搜，再在原尺寸精修，之后每帧在上次位置附近找），右边 `[59.89%]` 按 `[\d{1,3}.\d\d%]` 逐字匹配客户端的经验数字贴图，左边橙色等级方块读等级；哪一步对不上就不出读数。模板 `market-core/assets/status.json` 由 `server/tools/build_status_templates.py` 从 UI.wz 导出的 PNG 生成（`StatusBar.img/gauge/number`、`_Canvas/StatusBar.img/canvas:gaugeLabel`、`_Canvas/Basic.img/LevelNo`）。小地图的地名表来自市场采集，没有刷怪地图，所以网页读屏不记地图。
+- 记账（`frontend/src/lib/grind-screen.ts`）：同一读数连续读到两次才采信；同级百分比上升按 `grind_data.EXP_TO_NEXT`（前端副本 `frontend/src/lib/exp-table.ts`）换算经验，升一级加旧级剩余和新级已有部分，同级下降 15% 以内记为死亡损失，更大的下降或跳级当成换人/误读，从新值重新开始；两次读数相隔超过 30 秒不算有效时长，显示“读不到状态栏”暂停。
+- 同步：记录中每 10 秒 `POST /api/v1/grind/screen/live`，结束时有效时长满 60 秒的 `POST /api/v1/grind/screen/run`，不满就清掉实时行。服务端（`grind_runs::screen_run_value`）只留经验类字段，标 `source: "screen"`，掉落、金币、击杀一律不收（网页伪造不进收益和地图榜）。记录挂在账号自己的一个 `collectors` 行上（`web-grind-<账号>`，`source='screen'`、`active=false`：没有可用令牌、不算设备、不上贡献榜），所以实时卡片、实时页、实时观看链接、历史和 `/g/` 分享都和客户端的记录一样。关掉页面没点结束时，和客户端离线一样 15 分钟后按最后一次同步存成临时记录。
+- 读屏状态在模块里（`frontend/src/components/grind-screen.tsx`），站内切换页面不中断；关闭标签页前浏览器会提示。
+- 构建 WASM：`server/tools/build_grind_reader_wasm.sh`（只要 `wasm32-unknown-unknown` 目标，不需要 wasm-bindgen；`grind-reader-wasm` 用 C 接口，胶水是 `reader-worker.js`），重建后同时改 `reader-worker.js` 的 `READER_VERSION` 和 `grind-screen.ts` 里 Worker 地址的版本参数。
+- 测试：`cargo test -p market-core --test status_frames`（两段真实录像的状态栏帧，角色名已抹掉；客户端贴图 1～2.8 倍合成帧；整帧耗时）、`cargo test -p grind-reader-wasm`、`cargo test -p market-web --test grind_runs`、`node --test web/tests/grind-screen.test.mjs`、`node web/tests/grind-screen.e2e.mjs`（假的屏幕共享流放真实帧，走完开始、读数、同步、结束、实时页和记录页）。
+
 ## 设置跟账号同步
 
 刷图设置分两份：跟账号走的一份存在账号数据里（`account_data` 偏好 `grind.settings`，一个 JSON 对象，只记选过的项），留在每台电脑上的存在 `captures/grind/settings.json`。

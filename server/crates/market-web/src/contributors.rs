@@ -419,7 +419,7 @@ pub(crate) async fn link_collector(
     let linked = sqlx::query("UPDATE collectors SET account_id=$2 WHERE id=$1 AND active AND (account_id IS NULL OR account_id=$2)")
         .bind(collector).bind(account).execute(&mut *tx).await?.rows_affected() == 1;
     if linked {
-        sqlx::query("UPDATE accounts a SET nickname=c.nickname,listed=c.listed,nickname_temporary=c.nickname_temporary FROM collectors c WHERE a.id=$1 AND c.id=$2 AND a.nickname_temporary AND c.nickname<>'' AND (SELECT count(*) FROM collectors WHERE account_id=a.id)=1")
+        sqlx::query("UPDATE accounts a SET nickname=c.nickname,listed=c.listed,nickname_temporary=c.nickname_temporary FROM collectors c WHERE a.id=$1 AND c.id=$2 AND a.nickname_temporary AND c.nickname<>'' AND (SELECT count(*) FROM collectors WHERE account_id=a.id AND active)=1")
             .bind(account).bind(collector).execute(&mut *tx).await?;
     }
     Ok(linked)
