@@ -1,28 +1,88 @@
-//! The website grind tracker's reading session: the status bar's level and EXP
-//! percentage each frame. (The minimap reader's catalog holds market maps, not
-//! hunting grounds, so the map is not read from the screen.)
+//! The website grind tracker's reading session, from the status bar's EXP label:
+//! - every frame: level, EXP %, HP and MP (status.rs);
+//! - every frame: new system messages at the bottom right, as mesos and pickups (notices.rs);
+//! - once a second: the quickslot's item counts, and what each slot holds, told from its icon
+//!   when a count first shows there (and again now and then).
+//!
+//! (The minimap reader's catalog holds market maps, not hunting grounds, so the map is not read.)
 
 use serde::Serialize;
 
-use super::status::{read_status, status_version, StatusCache, StatusRead};
+use super::notices::{parse, read_notices, Event, NoticeTracker};
+use super::status::{identify_slot, read_quickslot, read_status, status_version, StatusCache, StatusRead};
 use super::Rgba;
+
+/// The quickslot is read this often.
+pub const QUICKSLOT_EVERY_MS: f64 = 1000.0;
+/// A slot's item is told again after this long (the player may swap potions).
+const IDENTIFY_EVERY_MS: f64 = 60_000.0;
 
 #[derive(Default)]
 pub struct GrindSession {
     status: StatusCache,
+    notices: NoticeTracker,
+    quickslot_at: Option<f64>,
+    /// Per slot: (item, when told), and the last count seen.
+    items: [Option<(Option<u32>, f64)>; 8],
+    counts: [Option<u32>; 8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Slot {
+    pub count: Option<u32>,
+    pub item_id: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct GrindStep {
     pub status: Option<StatusRead>,
+    /// On frames the quickslot was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quickslot: Option<Vec<Slot>>,
+    /// Mesos and pickups first seen on this frame (EXP comes from the bar).
+    pub events: Vec<Event>,
     pub templates: &'static str,
 }
 
 impl GrindSession {
-    pub fn push(&mut self, frame: &Rgba, _ts_ms: f64) -> GrindStep {
-        GrindStep {
-            status: read_status(frame, &mut self.status),
-            templates: status_version(),
+    pub fn push(&mut self, frame: &Rgba, ts_ms: f64) -> GrindStep {
+        let status = read_status(frame, &mut self.status);
+        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), templates: status_version() };
+        let Some(status) = status else {
+            return step;
+        };
+        let label = status.label;
+        let fresh = self.notices.push(&read_notices(frame, label));
+        step.events = fresh
+            .iter()
+            .filter_map(|t| parse(t))
+            .filter(|e| !matches!(e, Event::Exp { .. }))
+            .collect();
+        let due = self.quickslot_at.is_none_or(|at| ts_ms - at >= QUICKSLOT_EVERY_MS || ts_ms < at);
+        if due {
+            self.quickslot_at = Some(ts_ms);
+            if let Some(counts) = read_quickslot(frame, label) {
+                let mut slots = Vec::with_capacity(8);
+                for (i, count) in counts.iter().enumerate() {
+                    // A count that shows up, or goes up (restocked, or another stack moved in).
+                    let appeared = match (count, self.counts[i]) {
+                        (Some(now), Some(before)) => *now > before,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    let stale = self.items[i].is_some_and(|(_, at)| ts_ms - at >= IDENTIFY_EVERY_MS || ts_ms < at);
+                    if count.is_none() {
+                        self.items[i] = None;
+                    } else if appeared || stale || self.items[i].is_none() {
+                        self.items[i] = Some((identify_slot(frame, label, i), ts_ms));
+                    }
+                    self.counts[i] = *count;
+                    slots.push(Slot { count: *count, item_id: self.items[i].and_then(|(id, _)| id) });
+                }
+                step.quickslot = Some(slots);
+            }
         }
+        step.status = Some(status);
+        step
     }
 }

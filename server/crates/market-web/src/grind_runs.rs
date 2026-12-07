@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use sqlx::PgPool;
 
 use crate::api::{bearer, error, internal, reader, ClientAddr};
@@ -701,9 +702,10 @@ async fn live_push(State(state): State<AppState>, headers: HeaderMap, body: Byte
     }
 }
 
-/// The fields a run read from the screen on the website may carry (only what the status bar
-/// shows: no loot, money or kills, so nothing on the map and money boards comes from a page).
-const SCREEN_FIELDS: [&str; 18] = [
+/// The fields a run read from the screen on the website keeps as sent: what the status bar shows.
+/// Mesos, pickups and potions used come as raw counts and are priced here (`price_screen_run`);
+/// kills are not read, so nothing on the map boards comes from a page.
+const SCREEN_FIELDS: [&str; 19] = [
     "id",
     "status",
     "pause_reason",
@@ -722,9 +724,15 @@ const SCREEN_FIELDS: [&str; 18] = [
     "percent_per_hour",
     "eta_seconds",
     "rate_history",
+    "vitals",
 ];
 
-/// A run from the website's screen reader, cut down to `SCREEN_FIELDS` and marked
+fn bounded(v: Option<&Value>, max: f64) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|n| n.is_finite() && (0.0..=max).contains(n))
+}
+
+/// A run from the website's screen reader, cut down to `SCREEN_FIELDS` plus checked raw counts
+/// (`mesos`, `loot` as names and quantities, `consumables` as item IDs and uses), marked
 /// `source: "screen"`; None when it is not an object.
 pub fn screen_run_value(run: &Value) -> Option<Value> {
     let fields = run.as_object()?;
@@ -743,16 +751,179 @@ pub fn screen_run_value(run: &Value) -> Option<Value> {
             }
         }
     }
+    let loot: Vec<Value> = fields
+        .get("loot")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(100)
+        .filter_map(|row| {
+            let name = row.get("name")?.as_str()?.trim();
+            let quantity = bounded(row.get("quantity"), 100_000.0)?;
+            (!name.is_empty() && name.len() <= 60 && quantity >= 1.0)
+                .then(|| json!({"name": name, "quantity": quantity.round(), "t": bounded(row.get("t"), 1e11)}))
+        })
+        .collect();
+    let used: Vec<Value> = fields
+        .get("consumables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(8)
+        .filter_map(|row| {
+            // Not known (None) is fine; an ID outside potions and food is not a potion.
+            let item = match row.get("item_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64().filter(|id| (2_000_000..2_100_000).contains(id))?),
+            };
+            let used = bounded(row.get("used"), 100_000.0)?;
+            let slot = bounded(row.get("slot"), 7.0);
+            (used >= 1.0).then(|| json!({"item_id": item, "slot": slot, "used": used.round(),
+                "remaining": bounded(row.get("remaining"), 100_000.0)}))
+        })
+        .collect();
     let level = out.get("level").cloned().unwrap_or(Value::Null);
     out.insert("character".into(), json!({"level": level}));
     out.insert("source".into(), json!("screen"));
     out.insert("kills".into(), json!(0));
-    out.insert("net".into(), json!(0));
+    out.insert("mesos".into(), json!(bounded(fields.get("mesos"), 1e10).unwrap_or(0.0).round()));
+    out.insert("loot".into(), Value::Array(loot));
+    out.insert("consumables".into(), Value::Array(used));
     // The pages draw these lists for every run.
-    for key in ["consumables", "mobs", "drops", "segments", "buffs", "attacks", "casts"] {
+    for key in ["mobs", "drops", "segments", "buffs", "attacks", "casts"] {
         out.insert(key.into(), json!([]));
     }
     Some(Value::Object(out))
+}
+
+/// Edit distance between two names (case ignored).
+fn name_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(*ca != b[j])).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// Item IDs of picked-up names: the English name exactly, else the one name within 2 edits
+/// (a stretched screen reads a letter wrong now and then).
+async fn item_ids(db: &PgPool, names: &[String]) -> sqlx::Result<HashMap<String, i32>> {
+    let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let rows: Vec<(i32, String)> = sqlx::query_as("SELECT id, name_en FROM items WHERE lower(name_en) = ANY($1) ORDER BY id")
+        .bind(&lower)
+        .fetch_all(db)
+        .await?;
+    let mut out = HashMap::new();
+    for (id, en) in rows {
+        if let Some(name) = names.iter().find(|n| n.eq_ignore_ascii_case(&en)) {
+            out.entry(name.clone()).or_insert(id);
+        }
+    }
+    let missing: Vec<String> = names.iter().filter(|n| !out.contains_key(*n)).cloned().collect();
+    for name in &missing {
+        let candidates: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT id, name_en FROM items WHERE lower(left(name_en, 2)) = lower(left($1, 2))
+             AND abs(length(name_en) - length($1)) <= 2",
+        )
+        .bind(name)
+        .fetch_all(db)
+        .await?;
+        let mut close: Vec<(usize, i32)> = candidates
+            .into_iter()
+            .map(|(id, en)| (name_distance(name, &en), id))
+            .filter(|(d, _)| *d <= 2)
+            .collect();
+        close.sort();
+        if let Some(&(d, id)) = close.first() {
+            if close.get(1).is_none_or(|next| next.0 > d) {
+                out.insert(name.clone(), id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Prices a screen run's raw counts like the client prices its runs: loot at its market price
+/// (else what an NPC pays), potions at what an NPC sells them for (else the market price); fills
+/// the money fields.
+pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::Result<()> {
+    let Some(fields) = run.as_object_mut() else {
+        return Ok(());
+    };
+    let loot: Vec<Value> = fields.get("loot").and_then(Value::as_array).cloned().unwrap_or_default();
+    let used: Vec<Value> = fields.get("consumables").and_then(Value::as_array).cloned().unwrap_or_default();
+    let names: Vec<String> = loot.iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string)).collect();
+    let ids = item_ids(db, &names).await?;
+    let mut all: Vec<i32> = ids.values().copied().collect();
+    all.extend(used.iter().filter_map(|r| r.get("item_id").and_then(Value::as_i64)).map(|v| v as i32));
+    all.sort();
+    all.dedup();
+    let priced = crate::grind::price_rows(db, &all, &[], &[], now).await?;
+    let price = |id: i32| priced["prices"].get(id.to_string()).cloned().unwrap_or(Value::Null);
+    let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).filter(|n| *n > 0.0);
+    let mut item_value = 0f64;
+    let loot_rows: Vec<Value> = loot
+        .iter()
+        .map(|row| {
+            let name = row["name"].as_str().unwrap_or_default();
+            let quantity = row["quantity"].as_f64().unwrap_or(0.0);
+            let Some(&id) = ids.get(name) else {
+                return json!({"t": row["t"], "kind": "loot", "item_id": null, "name": name, "quantity": quantity,
+                    "unit": 0, "basis": null, "value": 0, "priced": false, "notable": false});
+            };
+            let p = price(id);
+            let (unit, basis) = match (num(&p, "typical"), num(&p, "npc_sell")) {
+                (Some(t), _) => (t.round(), Some("市场")),
+                (None, Some(s)) => (s, Some("商店回收")),
+                _ => (0.0, None),
+            };
+            item_value += unit * quantity;
+            json!({"t": row["t"], "kind": "loot", "item_id": id, "name": p.get("name").cloned().unwrap_or(json!(name)),
+                "quantity": quantity, "unit": unit, "basis": basis, "value": unit * quantity, "priced": unit > 0.0, "notable": false})
+        })
+        .collect();
+    let mut consume_cost = 0f64;
+    let hours = number(&Value::Object(fields.clone()), "active_seconds").unwrap_or(0.0) / 3600.0;
+    let used_rows: Vec<Value> = used
+        .iter()
+        .map(|row| {
+            let used = row["used"].as_f64().unwrap_or(0.0);
+            let id = row.get("item_id").and_then(Value::as_i64).map(|v| v as i32);
+            let p = id.map(price).unwrap_or(Value::Null);
+            let unit = num(&p, "npc_shop").or_else(|| num(&p, "typical").map(f64::round)).unwrap_or(0.0);
+            consume_cost += unit * used;
+            let slot = row["slot"].as_f64().map(|s| s as i64 + 1);
+            json!({"item_id": id, "name": p.get("name").cloned().unwrap_or_else(|| json!(slot.map(|s| format!("快捷栏第 {s} 格")))),
+                "used": used, "cost": unit * used, "remaining": row["remaining"],
+                "per_hour": (hours > 0.0).then(|| used / hours), "minutes_left": null})
+        })
+        .collect();
+    let drops: Vec<Value> = loot_rows
+        .iter()
+        .filter(|r| r["item_id"].is_number())
+        .map(|r| json!({"item_id": r["item_id"], "name": r["name"], "quantity": r["quantity"]}))
+        .collect();
+    let mesos = fields.get("mesos").and_then(Value::as_f64).unwrap_or(0.0);
+    let net = mesos + item_value - consume_cost;
+    let per_hour = |v: f64| (hours > 0.0).then(|| v / hours);
+    fields.insert("loot".into(), Value::Array(loot_rows));
+    fields.insert("consumables".into(), Value::Array(used_rows));
+    fields.insert("drops".into(), Value::Array(drops));
+    fields.insert("item_value".into(), json!(item_value));
+    fields.insert("consume_cost".into(), json!(consume_cost));
+    fields.insert("mesos_spent".into(), json!(0));
+    fields.insert("net".into(), json!(net.round()));
+    fields.insert("net_per_hour".into(), json!(per_hour(net)));
+    fields.insert("cash_per_hour".into(), json!(per_hour(mesos)));
+    fields.insert("pending_prices".into(), json!(0));
+    Ok(())
 }
 
 /// The account's own row for runs read from the screen on the website. Never active: it
@@ -796,8 +967,14 @@ async fn screen_live(State(state): State<AppState>, headers: HeaderMap, body: By
     let Some(runs) = runs else {
         return error(StatusCode::BAD_REQUEST, "Invalid live runs");
     };
-    let runs: Vec<Value> = runs.iter().take(1).filter_map(screen_run_value).collect();
-    match store_live(&state.db, collector, &runs, unix_now()).await {
+    let now = unix_now();
+    let mut runs: Vec<Value> = runs.iter().take(1).filter_map(screen_run_value).collect();
+    for run in runs.iter_mut() {
+        if let Err(e) = price_screen_run(&state.db, run, now).await {
+            return internal(e);
+        }
+    }
+    match store_live(&state.db, collector, &runs, now).await {
         Ok(kept) => Json(json!({"ok": true, "runs": kept})).into_response(),
         Err(e) => internal(e),
     }
@@ -810,10 +987,13 @@ async fn screen_run(State(state): State<AppState>, headers: HeaderMap, body: Byt
         Ok(id) => id,
         Err(response) => return response,
     };
-    let Some(run) = body_run(&body).and_then(|run| screen_run_value(&run)) else {
+    let Some(mut run) = body_run(&body).and_then(|run| screen_run_value(&run)) else {
         return error(StatusCode::BAD_REQUEST, "Invalid grind run");
     };
     let now = unix_now();
+    if let Err(e) = price_screen_run(&state.db, &mut run, now).await {
+        return internal(e);
+    }
     match store(&state.db, collector, &run, now).await {
         Ok(Some(id)) => {
             let _ = store_live(&state.db, collector, &[], now).await;

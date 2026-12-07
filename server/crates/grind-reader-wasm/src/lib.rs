@@ -70,7 +70,7 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&read(&mut session, &vec![0u8; 64 * 48 * 4], 64, 48, 0.0)).unwrap();
         assert!(v["status"].is_null());
-        assert_eq!(v["templates"], "status-1");
+        assert_eq!(v["templates"], "status-2");
         let v: serde_json::Value = serde_json::from_str(&read(&mut session, &[0; 10], 2, 2, 0.0)).unwrap();
         assert!(v["error"].as_str().unwrap().contains("needs 16"));
     }

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { startRun, addReading, endRun, summary, GAP_SECONDS } from '../../frontend/src/lib/grind-screen.ts';
+import { startRun, addReading, addEvents, addQuickslot, endRun, summary, GAP_SECONDS } from '../../frontend/src/lib/grind-screen.ts';
 import { EXP_TO_NEXT, expToNext } from '../../frontend/src/lib/exp-table.ts';
 
 const feed = (run, t, level, exp_percent, times = 2) => {
@@ -73,4 +73,39 @@ test('active time stops while nothing is read and the run shows paused', () => {
   assert.equal(done.ended_at, 1001);
   assert.equal(done.exp_per_hour_1m, null);
   assert.ok(done.idle_seconds >= 399);
+});
+
+test('mesos and pickups add up from the messages; before the first reading nothing counts', () => {
+  const run = startRun(0, 'e'.repeat(32));
+  addEvents(run, [{ kind: 'mesos', amount: 999 }], 0);
+  assert.equal(run.mesos, 0, 'not yet reading the status bar');
+  feed(run, 0, 75, 10);
+  addEvents(run, [{ kind: 'mesos', amount: 147 }, { kind: 'item', name: 'Pelvic Bone', quantity: 1, tab: 'Etc' }], 1);
+  addEvents(run, [{ kind: 'item', name: 'Pelvic Bone', quantity: 2, tab: 'Etc' }, { kind: 'mesos', amount: 113 }], 2);
+  const s = summary(run, 3);
+  assert.equal(s.mesos, 260);
+  assert.deepEqual(s.loot.map((r) => [r.name, r.quantity]), [['Pelvic Bone', 3]]);
+});
+
+test('quickslot: a count read twice counts; down is used, up is restocked, another item starts over', () => {
+  const run = feed(startRun(0, 'f'.repeat(32)), 0, 75, 10);
+  const slots = (c6, c7, id7 = 2010005) => Array.from({ length: 8 }, (_, i) =>
+    i === 6 ? { count: c6, item_id: 2000002 } : i === 7 ? { count: c7, item_id: id7 } : { count: null, item_id: null });
+  for (const [c6, c7] of [[316, 1053], [316, 1053], [314, 1053], [314, 1053], [999, 1053], [313, 1053], [313, 1053], [313, 1050], [313, 1050]])
+    addQuickslot(run, slots(c6, c7), 1);
+  let used = Object.fromEntries(summary(run, 2).consumables.map((r) => [r.item_id, r.used]));
+  // 316 -> 314 -> 313 (a one-off 999 is a misread); 1053 -> 1050.
+  assert.deepEqual(used, { 2000002: 3, 2010005: 3 });
+  addQuickslot(run, slots(400, 1050), 2); addQuickslot(run, slots(400, 1050), 2);
+  assert.equal(summary(run, 3).consumables.find((r) => r.item_id === 2000002).used, 3, 'buying more is not using');
+  addQuickslot(run, slots(400, 20, 2000003), 3); addQuickslot(run, slots(400, 20, 2000003), 3);
+  addQuickslot(run, slots(400, 18, 2000003), 3); addQuickslot(run, slots(400, 18, 2000003), 3);
+  used = Object.fromEntries(summary(run, 4).consumables.map((r) => [r.item_id, r.used]));
+  assert.deepEqual(used, { 2000002: 3, 2010005: 3, 2000003: 2 });
+});
+
+test('HP and MP are kept as last read', () => {
+  const run = startRun(0, '0'.repeat(32));
+  addReading(run, { level: 75, exp_percent: 10, hp: [1468, 2124], mp: [573, 1718] }, 0);
+  assert.deepEqual(summary(run, 1).vitals, { hp: 1468, max_hp: 2124, mp: 573, max_mp: 1718 });
 });

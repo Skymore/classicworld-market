@@ -3,7 +3,7 @@
 // In:  {type: "frame", buffer, width, height, ts}  (the buffer is transferred and handed back)
 //      {type: "reset"}
 // Out: {type: "ready"} | {type: "step", step, ms, buffer} | {type: "error", message, buffer?}
-const READER_VERSION = '20261207-status-1';
+const READER_VERSION = '20261207-status-2';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))

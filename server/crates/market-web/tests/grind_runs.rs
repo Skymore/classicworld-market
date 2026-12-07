@@ -343,21 +343,46 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
     assert!(!active);
     assert_eq!(source, "screen");
 
-    // A page may send anything; only what the status bar shows is kept.
+    // A page may send anything: the status bar's fields are kept, mesos, pickups and potions only
+    // as checked raw counts that the site prices itself.
     let posted = json!({"id": "c".repeat(32), "status": "active", "started_at": now - 1800.0,
-        "active_seconds": 1700, "level": 75, "exp": 812345, "exp_per_hour": 1720000,
-        "exp_percent": 59.89, "net": 99999999, "kills": 5000, "map_id": 10004141,
-        "loot": [{"item_id": 4000049, "quantity": 9, "value": 99999999}],
+        "active_seconds": 1800, "level": 75, "exp": 812345, "exp_per_hour": 1720000,
+        "exp_percent": 59.89, "net": 99999999, "kills": 5000, "map_id": 10004141, "mesos": 3000,
+        "item_value": 99999999,
+        "loot": [{"name": "Pelvic Bone", "quantity": 4, "t": now - 60.0, "value": 99999999},
+                 {"name": "Pelvic Bnoe", "quantity": 1}, {"name": "Unknown Thing", "quantity": 2}],
+        "consumables": [{"item_id": 2000002, "slot": 6, "used": 30, "remaining": 316}, {"item_id": 4000000, "used": 3}],
+        "vitals": {"hp": 1241, "max_hp": 1953, "mp": 839, "max_mp": 1582},
         "rate_history": [{"t": now - 60.0, "clock": now - 60.0, "exp": 1700000, "net": 5}]});
-    let run = grind_runs::screen_run_value(&posted).unwrap();
+    let mut run = grind_runs::screen_run_value(&posted).unwrap();
     assert_eq!(run["source"], "screen");
-    assert_eq!(run["net"], 0);
     assert_eq!(run["kills"], 0);
-    assert!(run.get("loot").is_none() && run.get("map_id").is_none());
+    assert!(run.get("map_id").is_none() && run.get("item_value").is_none());
     assert!(run["rate_history"][0].get("net").is_none());
     assert_eq!(run["character"]["level"], 75);
-    assert_eq!(run["consumables"], json!([]));
+    assert_eq!(run["loot"].as_array().unwrap().len(), 3);
+    assert!(run["loot"][0].get("value").is_none(), "a page's own values are dropped");
+    assert_eq!(run["consumables"].as_array().unwrap().len(), 1, "only potions and food are consumables");
     assert_eq!(run["mobs"], json!([]));
+    sqlx::query("INSERT INTO items(id,name_en,name_zh,category) VALUES (4000017,'Pelvic Bone','骨盆','其他'),(2000002,'White Potion','白色药水','消耗')")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO item_stats (item_id, typical, sample_size, as_of) VALUES (4000017, 250, 10, now())")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO npcs(id,name_en) VALUES (9000001,'Potion seller')").execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO npc_shops(npc_id,item_id,price,source) VALUES (9000001,2000002,320,'fixture')")
+        .execute(&db.pool).await.unwrap();
+    grind_runs::price_screen_run(&db.pool, &mut run, now).await.unwrap();
+    // "Pelvic Bnoe" (a misread letter) is the same item; the unknown name stays unpriced.
+    assert_eq!(run["loot"][0]["item_id"], 4000017);
+    assert_eq!(run["loot"][0]["name"], "骨盆");
+    assert_eq!(run["loot"][0]["value"], 1000.0);
+    assert_eq!(run["loot"][1]["item_id"], 4000017);
+    assert!(run["loot"][2]["item_id"].is_null());
+    assert_eq!(run["item_value"], 1250.0);
+    assert_eq!(run["consumables"][0]["name"], "白色药水");
+    assert_eq!(run["consumables"][0]["cost"], 9600.0);
+    assert_eq!(run["net"], 3000.0 + 1250.0 - 9600.0);
+    assert_eq!(run["vitals"]["hp"], 1241);
 
     assert_eq!(grind_runs::store_live(&db.pool, collector, &[run.clone()], now).await.unwrap(), 1);
     let live = grind_runs::live_of(&db.pool, me).await.unwrap();
@@ -374,4 +399,5 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
     let listed = grind_runs::runs_of(&db.pool, me, 50).await.unwrap();
     assert_eq!(listed[0]["source"], "screen");
     assert_eq!(listed[0]["exp"], 812345);
+    assert_eq!(listed[0]["net"], -5350.0);
 }

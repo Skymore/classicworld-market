@@ -15,6 +15,7 @@ pub mod grind;
 pub mod image;
 pub mod map;
 pub mod name;
+pub mod notices;
 pub mod pipeline;
 pub mod row;
 pub mod session;

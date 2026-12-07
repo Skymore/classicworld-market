@@ -1,0 +1,72 @@
+[
+ {
+  "file": "notices-210.gray",
+  "frame": [
+   2560,
+   1440
+  ],
+  "at": [
+   1988,
+   875
+  ],
+  "w": 572,
+  "h": 355,
+  "label": {
+   "x": 1353,
+   "y": 1380,
+   "scale": 1.87
+  },
+  "lines": [
+   "You have gained mesos (+113)",
+   "You have gained mesos (+122)"
+  ]
+ },
+ {
+  "file": "notices-60.gray",
+  "frame": [
+   2560,
+   1440
+  ],
+  "at": [
+   1988,
+   875
+  ],
+  "w": 572,
+  "h": 355,
+  "label": {
+   "x": 1353,
+   "y": 1380,
+   "scale": 1.87
+  },
+  "lines": [
+   "Bonus EXP for PARTY (+11)",
+   "You received EXP (+38)",
+   "Bonus EXP for PARTY (+15)",
+   "You received EXP (+50)",
+   "Bonus EXP for PARTY (+22)",
+   "You received EXP (+74)"
+  ]
+ },
+ {
+  "file": "notices-1x.gray",
+  "frame": [
+   1368,
+   800
+  ],
+  "at": [
+   1063,
+   497
+  ],
+  "w": 305,
+  "h": 190,
+  "label": {
+   "x": 723,
+   "y": 767,
+   "scale": 1.0
+  },
+  "lines": [
+   "Bonus EXP for PARTY (+15)",
+   "You received EXP (+51)"
+  ]
+ }
+]

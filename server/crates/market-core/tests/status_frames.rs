@@ -2,7 +2,7 @@
 //! 2560x1440, status bar ~1.9x; name and job blanked) and on the client's own
 //! pictures drawn at several scales.
 
-use market_core::reader::status::{read_status, StatusCache};
+use market_core::reader::status::{identify_slot, read_quickslot, read_status, StatusCache};
 use market_core::reader::RgbaBuf;
 use serde::Deserialize;
 
@@ -13,6 +13,23 @@ struct Case {
     h: usize,
     level: Option<u16>,
     exp_percent: Option<f64>,
+    hp: Option<[u32; 2]>,
+    mp: Option<[u32; 2]>,
+    quickslot: Option<[Option<u32>; 8]>,
+    /// (slot, item id) of slots whose item is known.
+    #[serde(default)]
+    items: Vec<(usize, u32)>,
+    /// The quickslot in colour (the rest is stored grey), pasted back at (x, y).
+    color: Option<Color>,
+}
+
+#[derive(Deserialize)]
+struct Color {
+    file: String,
+    x: i64,
+    y: i64,
+    w: usize,
+    h: usize,
 }
 
 fn rgba(gray: &[u8], w: usize, h: usize) -> RgbaBuf {
@@ -33,7 +50,20 @@ fn real_frames() {
         serde_json::from_str(&std::fs::read_to_string(dir().join("index.json")).unwrap()).unwrap();
     for case in cases {
         let gray = std::fs::read(dir().join(&case.file)).unwrap();
-        let img = rgba(&gray, case.w, case.h);
+        let mut img = rgba(&gray, case.w, case.h);
+        if let Some(c) = &case.color {
+            let rgb = std::fs::read(dir().join(&c.file)).unwrap();
+            for y in 0..c.h {
+                for x in 0..c.w {
+                    let (fx, fy) = (c.x + x as i64, c.y + y as i64);
+                    if fx >= 0 && fy >= 0 && (fx as usize) < case.w && (fy as usize) < case.h {
+                        let (fx, fy) = (fx as usize, fy as usize);
+                        let i = (y * c.w + x) * 3;
+                        img.set(fx, fy, [rgb[i], rgb[i + 1], rgb[i + 2]]);
+                    }
+                }
+            }
+        }
         let mut cache = StatusCache::default();
         let read = read_status(&img.view(), &mut cache);
         match case.exp_percent {
@@ -42,6 +72,18 @@ fn real_frames() {
                 let read = read.unwrap_or_else(|| panic!("{}: no reading", case.file));
                 assert_eq!(read.exp_percent, pct, "{}: {read:?}", case.file);
                 assert_eq!(read.level, case.level, "{}: {read:?}", case.file);
+                if let Some(hp) = case.hp {
+                    assert_eq!(read.hp, Some(hp), "{}: {read:?}", case.file);
+                    assert_eq!(read.mp, case.mp, "{}: {read:?}", case.file);
+                }
+                if let Some(slots) = case.quickslot {
+                    assert_eq!(read_quickslot(&img.view(), read.label), Some(slots), "{}: {read:?}", case.file);
+                    let found: Vec<_> = (0..8).map(|i| identify_slot(&img.view(), read.label, i)).collect();
+                    eprintln!("{}: items {found:?}", case.file);
+                    for (slot, item) in &case.items {
+                        assert_eq!(found[*slot], Some(*item), "{}: slot {slot}", case.file);
+                    }
+                }
                 // The next frame finds it again where it was.
                 let again = read_status(&img.view(), &mut cache).unwrap();
                 assert_eq!(again.exp_percent, pct);
@@ -126,7 +168,7 @@ fn drawn_at_many_scales() {
 #[test]
 fn whole_frame_is_fast_enough_once_found() {
     // A real bar pasted into the bottom of a 2560x1440 frame.
-    let gray = std::fs::read(dir().join("n27-a.gray")).unwrap();
+    let gray = std::fs::read(dir().join("n27-b.gray")).unwrap();
     let (w, h) = (2560usize, 1440usize);
     let mut big: Vec<u8> = (0..w * h).map(|i| ((i * 2654435761usize) >> 7) as u8).collect();
     for y in 0..80 {
@@ -137,7 +179,7 @@ fn whole_frame_is_fast_enough_once_found() {
     let img = rgba(&big, w, h);
     let mut cache = StatusCache::default();
     let t0 = std::time::Instant::now();
-    assert_eq!(read_status(&img.view(), &mut cache).unwrap().exp_percent, 59.89);
+    assert_eq!(read_status(&img.view(), &mut cache).unwrap().exp_percent, 60.64);
     let first = t0.elapsed();
     let t1 = std::time::Instant::now();
     assert_eq!(read_status(&img.view(), &mut cache).unwrap().level, Some(75));

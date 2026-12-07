@@ -5,7 +5,7 @@ import { useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useWords, usePreferences } from "../providers";
 import { big, span } from "./grind-run";
-import { ScreenCapture, addReading, endRun, startRun, summary, type ScreenRun } from "../lib/grind-screen";
+import { ScreenCapture, addEvents, addQuickslot, addReading, endRun, startRun, summary, type ScreenRun } from "../lib/grind-screen";
 import "./grind-screen.css";
 
 /** The open run is pushed this often (the live view refreshes every 10 s). */
@@ -67,10 +67,13 @@ async function stop() {
 async function start() {
   set({ error: null, error_kind: null });
   const next = new ScreenCapture({
-    onReading: (reading) => {
+    onStep: (step) => {
       if (!run) return;
-      addReading(run, reading, Date.now() / 1000);
-      set({ readable: !!reading, tick: state.tick + 1 });
+      const now = Date.now() / 1000;
+      addReading(run, step.reading, now);
+      addEvents(run, step.events, now);
+      addQuickslot(run, step.quickslot, now);
+      set({ readable: !!step.reading, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
     onError: (message) => set({ error: message, error_kind: "reader" }),
@@ -116,6 +119,8 @@ export function ScreenTracker({ csrf: token }: { csrf: string }) {
           {live.level != null && <span>Lv {live.level} <small>{live.exp_percent?.toFixed(2)}%</small></span>}
           <span><small>{words("经验", "EXP")}</small> {big(live.exp_per_hour, en)}<small>/{words("时", "h")}</small></span>
           <span><small>{words("时长", "Length")}</small> {span(live.active_seconds, en)}</span>
+          {live.mesos > 0 && <span><small>{words("金币", "Mesos")}</small> +{big(live.mesos, en)}</span>}
+          {live.vitals && <span><small>HP</small> {live.vitals.hp}/{live.vitals.max_hp}</span>}
         </span>
       )}
       {s.on

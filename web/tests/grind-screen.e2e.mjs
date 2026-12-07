@@ -13,14 +13,15 @@ const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODUL
 const web = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const frames = fileURLToPath(new URL('../../server/crates/market-core/tests/data/status/', import.meta.url));
 const gray = async (name) => [...await readFile(path.join(frames, name))];
-const bars = { a: await gray('n27-a.gray'), b: await gray('n27-b.gray') };   // Lv 75 at 59.89% and 60.64%
+// Lv 75 at 59.89% (1500x280: status bar and quickslot, HP 1468/2124) and 60.64% (1080x80: the bar only).
+const bars = { a: { w: 1500, h: 280, x: 50, y: 620, g: await gray('n27-a.gray') }, b: { w: 1080, h: 80, x: 50, y: 820, g: await gray('n27-b.gray') } };
 
 // What the site keeps of a run read from the screen (grind_runs::screen_run_value).
 const FIELDS = ['id', 'status', 'pause_reason', 'started_at', 'ended_at', 'active_seconds', 'idle_seconds', 'level', 'level_start',
-  'exp', 'exp_now', 'exp_percent', 'exp_per_hour', 'exp_per_hour_5m', 'exp_per_hour_1m', 'percent_per_hour', 'eta_seconds', 'rate_history'];
+  'exp', 'exp_now', 'exp_percent', 'exp_per_hour', 'exp_per_hour_5m', 'exp_per_hour_1m', 'percent_per_hour', 'eta_seconds', 'rate_history', 'vitals'];
 const kept = (run) => ({ ...Object.fromEntries(FIELDS.filter((k) => k in run).map((k) => [k, run[k]])),
-  character: { level: run.level }, source: 'screen', kills: 0, net: 0,
-  consumables: [], mobs: [], drops: [], segments: [], buffs: [], attacks: [], casts: [] });
+  character: { level: run.level }, source: 'screen', kills: 0, net: run.mesos || 0, mesos: run.mesos || 0, item_value: 0, consume_cost: 0,
+  loot: [], consumables: [], mobs: [], drops: [], segments: [], buffs: [], attacks: [], casts: [] });
 let live = [];
 const saved = [];
 const pushes = [];
@@ -71,13 +72,14 @@ try {
     canvas.width = 1600; canvas.height = 900;
     const g = canvas.getContext('2d');
     const draw = (which) => {
-      for (let y = 0; y < 820; y += 20) for (let x = 0; x < 1600; x += 20) {
+      for (let y = 0; y < 600; y += 20) for (let x = 0; x < 1600; x += 20) {
         g.fillStyle = `hsl(${(x * 7 + y * 13) % 360} 60% ${30 + ((x + y) % 40)}%)`;
         g.fillRect(x, y, 20, 20);
       }
-      const bar = g.createImageData(1080, 80), src = bars[which];
-      for (let i = 0; i < src.length; i++) { bar.data[i * 4] = bar.data[i * 4 + 1] = bar.data[i * 4 + 2] = src[i]; bar.data[i * 4 + 3] = 255; }
-      g.putImageData(bar, 260, 820);
+      g.fillStyle = '#202020'; g.fillRect(0, 600, 1600, 300);
+      const b = bars[which], bar = g.createImageData(b.w, b.h);
+      for (let i = 0; i < b.g.length; i++) { bar.data[i * 4] = bar.data[i * 4 + 1] = bar.data[i * 4 + 2] = b.g[i]; bar.data[i * 4 + 3] = 255; }
+      g.putImageData(bar, b.x, b.y);
     };
     draw('a');
     window.__showBar = draw;
@@ -109,6 +111,7 @@ try {
     throw new Error(`${what}: ${await stats.innerText().catch(() => '')}`);
   };
   await until(/Lv 75\s*59\.89%/, 'first reading');
+  await until(/HP 1468\/2124/, 'HP from the status bar');
   await page.evaluate(() => window.__showBar('b'));
   await until(/60\.64%/, 'the EXP went up');
   // Keep reading for over a minute of active time (5 s steps: no gap) so the run is kept.
@@ -118,6 +121,7 @@ try {
   assert.equal(pushed.level, 75);
   assert.equal(pushed.exp_percent, 60.64);
   assert.equal(pushed.exp, Math.round(0.0075 * 2693603), 'the gain between the two readings');
+  assert.deepEqual(pushed.vitals, { hp: 1505, max_hp: 2124, mp: 915, max_mp: 1718 }, "the latest frame's HP and MP");
   assert.equal(await page.evaluate(() => window.__shared), 1);
   // The open run is on the list as a live card, linking to its live page.
   await page.clock.runFor(10_000);
@@ -136,10 +140,15 @@ try {
   assert.equal(live.length, 0);
 
   // The live page (the client's live view) and the run page draw a run with EXP only.
-  live = [{ ...kept(pushed), live_at: Date.now() / 1000 }];
+  // As the site prices a screen run's pickups and potions (grind_runs::price_screen_run).
+  live = [{ ...kept(pushed), live_at: Date.now() / 1000, mesos: 3000, item_value: 750, consume_cost: 9600, net: -5850, net_per_hour: -11700,
+    loot: [{ t: Date.now() / 1000, kind: 'loot', item_id: 4000017, name: '骨盆', quantity: 3, unit: 250, basis: '市场', value: 750, priced: true, notable: false }],
+    consumables: [{ item_id: 2000002, name: '白色药水', used: 30, cost: 9600, remaining: 316, per_hour: 60, minutes_left: null }] }];
   await page.goto(origin + `/grind/live/${pushed.id}?lang=zh`);
   await page.locator('.grind-live-view').waitFor();
   assert.match(await page.locator('.grind-page-run').innerText(), /分享实时链接/);
+  assert.match(await page.locator('.grind-live-view').innerText(), /骨盆/);
+  assert.match(await page.locator('.grind-live-view').innerText(), /白色药水/);
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-live.png'), fullPage: true });
   live = [];
   await page.goto(origin + '/grind/run/1?lang=zh');

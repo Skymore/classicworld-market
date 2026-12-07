@@ -1,10 +1,13 @@
 // 网页读屏: a grind run recorded on the website from a shared game window. The worker
-// (web/grind/reader-worker.js, server/crates/grind-reader-wasm) reads the status bar's level and
-// "[59.89%]" from each frame; this file turns those readings into a run summary in the shape the
-// client sends (grind_tracker.summarize, EXP fields only). The picture never leaves the browser.
+// (web/grind/reader-worker.js, server/crates/grind-reader-wasm) reads each frame's status bar
+// (level, "[59.89%]", HP, MP), the quickslot's counts and items, and new system messages (mesos
+// and pickups); this file turns them into a run summary in the client's shape
+// (grind_tracker.summarize). The site prices loot and potions. The picture never leaves the browser.
 import { expToNext } from "./exp-table.ts";
 
-export type Reading = { level: number | null; exp_percent: number };
+export type Reading = { level: number | null; exp_percent: number; hp?: [number, number] | null; mp?: [number, number] | null };
+export type Slot = { count: number | null; item_id: number | null };
+export type GameEvent = { kind: "mesos"; amount: number } | { kind: "item"; name: string; quantity: number; tab: string };
 
 /** Readings further apart than this are a break (share hidden, game minimised): not active time. */
 export const GAP_SECONDS = 30;
@@ -36,6 +39,14 @@ export type ScreenRun = {
   history: { t: number; clock: number; exp: number }[];
   next_point: number;
   ended_at: number | null;
+  mesos: number;
+  /** Picked up, by item name as the message reads. */
+  loot: Record<string, { quantity: number; t: number }>;
+  /** Quickslot: the confirmed count and item per slot, and a count waiting to be read again. */
+  slots: { item_id: number | null; count: number | null; pending: number | null }[];
+  /** Used up, by item (or by slot when the item is not known). */
+  used: Record<string, { item_id: number | null; slot: number; used: number; remaining: number | null }>;
+  vitals: { hp: number; max_hp: number; mp: number | null; max_mp: number | null } | null;
 };
 
 export function newRunId() {
@@ -46,7 +57,8 @@ export function newRunId() {
 
 export function startRun(now: number, id = newRunId()): ScreenRun {
   return { id, started_at: now, level: null, level_start: null, exp_percent: null, seen_at: null, last_at: now, active: 0,
-    gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null };
+    gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
+    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null };
 }
 
 const same = (a: Reading, b: Reading) => a.level === b.level && a.exp_percent === b.exp_percent;
@@ -86,6 +98,7 @@ function rate(run: ScreenRun, seconds: number) {
 export function addReading(run: ScreenRun, reading: Reading | null, now: number): ScreenRun {
   if (run.ended_at != null) return run;
   if (!reading) return run;
+  if (reading.hp) run.vitals = { hp: reading.hp[0], max_hp: reading.hp[1], mp: reading.mp?.[0] ?? null, max_mp: reading.mp?.[1] ?? null };
   const gap = now - run.last_at;
   if (gap > 0 && gap <= GAP_SECONDS && run.seen_at != null) run.active += gap;
   run.last_at = now;
@@ -131,6 +144,52 @@ export function addReading(run: ScreenRun, reading: Reading | null, now: number)
   return run;
 }
 
+/** A use this large in one step is a misread, not potions drunk. */
+const MAX_USE_STEP = 200;
+
+/** Mesos and pickups first seen on a frame (only while the run reads the status bar). */
+export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: number): ScreenRun {
+  if (run.ended_at != null || run.level == null || !events?.length) return run;
+  for (const e of events) {
+    if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
+    else if (e.kind === "item" && e.quantity > 0 && e.quantity < 10_000) {
+      const row = (run.loot[e.name] ||= { quantity: 0, t: now });
+      row.quantity += e.quantity;
+      row.t = now;
+    }
+  }
+  return run;
+}
+
+/** The quickslot once a second: a count read twice counts; down is used, up is restocked. */
+export function addQuickslot(run: ScreenRun, slots: Slot[] | undefined, now: number): ScreenRun {
+  if (run.ended_at != null || run.level == null || !slots) return run;
+  slots.forEach((read, i) => {
+    const slot = run.slots[i];
+    if (!slot) return;
+    if (read.count == null) {
+      slot.count = slot.pending = null;
+      return;
+    }
+    if (read.item_id !== slot.item_id && read.item_id != null) {
+      // Another item in the slot: start from its count.
+      slot.item_id = read.item_id;
+      slot.count = null;
+    }
+    if (slot.pending !== read.count) {
+      slot.pending = read.count;
+      return;
+    }
+    const before = slot.count;
+    slot.count = read.count;
+    const key = slot.item_id != null ? String(slot.item_id) : `slot${i}`;
+    const row = (run.used[key] ||= { item_id: slot.item_id, slot: i, used: 0, remaining: null });
+    row.remaining = read.count;
+    if (before != null && read.count < before && before - read.count <= MAX_USE_STEP) row.used += before - read.count;
+  });
+  return run;
+}
+
 export function endRun(run: ScreenRun, now: number): ScreenRun {
   if (run.ended_at == null) run.ended_at = now;
   return run;
@@ -165,6 +224,11 @@ export function summary(run: ScreenRun, now: number) {
     percent_per_hour: average && need ? (average / need) * 100 : null,
     eta_seconds: need && current != null && speed ? ((need - current) / speed) * 3600 : null,
     rate_history: run.history,
+    mesos: run.mesos,
+    loot: Object.entries(run.loot).map(([name, row]) => ({ name, quantity: row.quantity, t: row.t })),
+    consumables: Object.values(run.used).filter((row) => row.used > 0)
+      .map((row) => ({ item_id: row.item_id, slot: row.slot, used: row.used, remaining: row.remaining })),
+    vitals: run.vitals,
   };
 }
 
@@ -173,8 +237,10 @@ export type ScreenSummary = ReturnType<typeof summary>;
 /** Frames sent to the worker this often (the status bar changes a few times a second at most). */
 export const FRAME_MS = 500;
 
+export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[] };
+
 export type CaptureEvents = {
-  onReading: (reading: Reading | null, ms: number) => void;
+  onStep: (step: Step, ms: number) => void;
   onEnded: () => void;
   onError: (message: string) => void;
 };
@@ -213,7 +279,7 @@ export class ScreenCapture {
     await video.play().catch(() => {});
     this.video = video;
     this.canvas = document.createElement("canvas");
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-status-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-status-2", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
@@ -223,7 +289,11 @@ export class ScreenCapture {
       } else if (m.type === "step") {
         this.busy = false;
         const s = m.step?.status;
-        this.events.onReading(s ? { level: s.level ?? null, exp_percent: s.exp_percent } : null, m.ms);
+        this.events.onStep({
+          reading: s ? { level: s.level ?? null, exp_percent: s.exp_percent, hp: s.hp ?? null, mp: s.mp ?? null } : null,
+          quickslot: m.step?.quickslot,
+          events: m.step?.events || [],
+        }, m.ms);
       }
     };
     this.worker = worker;

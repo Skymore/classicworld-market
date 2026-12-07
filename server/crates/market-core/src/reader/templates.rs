@@ -264,6 +264,21 @@ impl Font {
         self.by_key.get(key).map(String::as_str)
     }
 
+    /// This font with more glyphs (the system messages' parentheses and plus).
+    pub fn with_glyphs(&self, extra: &[(&str, &[&str])]) -> Font {
+        let mut glyphs = self.glyphs.clone();
+        for (c, rows) in extra {
+            glyphs.push((c.to_string(), rows.iter().map(|r| r.to_string()).collect()));
+        }
+        let by_key = glyphs.iter().map(|(c, rows)| (rows.join("/"), c.clone())).collect();
+        Font {
+            above: self.above,
+            below: self.below,
+            glyphs,
+            by_key,
+        }
+    }
+
     pub fn glyph(&self, ch: &str) -> Option<&[String]> {
         self.glyphs
             .iter()
