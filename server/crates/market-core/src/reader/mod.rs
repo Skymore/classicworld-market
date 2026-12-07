@@ -14,6 +14,7 @@ pub mod font;
 pub mod grind;
 pub mod image;
 pub mod map;
+pub mod map_title;
 pub mod name;
 pub mod notices;
 pub mod pipeline;

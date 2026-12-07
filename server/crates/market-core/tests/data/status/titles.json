@@ -1,0 +1,38 @@
+[
+ {
+  "file": "title-1x.rgb",
+  "frame": [
+   1368,
+   800
+  ],
+  "w": 200,
+  "h": 110,
+  "scale": 1.0,
+  "street": "Victoria Road",
+  "name": "Camp 2"
+ },
+ {
+  "file": "title-60.rgb",
+  "frame": [
+   2560,
+   1440
+  ],
+  "w": 420,
+  "h": 190,
+  "scale": 1.87,
+  "street": "Victoria Road",
+  "name": "Camp 2"
+ },
+ {
+  "file": "title-w200.rgb",
+  "frame": [
+   2560,
+   1440
+  ],
+  "w": 420,
+  "h": 190,
+  "scale": 1.87,
+  "street": "Deep Passage",
+  "name": "Dilapidated Tomb"
+ }
+]

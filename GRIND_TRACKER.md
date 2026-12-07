@@ -246,22 +246,22 @@ v0.7.15 刷图页“战斗统计”显示角色、近 30 秒 DPS、总伤害和�
 
 ### 网页读屏
 
-不装客户端也能在网站记录一场（参照枫记 fj.need.run 和 metaroad.gg 的做法）：`/grind`「我的记录」顶部的“网页读屏”，点“共享游戏窗口”用浏览器的屏幕共享（`getDisplayMedia`）选游戏窗口，浏览器每 0.5 秒取一帧交给 Web Worker（`web/grind/reader-worker.js`）里的 `web/grind/reader.wasm`。画面只在浏览器里处理，上传的只有读出的数字。需要登录（上传要会话和 CSRF）；手机浏览器没有屏幕共享，不显示。
+不装客户端也能在网站记录一场（参照枫记 fj.need.run 和 metaroad.gg 的做法）：`/grind`「我的记录」顶部的“网页读屏”，点“共享游戏窗口”用浏览器的屏幕共享（`getDisplayMedia`，带 `displaySurface: "window"`，Chrome 和 Edge 的选择框会默认打开“窗口”页；当前标签页不在候选里）选游戏窗口，浏览器每 0.5 秒取一帧交给 Web Worker（`web/grind/reader-worker.js`）里的 `web/grind/reader.wasm`。画面只在浏览器里处理，上传的只有读出的数字。需要登录（上传要会话和 CSRF）；手机浏览器没有屏幕共享，不显示。
 
 读什么（都以状态栏“EXP.”标签为基准定位，模板 `market-core/assets/status.json` 由 `server/tools/build_status_templates.py` 从 UI.wz、Item.wz 导出的 PNG 生成）：
 
 - 状态栏（`reader/status.rs`，每帧）：“EXP.”标签在 UI 缩放 0.7～3.2 倍间搜索（先缩到 1 倍粗搜，再原尺寸精修，之后每帧在上次位置附近找），再用 HP 标签到 EXP 标签的固定间距（221 游戏像素）精算缩放；右边 `[59.89%]`、`HP[now/max]`、`MP[now/max]` 按语法逐字匹配客户端的经验数字贴图（`]` 和 `1` 形状相近，取数字时要求后面还能接上字形），左边橙色等级方块读等级。
 - 快捷栏（每秒一次）：在 EXP 标签右 215、上 112 游戏像素的 4×2 格，每格左下读 `ItemNo` 数量（只比数字和描边像素，要求白字黑边，1 倍画面要求几乎完全吻合）；格子里的物品按消耗品图标（0200/0201/0202，共 75 个）在缩回 1 倍的格子上彩色匹配，避开数量和按键字母，数量刚出现或变多时识别一次。
 - 右下系统消息（`reader/notices.rs`，每帧）：“You have gained mesos (+147)”“Pelvic Bone x1 earned. (Etc)”用的是商店那套 1 位像素字体（另补 `(`、`+`、`)`），右对齐在游戏右边缘、每行 14 像素。按游戏像素中心取样还原（相位在一个像素内搜最清晰的）；1 倍画面逐字精确读，缩放画面按字形容错读（动态规划拆字，错像素不超过 12%，再校正固定开头、去掉数字间空格），只收能解析的行。新消息从底部出现、旧的上移，与上一帧的行序列从底部对齐找出新行（读不出的行当通配符），只计一次；开始记录时屏幕上已有的不算。
-- 小地图的地名表来自市场采集，没有刷怪地图，所以网页读屏不记地图。
+- 小地图标题（`reader/map_title.rs`，每 5 秒）：用 map.rs 找到“MINI MAP”标题头，街道名和地图名两行在其下方 23、37 游戏像素、右移 40 像素处；标题是白字（取最小通道）带阴影，字形接近无平滑的 Arial Bold 12（模板 `title`，由 build_status_templates.py 用本机 arialbd.ttf 生成），按游戏像素中心取样后逐行动态规划容错读（错像素不超过 16%）。缩放画面会读错几个字母，所以不在浏览器里对地名表，交给服务端匹配。
 
-记账（`frontend/src/lib/grind-screen.ts`）：同一读数连续读到两次才采信；同级百分比上升按 `grind_data.EXP_TO_NEXT`（前端副本 `frontend/src/lib/exp-table.ts`）换算经验，升一级加旧级剩余和新级已有部分，同级下降 15% 以内记为死亡损失，更大的下降或跳级当成换人/误读，从新值重新开始；两次读数相隔超过 30 秒不算有效时长，显示“读不到状态栏”暂停。金币和拾取按消息累计；快捷栏每格数量连续读到两次才算，同一物品减少记为消耗（一次超过 200 视为误读），增加视为补货，换了物品重新开始；HP/MP 取最新值。
+记账（`frontend/src/lib/grind-screen.ts`）：地图标题按“街道 | 地图名”记次数，上传读到最多的前 8 种写法；同一读数连续读到两次才采信；同级百分比上升按 `grind_data.EXP_TO_NEXT`（前端副本 `frontend/src/lib/exp-table.ts`）换算经验，升一级加旧级剩余和新级已有部分，同级下降 15% 以内记为死亡损失，更大的下降或跳级当成换人/误读，从新值重新开始；两次读数相隔超过 30 秒不算有效时长，显示“读不到状态栏”暂停。金币和拾取按消息累计；快捷栏每格数量连续读到两次才算，同一物品减少记为消耗（一次超过 200 视为误读），增加视为补货，换了物品重新开始；HP/MP 取最新值。
 
-同步与估价：记录中每 10 秒 `POST /api/v1/grind/screen/live`，结束时有效时长满 60 秒的 `POST /api/v1/grind/screen/run`，不满就清掉实时行。服务端（`grind_runs::screen_run_value`）只留经验类字段和检查过的原始计数（金币、物品名和数量、消耗品编号和用量），标 `source: "screen"`，网页自己算的金额一律丢掉；`price_screen_run` 把物品名按英文名换成编号（精确匹配，不行再取唯一一个编辑距离 2 以内的），战利品按市场价（没有就按 NPC 回收价），药水按 NPC 售价（没有就按市场价），算出战利品、消耗、净收益。击杀不读。记录挂在账号自己的一个 `collectors` 行上（`web-grind-<账号>`，`source='screen'`、`active=false`：没有可用令牌、不算设备、不上贡献榜），所以实时卡片、实时页、实时观看链接、历史和 `/g/` 分享都和客户端的记录一样。关掉页面没点结束时，和客户端离线一样 15 分钟后按最后一次同步存成临时记录。读屏状态在模块里（`frontend/src/components/grind-screen.tsx`），站内切换页面不中断；关闭标签页前浏览器会提示。
+同步与估价：记录中每 10 秒 `POST /api/v1/grind/screen/live`，结束时有效时长满 60 秒的 `POST /api/v1/grind/screen/run`，不满就清掉实时行。服务端（`grind_runs::screen_run_value`）只留经验类字段和检查过的原始计数（金币、物品名和数量、消耗品编号和用量），标 `source: "screen"`，网页自己算的金额一律丢掉；`price_screen_run` 把物品名按英文名换成编号（精确匹配，不行再取唯一一个编辑距离 2 以内的），战利品按市场价（没有就按 NPC 回收价），药水按 NPC 售价（没有就按市场价），算出战利品、消耗、净收益；地图（`screen_map`）把每种写法与所有已上线地图的英文街道名、地图名比编辑距离（两者各按长度折算后相加），最近的在 0.75 以内且领先其他地名 0.1 以上才算，再按地图累计读到次数取最多的，写入 `map_id` 和中文地图名。击杀不读。记录挂在账号自己的一个 `collectors` 行上（`web-grind-<账号>`，`source='screen'`、`active=false`：没有可用令牌、不算设备、不上贡献榜），所以实时卡片、实时页、实时观看链接、历史和 `/g/` 分享都和客户端的记录一样。关掉页面没点结束时，和客户端离线一样 15 分钟后按最后一次同步存成临时记录。读屏状态在模块里（`frontend/src/components/grind-screen.tsx`），站内切换页面不中断；关闭标签页前浏览器会提示。
 
 构建 WASM：`server/tools/build_grind_reader_wasm.sh`（只要 `wasm32-unknown-unknown` 目标，不需要 wasm-bindgen；`grind-reader-wasm` 用 C 接口，胶水是 `reader-worker.js`），重建后同时改 `reader-worker.js` 的 `READER_VERSION` 和 `grind-screen.ts` 里 Worker 地址的版本参数。
 
-测试：`cargo test -p market-core --test status_frames`（两段 2560×1440 录像和一张 1 倍窗口画面：等级、经验、HP/MP、快捷栏数量与物品；客户端贴图 1～2.8 倍合成帧；整帧耗时）、`--test notices_frames`（三处真实消息区，及新消息只计一次）、`cargo test -p grind-reader-wasm`、`cargo test -p market-web --test grind_runs`（含估价）、`node --test web/tests/grind-screen.test.mjs`、`node web/tests/grind-screen.e2e.mjs`。样本里角色名、聊天行已抹掉；样本是灰度，快捷栏另存一小块彩色（`*.qs.rgb`）。
+测试：`cargo test -p market-core --test status_frames`（两段 2560×1440 录像和一张 1 倍窗口画面：等级、经验、HP/MP、快捷栏数量与物品；客户端贴图 1～2.8 倍合成帧；整帧耗时）、`--test notices_frames`（三处真实消息区，及新消息只计一次）、`--test map_title_frames`（三处小地图标题，读数与真名的距离在服务端可接受范围内）、`cargo test -p grind-reader-wasm`、`cargo test -p market-web --test grind_runs`（含估价）、`node --test web/tests/grind-screen.test.mjs`、`node web/tests/grind-screen.e2e.mjs`。样本里角色名、聊天行已抹掉；样本是灰度，快捷栏另存一小块彩色（`*.qs.rgb`）。
 
 ## 设置跟账号同步
 

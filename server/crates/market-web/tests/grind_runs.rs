@@ -353,6 +353,8 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
                  {"name": "Pelvic Bnoe", "quantity": 1}, {"name": "Unknown Thing", "quantity": 2}],
         "consumables": [{"item_id": 2000002, "slot": 6, "used": 30, "remaining": 316}, {"item_id": 4000000, "used": 3}],
         "vitals": {"hp": 1241, "max_hp": 1953, "mp": 839, "max_mp": 1582},
+        "map_titles": [{"street": "VicteHa Road", "name": "Canqr 2", "count": 3}, {"street": "victoria RoaJ", "name": "Camp 2", "count": 2},
+                       {"street": "Deep Passage", "name": "Di!aonIated Tmn1i", "count": 4}, {"street": "zzzz", "name": "qqqq", "count": 9}],
         "rate_history": [{"t": now - 60.0, "clock": now - 60.0, "exp": 1700000, "net": 5}]});
     let mut run = grind_runs::screen_run_value(&posted).unwrap();
     assert_eq!(run["source"], "screen");
@@ -367,6 +369,9 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
     sqlx::query("INSERT INTO items(id,name_en,name_zh,category) VALUES (4000017,'Pelvic Bone','骨盆','其他'),(2000002,'White Potion','白色药水','消耗')")
         .execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO item_stats (item_id, typical, sample_size, as_of) VALUES (4000017, 250, 10, now())")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO maps(id,name_en,name_zh,street_en) VALUES (10004141,'Camp 2','第2军营','Victoria Road'),
+        (10004151,'Camp 3','第3军营','Victoria Road'),(10006161,'Dilapidated Tomb','破败的坟墓','Deep Passage')")
         .execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO npcs(id,name_en) VALUES (9000001,'Potion seller')").execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO npc_shops(npc_id,item_id,price,source) VALUES (9000001,2000002,320,'fixture')")
@@ -383,6 +388,11 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
     assert_eq!(run["consumables"][0]["cost"], 9600.0);
     assert_eq!(run["net"], 3000.0 + 1250.0 - 9600.0);
     assert_eq!(run["vitals"]["hp"], 1241);
+    // Two spellings of Camp 2 (5 reads) beat Dilapidated Tomb (4); an unreadable title matches nothing.
+    assert_eq!(run["map_id"], 10004141);
+    assert_eq!(run["map_name"], "第2军营");
+    assert_eq!(grind_runs::screen_map(&db.pool, "Deep Passage", "Di!aonIated Tmn1i").await.unwrap(), Some((10006161, "破败的坟墓".into())));
+    assert_eq!(grind_runs::screen_map(&db.pool, "zzzz", "qqqq").await.unwrap(), None);
 
     assert_eq!(grind_runs::store_live(&db.pool, collector, &[run.clone()], now).await.unwrap(), 1);
     let live = grind_runs::live_of(&db.pool, me).await.unwrap();

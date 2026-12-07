@@ -7,6 +7,7 @@ import { expToNext } from "./exp-table.ts";
 
 export type Reading = { level: number | null; exp_percent: number; hp?: [number, number] | null; mp?: [number, number] | null };
 export type Slot = { count: number | null; item_id: number | null };
+export type MapTitle = { street: string; name: string };
 export type GameEvent = { kind: "mesos"; amount: number } | { kind: "item"; name: string; quantity: number; tab: string };
 
 /** Readings further apart than this are a break (share hidden, game minimised): not active time. */
@@ -47,6 +48,8 @@ export type ScreenRun = {
   /** Used up, by item (or by slot when the item is not known). */
   used: Record<string, { item_id: number | null; slot: number; used: number; remaining: number | null }>;
   vitals: { hp: number; max_hp: number; mp: number | null; max_mp: number | null } | null;
+  /** Minimap titles read, by street and name, with how often: the run's map is the most read. */
+  maps: Record<string, number>;
 };
 
 export function newRunId() {
@@ -58,7 +61,7 @@ export function newRunId() {
 export function startRun(now: number, id = newRunId()): ScreenRun {
   return { id, started_at: now, level: null, level_start: null, exp_percent: null, seen_at: null, last_at: now, active: 0,
     gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
-    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null };
+    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {} };
 }
 
 const same = (a: Reading, b: Reading) => a.level === b.level && a.exp_percent === b.exp_percent;
@@ -190,6 +193,26 @@ export function addQuickslot(run: ScreenRun, slots: Slot[] | undefined, now: num
   return run;
 }
 
+/** Joins street and name in `maps` keys. */
+const SEP = " | ";
+
+/** A minimap title read (every few seconds while the status bar reads). */
+export function addMapTitle(run: ScreenRun, title: MapTitle | null | undefined): ScreenRun {
+  if (run.ended_at != null || run.level == null || !title?.street || !title?.name) return run;
+  const key = `${title.street.slice(0, 60)}${SEP}${title.name.slice(0, 60)}`;
+  run.maps[key] = (run.maps[key] || 0) + 1;
+  return run;
+}
+
+/** The titles read, most often first (at most 8): a stretched screen spells one map a few ways,
+ * so the site matches each and adds them up per map. */
+export function mapTitles(run: ScreenRun): (MapTitle & { count: number })[] {
+  return Object.entries(run.maps).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([key, count]) => {
+    const [street, name] = key.split(SEP);
+    return { street, name, count };
+  });
+}
+
 export function endRun(run: ScreenRun, now: number): ScreenRun {
   if (run.ended_at == null) run.ended_at = now;
   return run;
@@ -229,6 +252,7 @@ export function summary(run: ScreenRun, now: number) {
     consumables: Object.values(run.used).filter((row) => row.used > 0)
       .map((row) => ({ item_id: row.item_id, slot: row.slot, used: row.used, remaining: row.remaining })),
     vitals: run.vitals,
+    map_titles: mapTitles(run),
   };
 }
 
@@ -237,7 +261,7 @@ export type ScreenSummary = ReturnType<typeof summary>;
 /** Frames sent to the worker this often (the status bar changes a few times a second at most). */
 export const FRAME_MS = 500;
 
-export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[] };
+export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null };
 
 export type CaptureEvents = {
   onStep: (step: Step, ms: number) => void;
@@ -265,10 +289,14 @@ export class ScreenCapture {
   }
 
   async start() {
+    // displaySurface "window" opens the picker on its Window tab (Chrome, Edge); the browser
+    // still decides, and the player can pick a screen. This tab is left out of the choices.
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 5, max: 10 } } as MediaTrackConstraints,
+      video: { frameRate: { ideal: 5, max: 10 }, displaySurface: "window" } as MediaTrackConstraints,
       audio: false,
-    });
+      selfBrowserSurface: "exclude",
+      surfaceSwitching: "include",
+    } as DisplayMediaStreamOptions);
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
@@ -279,7 +307,7 @@ export class ScreenCapture {
     await video.play().catch(() => {});
     this.video = video;
     this.canvas = document.createElement("canvas");
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-status-2", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-status-3", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
@@ -293,6 +321,7 @@ export class ScreenCapture {
           reading: s ? { level: s.level ?? null, exp_percent: s.exp_percent, hp: s.hp ?? null, mp: s.mp ?? null } : null,
           quickslot: m.step?.quickslot,
           events: m.step?.events || [],
+          map_title: m.step?.map_title ?? null,
         }, m.ms);
       }
     };

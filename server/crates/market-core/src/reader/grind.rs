@@ -4,16 +4,21 @@
 //! - once a second: the quickslot's item counts, and what each slot holds, told from its icon
 //!   when a count first shows there (and again now and then).
 //!
-//! (The minimap reader's catalog holds market maps, not hunting grounds, so the map is not read.)
+//! - every 5 seconds: the minimap's title (street and map name) as text, for the site to turn
+//!   into a map ID (map_title.rs).
 
 use serde::Serialize;
 
+use super::map::MapCache;
+use super::map_title::{read_map_title, MapTitle};
 use super::notices::{parse, read_notices, Event, NoticeTracker};
 use super::status::{identify_slot, read_quickslot, read_status, status_version, StatusCache, StatusRead};
 use super::Rgba;
 
 /// The quickslot is read this often.
 pub const QUICKSLOT_EVERY_MS: f64 = 1000.0;
+/// The minimap's title is read this often.
+pub const MAP_EVERY_MS: f64 = 5000.0;
 /// A slot's item is told again after this long (the player may swap potions).
 const IDENTIFY_EVERY_MS: f64 = 60_000.0;
 
@@ -22,6 +27,8 @@ pub struct GrindSession {
     status: StatusCache,
     notices: NoticeTracker,
     quickslot_at: Option<f64>,
+    map: MapCache,
+    map_at: Option<f64>,
     /// Per slot: (item, when told), and the last count seen.
     items: [Option<(Option<u32>, f64)>; 8],
     counts: [Option<u32>; 8],
@@ -41,13 +48,16 @@ pub struct GrindStep {
     pub quickslot: Option<Vec<Slot>>,
     /// Mesos and pickups first seen on this frame (EXP comes from the bar).
     pub events: Vec<Event>,
+    /// On frames the minimap's title was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_title: Option<MapTitle>,
     pub templates: &'static str,
 }
 
 impl GrindSession {
     pub fn push(&mut self, frame: &Rgba, ts_ms: f64) -> GrindStep {
         let status = read_status(frame, &mut self.status);
-        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), templates: status_version() };
+        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, templates: status_version() };
         let Some(status) = status else {
             return step;
         };
@@ -81,6 +91,10 @@ impl GrindSession {
                 }
                 step.quickslot = Some(slots);
             }
+        }
+        if self.map_at.is_none_or(|at| ts_ms - at >= MAP_EVERY_MS || ts_ms < at) {
+            self.map_at = Some(ts_ms);
+            step.map_title = read_map_title(frame, &mut self.map, label.scale);
         }
         step.status = Some(status);
         step

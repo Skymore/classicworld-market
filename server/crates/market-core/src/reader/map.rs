@@ -205,6 +205,13 @@ struct Header {
     s: f64,
 }
 
+/// Where the full minimap's "MINI MAP" header is in the frame (its top left), if shown.
+pub fn minimap_header(frame: &Rgba, cache: &mut MapCache) -> Option<(f64, f64)> {
+    let c = corner(frame);
+    let g = Gray::from_rgba(&c.view());
+    find_header(&g, cache).map(|h| (h.x, h.y))
+}
+
 fn header_tpl(cache: &mut MapCache, s: f64) -> Prepared {
     cache
         .header

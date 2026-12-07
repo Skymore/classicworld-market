@@ -782,6 +782,22 @@ pub fn screen_run_value(run: &Value) -> Option<Value> {
                 "remaining": bounded(row.get("remaining"), 100_000.0)}))
         })
         .collect();
+    // The minimap's titles as read, with how often; `price_screen_run` turns them into the map.
+    let titles: Vec<Value> = fields
+        .get("map_titles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(8)
+        .filter_map(|t| {
+            let text = |k: &str| t.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty() && v.len() <= 60);
+            let count = bounded(t.get("count"), 1e6)?;
+            Some(json!({"street": text("street")?, "name": text("name")?, "count": count}))
+        })
+        .collect();
+    if !titles.is_empty() {
+        out.insert("map_titles".into(), Value::Array(titles));
+    }
     let level = out.get("level").cloned().unwrap_or(Value::Null);
     out.insert("character".into(), json!({"level": level}));
     out.insert("source".into(), json!("screen"));
@@ -850,6 +866,40 @@ async fn item_ids(db: &PgPool, names: &[String]) -> sqlx::Result<HashMap<String,
     Ok(out)
 }
 
+/// The map of a minimap title read from the screen: street and name together nearest by edit
+/// distance (as shares of their lengths, case ignored), when clearly nearer than any other map.
+/// A stretched screen misreads letters, so a near match is enough: "vicmrnrRned" / "Camp 2" is
+/// Victoria Road's Camp 2.
+pub async fn screen_map(db: &PgPool, street: &str, name: &str) -> sqlx::Result<Option<(i32, String)>> {
+    Ok(match_map(&map_list(db).await?, street, name))
+}
+
+/// (id, English name, English street, Chinese name) of every released map.
+type MapRow = (i32, String, String, String);
+
+async fn map_list(db: &PgPool) -> sqlx::Result<Vec<MapRow>> {
+    sqlx::query_as(
+        "SELECT id, name_en, COALESCE(street_en, ''), COALESCE(NULLIF(name_zh, ''), NULLIF(name_tw, ''), name_en)
+         FROM maps WHERE NOT unreleased",
+    )
+    .fetch_all(db)
+    .await
+}
+
+fn match_map(maps: &[MapRow], street: &str, name: &str) -> Option<(i32, String)> {
+    let share = |a: &str, b: &str| name_distance(a, b) as f64 / a.chars().count().max(b.chars().count()).max(1) as f64;
+    let mut scored: Vec<(f64, i32, &str, &str)> = maps
+        .iter()
+        .map(|(id, en, st, zh)| (share(name, en) + share(street, st), *id, en.as_str(), zh.as_str()))
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let &(best, id, en, zh) = scored.first()?;
+    // Maps of one name and street (instances) are one map here: the margin counts other names.
+    let other = scored.iter().find(|s| s.2 != en).map_or(f64::MAX, |s| s.0);
+    // Maps a digit apart (Camp 2, Camp 3) differ by about 0.17 when read right.
+    (best <= 0.75 && other - best >= 0.1).then(|| (id, zh.to_string()))
+}
+
 /// Prices a screen run's raw counts like the client prices its runs: loot at its market price
 /// (else what an NPC pays), potions at what an NPC sells them for (else the market price); fills
 /// the money fields.
@@ -857,6 +907,24 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
     let Some(fields) = run.as_object_mut() else {
         return Ok(());
     };
+    // The run's map: each title read matched to a map, counts added up per map, the most read.
+    let titles: Vec<Value> = fields.get("map_titles").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut votes: Vec<(i32, String, f64)> = Vec::new();
+    let maps = if titles.is_empty() { Vec::new() } else { map_list(db).await? };
+    for t in &titles {
+        let text = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        if let Some((id, zh)) = match_map(&maps, &text("street"), &text("name")) {
+            let count = t.get("count").and_then(Value::as_f64).unwrap_or(1.0);
+            match votes.iter_mut().find(|v| v.0 == id) {
+                Some(v) => v.2 += count,
+                None => votes.push((id, zh, count)),
+            }
+        }
+    }
+    if let Some((id, zh, _)) = votes.into_iter().max_by(|a, b| a.2.total_cmp(&b.2)) {
+        fields.insert("map_id".into(), json!(id));
+        fields.insert("map_name".into(), json!(zh));
+    }
     let loot: Vec<Value> = fields.get("loot").and_then(Value::as_array).cloned().unwrap_or_default();
     let used: Vec<Value> = fields.get("consumables").and_then(Value::as_array).cloned().unwrap_or_default();
     let names: Vec<String> = loot.iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string)).collect();

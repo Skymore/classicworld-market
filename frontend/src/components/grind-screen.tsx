@@ -5,7 +5,7 @@ import { useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useWords, usePreferences } from "../providers";
 import { big, span } from "./grind-run";
-import { ScreenCapture, addEvents, addQuickslot, addReading, endRun, startRun, summary, type ScreenRun } from "../lib/grind-screen";
+import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, startRun, summary, type ScreenRun } from "../lib/grind-screen";
 import "./grind-screen.css";
 
 /** The open run is pushed this often (the live view refreshes every 10 s). */
@@ -73,6 +73,7 @@ async function start() {
       addReading(run, step.reading, now);
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
+      addMapTitle(run, step.map_title);
       set({ readable: !!step.reading, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
@@ -112,6 +113,7 @@ export function ScreenTracker({ csrf: token }: { csrf: string }) {
   return (
     <div className={"grind-screen" + (s.on ? " on" : "")} data-grind-screen>
       <b>{words("网页读屏", "Screen reader")}</b>
+      {s.on && live?.map_titles[0] && <span className="map" data-screen-map>{live.map_titles[0].name}</span>}
       {!s.on && <span className="hint">{words("共享游戏窗口，浏览器读经验条记录这一场，画面不上传。", "Share the game window; the browser reads the EXP bar. The picture is not uploaded.")}</span>}
       {s.on && live && (
         <span className="stats" data-screen-stats>

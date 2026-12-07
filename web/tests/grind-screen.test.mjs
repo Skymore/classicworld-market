@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { startRun, addReading, addEvents, addQuickslot, endRun, summary, GAP_SECONDS } from '../../frontend/src/lib/grind-screen.ts';
+import { startRun, addReading, addEvents, addQuickslot, addMapTitle, endRun, summary, GAP_SECONDS } from '../../frontend/src/lib/grind-screen.ts';
 import { EXP_TO_NEXT, expToNext } from '../../frontend/src/lib/exp-table.ts';
 
 const feed = (run, t, level, exp_percent, times = 2) => {
@@ -108,4 +108,13 @@ test('HP and MP are kept as last read', () => {
   const run = startRun(0, '0'.repeat(32));
   addReading(run, { level: 75, exp_percent: 10, hp: [1468, 2124], mp: [573, 1718] }, 0);
   assert.deepEqual(summary(run, 1).vitals, { hp: 1468, max_hp: 2124, mp: 573, max_mp: 1718 });
+});
+
+test('minimap titles: each spelling counted, most read first, at most 8', () => {
+  const run = feed(startRun(0, '1'.repeat(32)), 0, 75, 10);
+  for (const [street, name, n] of [['Victoria Road', 'Camp 2', 3], ['VicteHa Road', 'Canqr 2', 2], ['Deep Passage', 'Dilapidated Tomb', 4]])
+    for (let i = 0; i < n; i++) addMapTitle(run, { street, name });
+  addMapTitle(run, null);
+  const titles = summary(run, 1).map_titles;
+  assert.deepEqual(titles.map((t) => [t.name, t.count]), [['Dilapidated Tomb', 4], ['Camp 2', 3], ['Canqr 2', 2]]);
 });
