@@ -197,7 +197,6 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
     <section className="well"><div className="well-h"><h3>{tr('估价', 'Valuation')}</h3></div>
       <Choice label={tr('掉落物按', 'Value loot at')} value={settings.price_basis} onChange={v => save({ price_basis: v })}
         options={[['typical', '成交中位', 'Median sale'], ['npc', 'NPC 回收价', 'NPC buy-back'], ['none', '不计', 'Ignore']] as const} />
-      <NumberField label={tr('高价掉落提醒', 'Highlight loot worth')} unit={tr('金币', 'mesos')} value={settings.notable_value} min={0} max={10_000_000_000} step={10000} onChange={v => save({ notable_value: v })} />
       <Check label={tr('刷图时花掉的金币计入支出', 'Count mesos spent while grinding')} checked={settings.count_mesos_spent} onChange={v => save({ count_mesos_spent: v })} />
     </section>
     <PerformanceSettings settings={settings} save={save} />

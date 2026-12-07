@@ -31,7 +31,7 @@ import game_opcodes
 import grind_pets
 
 DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, end_after_seconds=600,
-                start_events=3, start_window=60, price_basis='typical', notable_value=500000,
+                start_events=3, start_window=60, price_basis='typical',
                 # 物品排除 (设置 › 高级, off by default): item IDs whose loot is worth nothing / whose
                 # use costs nothing in the run's money (kept in the lists, shown as 不计入). While
                 # off the lists are kept but not applied. See EXCLUDE_LIMIT.
@@ -73,6 +73,9 @@ ITEM_MATCH_SECONDS = 2
 # ground; two and up pop up and are announced. Other cheap items are not shown.
 TIER_PRICES = (30_000, 100_000, 500_000)
 TIER_TOP = 1_000_000
+# Picked-up loot highlighted (gold) from four stars; with 掉落分级提醒 off, anything worth this much (a
+# drop each, a pickup in all) alerts and is highlighted. Was the 高价掉落提醒 setting until 2026-12-07.
+NOTABLE_TIER, NOTABLE_VALUE = 4, 500_000
 # Items per exclusion list. The account keeps the shared grind settings in at most 8,192
 # bytes (market-web accounts.rs valid_grind_settings); 2 x 100 item IDs is about 1.6 KB.
 EXCLUDE_LIMIT = 100
@@ -1013,7 +1016,7 @@ class Tracker:
     def ground_drop(self, character, data, now):
         """Remember a valuable item that just fell for this character or its party
         (a party member's kill included): equipment, scrolls, throwing stars and
-        bullets always, anything else worth at least the notable value. With 掉落分级提醒
+        bullets always, anything else worth at least NOTABLE_VALUE. With 掉落分级提醒
         on, by its stars instead (item_tier): one to five by unit price, one only for what
         is always shown; one whose price is not known yet counts as two stars if it is
         always shown, else is left out (as a cheap one would be)."""
@@ -1039,7 +1042,7 @@ class Tracker:
             valuable = tier > 0
         else:
             tier = None
-            valuable = always_shown(item) or (unit or 0) >= self.settings['notable_value']
+            valuable = always_shown(item) or (unit or 0) >= NOTABLE_VALUE
         if not valuable or any(d['object'] == drop['object'] for d in character.drops):
             return
         killer = death[1] if death else None
@@ -1750,7 +1753,6 @@ class Tracker:
                                     per_hour=per_hour, minutes_left=(remaining / per_hour * 60) if remaining is not None and per_hour else None,
                                     excluded=item in excluded.used))
         consumables.sort(key=lambda row: (row['excluded'], -(row['cost'] or 0), -row['used'], row['item_id']))
-        notable = self.settings['notable_value']
         tiers = self.settings['drop_tiers'] is True
         if character and character.character_id is not None:
             run.combat.player(character.character_id, character.name, True)
@@ -1793,12 +1795,14 @@ class Tracker:
                             # With the stats, prices the row again when history is repriced.
                             remaining_upgrades=(e.get('piece') or {}).get('remaining_upgrades'),
                             excluded=label == EXCLUDED_LABEL,
-                            notable=e['kind'] == 'loot' and label != EXCLUDED_LABEL and amount >= notable,
+                            # Highlighted: four stars and up by its unit price with 掉落分级提醒, else by its total.
+                            notable=e['kind'] == 'loot' and label != EXCLUDED_LABEL and (
+                                item_tier(e.get('item_id'), None if label is None else unit) >= NOTABLE_TIER if tiers else amount >= NOTABLE_VALUE),
                             # Picked up and worth showing with its price on the overlay (never one left out):
                             # with 掉落分级提醒, two stars and up by its unit price, else as on the ground.
                             alert=e['kind'] == 'loot' and label != EXCLUDED_LABEL and (
                                 item_tier(e.get('item_id'), None if label is None else unit) >= 2 if tiers else
-                                amount >= notable or always_shown(e.get('item_id') or 0)),
+                                amount >= NOTABLE_VALUE or always_shown(e.get('item_id') or 0)),
                             # value() counts a price not known yet as 0 with no label.
                             **({'tier': item_tier(e.get('item_id'), None if label is None else unit)}
                                if tiers and label != EXCLUDED_LABEL else {}))

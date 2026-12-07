@@ -11,7 +11,7 @@ export const KEY = "grind.settings";
 /** grind_tracker.DEFAULTS. Only the shared ones matter here; this PC's own are placeholders. */
 export const GRIND_DEFAULTS: GrindSettings = {
   enabled: true, record_frames: true, upload: true, idle_seconds: 90, end_after_seconds: 600,
-  start_events: 3, start_window: 60, price_basis: "typical", notable_value: 500000,
+  start_events: 3, start_window: 60, price_basis: "typical",
   exclude_enabled: false, exclude_loot: [], exclude_used: [], drop_party: true, drop_tiers: true, drop_voice: true,
   count_mesos_spent: true, min_upload_seconds: 300, min_record_seconds: 60, buff_warn_seconds: 3, buff_sound: true, hp_warn: true,
   auto_buff: false, auto_potion: false, hotkeys: { overlay: "Ctrl+Alt+O", pause: "Ctrl+Alt+P", end: "Ctrl+Alt+E" },

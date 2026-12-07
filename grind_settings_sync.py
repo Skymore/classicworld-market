@@ -20,7 +20,7 @@ ROUTE = '/api/v1/collector/grind-settings'
 # a change made here is sent at once, one made on the site arrives within this.
 EVERY = 60
 # Shared choices; everything else in settings.json stays on this PC.
-SHARED = ('idle_seconds', 'end_after_seconds', 'start_events', 'start_window', 'price_basis', 'notable_value',
+SHARED = ('idle_seconds', 'end_after_seconds', 'start_events', 'start_window', 'price_basis',
           'count_mesos_spent', 'min_upload_seconds', 'min_record_seconds', 'buff_warn_seconds', 'buff_sound', 'hp_warn',
           'exclude_enabled', 'exclude_loot', 'exclude_used', 'drop_party', 'drop_tiers', 'drop_voice')
 SHARED_NESTED = dict(overlay=('layout', 'theme', 'opacity', 'scale', 'fields'),

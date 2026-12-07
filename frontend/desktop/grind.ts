@@ -73,7 +73,7 @@ export interface OverlaySettings {
 }
 export interface GrindSettings {
   enabled: boolean; record_frames: boolean; upload: boolean; idle_seconds: number; end_after_seconds: number;
-  start_events: number; start_window: number; price_basis: 'typical' | 'npc' | 'none'; notable_value: number;
+  start_events: number; start_window: number; price_basis: 'typical' | 'npc' | 'none';
   count_mesos_spent: boolean; min_upload_seconds: number; overlay: OverlaySettings;
   /** A change of grinding map starts a new record; one shorter than this goes back into the one before. */
   min_record_seconds?: number;

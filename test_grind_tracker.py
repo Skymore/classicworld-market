@@ -439,11 +439,11 @@ class TrackerTest(unittest.TestCase):
         from grind_tracker import EXCLUDE_LIMIT, load_settings
         path = self.folder / 'grind' / 'settings.json'
         path.write_text(json.dumps(dict(exclude_loot=[4000019, '4000020', -1, 0, True, 2.5, 4000019, 10 ** 8, 2000000],
-                                        exclude_used='2000000', notable_value=123)), encoding='utf-8')
+                                        exclude_used='2000000', idle_seconds=123)), encoding='utf-8')
         settings = load_settings(path)
         self.assertEqual(settings['exclude_loot'], [2000000, 4000019])
         self.assertEqual(settings['exclude_used'], [])
-        self.assertEqual(settings['notable_value'], 123)               # the rest still loads
+        self.assertEqual(settings['idle_seconds'], 123)                # the rest still loads
         path.write_text(json.dumps(dict(exclude_used=list(range(1, 300)))), encoding='utf-8')
         self.assertEqual(len(load_settings(path)['exclude_used']), EXCLUDE_LIMIT)
 

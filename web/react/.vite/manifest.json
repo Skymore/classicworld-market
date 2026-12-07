@@ -183,8 +183,8 @@
       "_shared-CZlXS89m.js"
     ]
   },
-  "_main-C_UM8tWS.js": {
-    "file": "chunks/main-C_UM8tWS.js",
+  "_main-oarnTor4.js": {
+    "file": "chunks/main-oarnTor4.js",
     "name": "main",
     "imports": [
       "_shared-CZlXS89m.js",
@@ -456,7 +456,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-C_UM8tWS.js"
+      "_main-oarnTor4.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -614,7 +614,7 @@
     ]
   },
   "src/pages/grind.tsx": {
-    "file": "chunks/grind-BUELG3AT.js",
+    "file": "chunks/grind-BXYN3ZyN.js",
     "name": "grind",
     "src": "src/pages/grind.tsx",
     "isDynamicEntry": true,
@@ -782,7 +782,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-C_UM8tWS.js"
+      "_main-oarnTor4.js"
     ]
   }
 }

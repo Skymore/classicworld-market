@@ -34,14 +34,14 @@ class SettingsSyncTest(unittest.TestCase):
     def test_first_meeting_takes_the_account_and_fills_what_it_lacks(self):
         with tempfile.TemporaryDirectory() as folder:
             account = Account(dict(performance=dict(enabled=True, exp_per_10k=0.8)))
-            pc = client(folder, account, dict(performance=dict(exp_per_10k=0.5, income_per_10k=0.7), notable_value=900000,
+            pc = client(folder, account, dict(performance=dict(exp_per_10k=0.5, income_per_10k=0.7), idle_seconds=120,
                                               overlay=dict(x=12, y=34, layout='big')))
             pc.shared.step()
             settings = pc.settings()
             self.assertEqual(settings['performance']['exp_per_10k'], 0.8)        # the account's
             self.assertTrue(settings['performance']['enabled'])
             self.assertEqual(account.value['performance']['income_per_10k'], 0.7)  # filled from this PC
-            self.assertEqual(account.value['notable_value'], 900000)
+            self.assertEqual(account.value['idle_seconds'], 120)
             self.assertEqual(account.value['overlay']['layout'], 'big')
             self.assertNotIn('x', account.value['overlay'])                         # position stays here
             self.assertNotIn('hotkeys', account.value)
@@ -72,12 +72,12 @@ class SettingsSyncTest(unittest.TestCase):
             pc = client(folder, account)
             pc.shared.step()
             # Here: the threshold; on the site meanwhile: the theme. Both survive.
-            pc.save_settings(dict(notable_value=123456))
+            pc.save_settings(dict(idle_seconds=150))
             account.value = {**account.value, 'overlay': {**account.value['overlay'], 'theme': 'cute'}}
             account.version += 1
             pc.shared.step()
             self.assertEqual(pc.settings()['overlay']['theme'], 'cute')
-            self.assertEqual(account.value['notable_value'], 123456)
+            self.assertEqual(account.value['idle_seconds'], 150)
             # Both change the same one: the account's wins.
             pc.save_settings(dict(buff_warn_seconds=9))
             account.value = {**account.value, 'buff_warn_seconds': 5}
@@ -88,7 +88,7 @@ class SettingsSyncTest(unittest.TestCase):
 
     def test_bad_values_and_unknown_keys(self):
         with tempfile.TemporaryDirectory() as folder:
-            account = Account(dict(price_basis='free', notable_value='lots', overlay=dict(layout='round', opacity=0.5),
+            account = Account(dict(price_basis='free', idle_seconds='lots', overlay=dict(layout='round', opacity=0.5),
                                    future=dict(a=1)))
             pc = client(folder, account)
             pc.shared.step()
