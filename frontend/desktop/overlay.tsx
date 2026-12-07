@@ -55,7 +55,7 @@ function Overlay() {
         dropSeen.current = newest.t;
         setDrop(shown);
         // Named by its clip; an item outside the voice pack by whatever name has arrived by then.
-        if (s.settings.buff_sound) announceDrop(shown.item_id, () => dropsNow.current.find(d => d.object === shown.object && d.t === shown.t)?.name, shown.tier);
+        if (s.settings.drop_voice !== false) announceDrop(shown.item_id, () => dropsNow.current.find(d => d.object === shown.object && d.t === shown.t)?.name, shown.tier);
       } else setDrop(cur => cur && (drops.find(d => d.object === cur.object && d.t === cur.t) || cur)); // name and price arrive a moment later
       // Picked up something worth showing (equipment, scrolls, stars, bullets, or notable value; with
       // 掉落分级提醒 two stars and up): name and price.

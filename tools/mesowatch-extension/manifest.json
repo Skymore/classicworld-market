@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "枫叶市集 · MesoWatch 同步",
+  "name": "一根蕉 · MesoWatch 同步",
   "version": "1.0.0",
   "description": "在普通 Chrome 会话中读取已授权的市场 JSON，交给本机 supervisor 增量导入。",
   "minimum_chrome_version": "120",

@@ -29,7 +29,7 @@ export async function mount(root) {
     return ()=>{};
   }
 
-  document.title = s('背包与摆摊 · 枫叶市集', 'Bag & shop · Maple Market');
+  document.title = s('背包与摆摊 · 一根蕉', 'Bag & shop · One Banana');
   const name = (p) => lang === 'en' ? p.name_en || p.name || p.item_id : p.name_zh || p.name || p.item_id;
   const number = (n) => n.toLocaleString(lang === 'en' ? 'en-US' : 'zh-CN');
   let market = null, bag = [], stopped = false, readFailed = false;

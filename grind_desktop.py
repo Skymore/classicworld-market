@@ -373,7 +373,7 @@ class GrindService:
                 screen = webview.screens[0] if webview.screens else None
                 x = (screen.width - width - 24) if screen else 40
                 y = 96
-            self.overlay = webview.create_window('枫叶市集 · 刷图 · mxd.ruit.me', self.assets, js_api=OverlayAPI(self),
+            self.overlay = webview.create_window('一根蕉 · 刷图 · mxd.ruit.me', self.assets, js_api=OverlayAPI(self),
                 width=width, height=height, x=x, y=y, resizable=False, frameless=True, easy_drag=False,   # grind_overlay_mouse moves it
                 on_top=True, focus=False, transparent=True, shadow=False, background_color='#000000')
             self.overlay.events.shown += lambda: self.style_overlay(settings)

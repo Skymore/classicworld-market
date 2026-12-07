@@ -67,7 +67,7 @@ function ResizeGrip() {
     onPointerMove={e => { const d = drag.current; if (!d) return; d.next = [Math.round(d.w + e.screenX - d.x), Math.round(d.h + e.screenY - d.y)]; send(); }}
     onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} />;
 }
-function Leaf() { return <img src={new URL('../../assets/app-icon.svg', import.meta.url).href} width="28" height="28" alt="" aria-hidden="true" />; }
+function Logo() { return <img src={new URL('../../assets/app-icon.svg', import.meta.url).href} width="28" height="28" alt="" aria-hidden="true" />; }
 /** A downloaded release installs only when the player clicks; the game stays open. */
 function UpdateControl({ state, connected, busy, action }: { state: State; connected: boolean; busy: boolean; action(name: string): void }) {
   if (state.updates === 'restarting') return <>{tr('正在更新…', 'Updating…')}</>;
@@ -132,7 +132,7 @@ function App() {
     onShell={what => what === 'watch' ? setTab('watch') : action('website')} />;
   return <div className="desktop-app">
     <header className="app-header">
-      <div className="app-brand pywebview-drag-region"><Leaf /><strong className="pywebview-drag-region">{tr('枫叶市集', 'Maple Market')}<small className="app-site">mxd.ruit.me</small></strong></div>
+      <div className="app-brand pywebview-drag-region"><Logo /><strong className="pywebview-drag-region">{tr('一根蕉', 'One Banana')}<small className="app-site">mxd.ruit.me</small></strong></div>
       <nav className="app-tabs" aria-label={tr('功能', 'Sections')}>
         <span className="tab-group" role="group" aria-label={tr('网站', 'Website')} data-tab-group="site">{SITE_TABS.map(key => tabButton(key, tr(...SITE_LABELS[key])))}</span>
         <span className="tab-group client" role="group" aria-label={tr('客户端', 'Collector')} data-tab-group="client">{CLIENT_TABS.map(([key, zh, en]) => tabButton(key, key === 'selling' ? tr(...SITE_LABELS.selling) : tr(zh, en)))}</span>

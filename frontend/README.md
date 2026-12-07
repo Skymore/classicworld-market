@@ -1,4 +1,4 @@
-# Maple Market React frontend
+# One Banana React frontend
 
 React + TypeScript + Vite, React Router, TanStack Query, Radix controls and the AI SDK assistant. The existing `web/css` files remain the source of truth for the light/dark game-window theme. Tailwind has no reset.
 

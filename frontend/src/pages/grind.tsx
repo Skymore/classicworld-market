@@ -403,7 +403,7 @@ function SharePage({ code }: { code: string }) {
     <>
       <header className="grind-share-hero">
         <h1>{words(`${who}在${run.map_name || "冒险岛"}刷了 ${length}`, `${who} grinded ${run.map_name || "MapleStory"} for ${length}`)}</h1>
-        <p>{words("由枫叶市集客户端自动记录", "Recorded automatically by the Maple Market client")}</p>
+        <p>{words("由一根蕉客户端自动记录", "Recorded automatically by the One Banana client")}</p>
       </header>
       <RunDetail run={run} t={words} english={en} comparison={comparison} profit={show_profit} actions={
         <>

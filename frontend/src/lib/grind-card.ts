@@ -101,7 +101,7 @@ export function drawCard(canvas: HTMLCanvasElement, run: GrindRun, options: Card
 
   ctx.fillStyle = "rgba(255,255,255,.16)";
   ctx.fillRect(24, 304, W - 48, 1);
-  text(ctx, t("枫叶市集客户端 · 自动记录经验、掉落和收益", "Maple Market client · automatic EXP, loot and profit"), 24, 334, 14, "#ffffff", 600);
+  text(ctx, t("一根蕉客户端 · 自动记录经验、掉落和收益", "One Banana client · automatic EXP, loot and profit"), 24, 334, 14, "#ffffff", 600);
   text(ctx, options.url.replace(/^https?:\/\//, ""), W - 24, 334, 15, "#ffd84a", 700, "right");
   return canvas;
 }

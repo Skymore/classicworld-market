@@ -65,7 +65,7 @@ try {
     assert.equal(await page.locator('.react-prices [data-period]').count(), 1, 'the price table keeps 统计范围');
     assert.deepEqual(await page.locator('[data-nav-key]:visible').evaluateAll(links => links.map(link => link.dataset.navKey)), ['home', 'agent', 'dex', 'watch', 'grind', 'tools']);
     assert.equal(await page.locator('[data-nav-key=home]:visible').getAttribute('aria-current'), 'page');
-    assert.equal(await page.title(), '首页 · 枫叶市集');
+    assert.equal(await page.title(), '首页 · 一根蕉');
     if (screenshots) await page.screenshot({ path: path.join(screenshots, `fixture-top-${mobile ? 'phone' : 'desktop'}.png`) });
     await page.locator('.react-price-more').scrollIntoViewIfNeeded();
     await page.waitForFunction(selector => document.querySelectorAll(selector).length >= 40, rowSelector(mobile));

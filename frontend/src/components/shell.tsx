@@ -275,8 +275,8 @@ function Brand({ size }: { size: number }) {
   const openSection = useSectionLink();
   return (
     <SiteLink className="brand" href={sectionHref("home", "/")} onClick={(event) => openSection(event, "home", "/")}>
-      <Icon name="leaf" size={size} />
-      <span>{words("枫叶市集", "Maple Market")}</span>
+      <img src="/web/img/brand.svg" width={size} height={size} alt="" aria-hidden="true" />
+      <span>{words("一根蕉", "One Banana")}</span>
     </SiteLink>
   );
 }

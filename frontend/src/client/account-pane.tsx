@@ -8,7 +8,7 @@ import { useDevices, type Run, type Shell, type WorkspaceStatus } from './worksp
 const MAX_NAME = 40;
 
 export default function AccountPane({ status, busy, run, login, shell }: { status: WorkspaceStatus; busy: boolean; run: Run; login(): void; shell: Shell }) {
-  if (!status.linked) return <div className="native-account" data-account-pane="signed-out"><h2>{tr('登录枫叶市集', 'Sign in to Maple Market')}</h2>
+  if (!status.linked) return <div className="native-account" data-account-pane="signed-out"><h2>{tr('登录一根蕉', 'Sign in to One Banana')}</h2>
     <p>{tr('关注和扫货在电脑与网页间同步', 'Watch lists and sweeps sync between this PC and the website')}</p>
     <button className="ui-btn primary" disabled={busy} onClick={login}>{tr('登录', 'Sign in')}</button></div>;
   return <SignedIn status={status} busy={busy} run={run} shell={shell} />;

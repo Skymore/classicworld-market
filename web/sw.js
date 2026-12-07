@@ -4,7 +4,7 @@
 const ICON = '/web/icons/icon-192.png';
 const BADGE = '/web/icons/badge-96.png';
 const DEFAULT_URL = '/watch';
-const DEFAULT_TITLE = '枫叶市集';
+const DEFAULT_TITLE = '一根蕉';
 
 self.addEventListener('install', () => self.skipWaiting());
 // Controlling open pages lets a notification click navigate them.

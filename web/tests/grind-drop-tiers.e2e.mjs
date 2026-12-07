@@ -69,6 +69,7 @@ try {
     await advanced.locator('summary').click();
     const tiers = advanced.getByLabel('掉落分级提醒：按单价分一星到五星');
     assert.equal(await tiers.isChecked(), true, 'on by default');
+    assert.equal(await advanced.getByLabel('掉落语音提醒').isChecked(), true, 'drop voice on by default');
     assert.equal(await advanced.locator('.note').count(), 0);
     await tiers.uncheck();
     assert.deepEqual(await page.evaluate(() => window.saved), [{ drop_tiers: false }]);

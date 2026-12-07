@@ -343,7 +343,7 @@ export function RecoveryNotice({
   function download() {
     const blob = new Blob(
       [
-        `Maple Market recovery code\nUsername: ${username || ""}\n${code}\nKeep private. This code can reset your password.\n`,
+        `One Banana recovery code\nUsername: ${username || ""}\n${code}\nKeep private. This code can reset your password.\n`,
       ],
       { type: "text/plain" },
     );

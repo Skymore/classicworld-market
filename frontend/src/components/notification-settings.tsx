@@ -286,7 +286,7 @@ function PageNotificationSettings() {
   async function test() {
     refreshPermission();
     const shown = await showSystemNotification(
-      words("枫叶市集 · 测试通知", "Maple Market · Test notification"),
+      words("一根蕉 · 测试通知", "One Banana · Test notification"),
       {
         body: words(
           "保持本站任意页面打开，即可接收关注提醒。",

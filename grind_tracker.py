@@ -41,6 +41,9 @@ DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, 
                 # 设置 › 高级: 掉落分级提醒 (on by default): ground drops and pickups alert by their
                 # unit price in one to five stars (drop_tier) instead of the one notable rule.
                 drop_tiers=True,
+                # 设置 › 高级: 掉落语音提醒 — the chime and spoken name of a drop worth picking up
+                # (on by default; settings saved before it follow 语音提醒, buff_sound).
+                drop_voice=True,
                 count_mesos_spent=True, min_upload_seconds=300, min_record_seconds=60, buff_warn_seconds=3, buff_warn_version=2, buff_sound=True, hp_warn=True, auto_buff=False, auto_potion=False,
                 hotkeys=dict(overlay='Ctrl+Alt+O', pause='Ctrl+Alt+P', end='Ctrl+Alt+E'),
                 overlay=dict(enabled=True, layout='slim', theme='dark', opacity=0.92, scale=1.0,
@@ -151,9 +154,12 @@ def load_settings(path):
         # settings saved before then once. Item buffs are said 3 s after (overlay).
         if not isinstance(saved, dict) or saved.get('buff_warn_version', 1) < 2:
             settings['buff_warn_seconds'] = DEFAULTS['buff_warn_seconds']
+        # Drops were announced under 语音提醒 (buff_sound) before they had their own switch.
+        if isinstance(saved, dict) and 'drop_voice' not in saved and isinstance(saved.get('buff_sound'), bool):
+            settings['drop_voice'] = saved['buff_sound']
     for key in ('exclude_loot', 'exclude_used'):
         settings[key] = exclusion_ids(settings[key])
-    for key in ('drop_party', 'drop_tiers'):
+    for key in ('drop_party', 'drop_tiers', 'drop_voice'):
         if not isinstance(settings[key], bool):
             settings[key] = DEFAULTS[key]
     return settings

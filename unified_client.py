@@ -255,7 +255,7 @@ def main():
     mutex = kernel.CreateMutexW(None, False, 'Local\\ClassicWorldMarketUnified')
     if not mutex or kernel.GetLastError() == 183:
         ctypes.windll.user32.MessageBoxW(None,
-            '扫描器已经在运行，请使用已打开的窗口。', '枫叶市集', 0x40)
+            '扫描器已经在运行，请使用已打开的窗口。', '一根蕉', 0x40)
         return
     import argparse
     parser=argparse.ArgumentParser(add_help=False)
@@ -306,5 +306,5 @@ if __name__ == '__main__':
             blocked = getattr(sys, 'frozen', False) and clear_download_marks(Path(sys.executable).resolve().parent)
             ctypes.windll.user32.MessageBoxW(None,
                 (BLOCKED_DOWNLOAD if blocked else '启动未完成，请确认安装包已完整解压。') + '\n' + str(error),
-                '枫叶市集', 0x10)
+                '一根蕉', 0x10)
         raise SystemExit(1)

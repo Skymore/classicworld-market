@@ -178,6 +178,16 @@ class TrackerTest(unittest.TestCase):
         for item in (2040001, 2070000, 2290000, 2030000, 4031000, 4030000, 1082002, None):
             self.assertFalse(basic_drop(item), item)
 
+    def test_drop_voice_has_its_own_switch_and_old_settings_follow_buff_sound(self):
+        from grind_tracker import load_settings
+        path = self.folder / 'grind' / 'voice.json'
+        path.write_text(json.dumps(dict(buff_sound=False)), encoding='utf-8')
+        self.assertIs(load_settings(path)['drop_voice'], False)          # saved before the switch: as 语音提醒
+        path.write_text(json.dumps(dict(buff_sound=False, drop_voice=True)), encoding='utf-8')
+        self.assertIs(load_settings(path)['drop_voice'], True)           # its own choice wins
+        path.write_text(json.dumps(dict(drop_voice='yes')), encoding='utf-8')
+        self.assertIs(load_settings(path)['drop_voice'], True)           # not a bool: the default
+
     def test_performance_settings_merge_with_the_defaults(self):
         from grind_tracker import load_settings
         path = self.folder / 'grind' / 'settings.json'

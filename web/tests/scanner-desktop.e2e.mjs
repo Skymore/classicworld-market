@@ -93,7 +93,7 @@ try {
     });
     await page.locator('.diagnostic-tools summary').filter({hasText:'远程调试'}).click();
     const grant=page.getByRole('button',{name:'确认授权',exact:true});assert(await grant.isDisabled());
-    await page.getByRole('checkbox',{name:'允许枫叶市集运维执行管理员 PowerShell 命令，持续 15 分钟'}).check();
+    await page.getByRole('checkbox',{name:'允许一根蕉运维执行管理员 PowerShell 命令，持续 15 分钟'}).check();
     await grant.click();await page.getByRole('region',{name:'远程调试已授权'}).waitFor();
     assert(await grant.isDisabled());
     await page.locator('.diagnostic-tools summary').filter({hasText:'远程调试'}).click();

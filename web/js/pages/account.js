@@ -102,7 +102,7 @@ export async function mount(main){
     const button=e.target.closest('button');if(!button)return;
     if(button.hasAttribute('data-auth-tab')){authMode=button.dataset.authTab;render();return;}
     if(button.hasAttribute('data-dismiss-recovery')){recoveryCode=null;render();return;}
-    if(button.hasAttribute('data-download-recovery')){const blob=new Blob([`Maple Market recovery code\nUsername: ${profile.username}\n${recoveryCode}\nKeep private. This code can reset your password.\n`],{type:'text/plain'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='maple-market-recovery.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;}
+    if(button.hasAttribute('data-download-recovery')){const blob=new Blob([`One Banana recovery code\nUsername: ${profile.username}\n${recoveryCode}\nKeep private. This code can reset your password.\n`],{type:'text/plain'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='maple-market-recovery.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;}
     if(button.matches('[data-import-guest],[data-retry-conflicts],[data-sync-now]')){
       button.disabled=true;try{if(button.hasAttribute('data-import-guest')){await importGuest();render();}else if(button.hasAttribute('data-retry-conflicts'))retryConflicts();else await flush();}catch(err){box.querySelector('[data-sync-error]').textContent=message(err.message);}finally{button.disabled=false;}return;
     }

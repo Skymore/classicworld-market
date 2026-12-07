@@ -1162,7 +1162,7 @@ def main(collector, argv=None):
     if grind is not None:
         # The overlay offers the same "update to vX" as this window's footer.
         grind.updater = (controller.snapshot, lambda: controller.command('update'))
-    window = webview.create_window('枫叶市集 · 扫描与采集 · mxd.ruit.me', desktop_entry_url(assets), js_api=DesktopAPI(controller, grind),
+    window = webview.create_window('一根蕉 · 扫描与采集 · mxd.ruit.me', desktop_entry_url(assets), js_api=DesktopAPI(controller, grind),
         width=MIN_SIZE[0], height=MIN_SIZE[1], resizable=True, min_size=MIN_SIZE, background_color='#e6e1d6',
         frameless=True, easy_drag=False, shadow=True)
     controller._window = window

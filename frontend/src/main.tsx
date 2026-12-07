@@ -264,7 +264,7 @@ function Application() {
   }, [route.key, route.pathname, route.search, page]);
   useEffect(() => {
     if (["search", "item", "mob", "map", "route"].includes(page)) return;
-    document.title = `${titles[page] || titles.home} · ${words("枫叶市集", "Maple Market")}`;
+    document.title = `${titles[page] || titles.home} · ${words("一根蕉", "One Banana")}`;
   });
   useEffect(() => {
     const syncDevice = () => {

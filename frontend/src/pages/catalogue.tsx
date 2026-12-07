@@ -1294,7 +1294,7 @@ export default function Catalogue() {
                 ? words("怎么走", "Route")
                 : words("搜索", "Search");
       if (title)
-        document.title = title + " · " + words("枫叶市集", "Maple Market");
+        document.title = title + " · " + words("一根蕉", "One Banana");
     }
   }, [data, language]);
   if (query.isError && !data)

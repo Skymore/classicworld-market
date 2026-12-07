@@ -1,4 +1,4 @@
-/* 枫叶市集设计系统。来源：design/mockups-v2/mock.html 的 <style>，R5-0 原样抽出；
+/* 一根蕉设计系统。来源：design/mockups-v2/mock.html 的 <style>，R5-0 原样抽出；
    令牌、面板（stall）、导航（dock / dhead）、标签（tabs）、列表行（ware / prow）、筛选面板、物品页组件都在这里。
    界面稿按 html[data-device] 切换布局，这里改成媒体查询：≤640 手机，641–1100 平板，≥1101 桌面。
    页面私有样式放 web/css/<page>.css，不要在这里加页面专用规则。 */

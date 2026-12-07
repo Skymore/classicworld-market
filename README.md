@@ -1,4 +1,4 @@
-# 枫叶市集（ClassicWorld Market）
+# 一根蕉（ClassicWorld Market）
 
 冒险岛经典世界（MapleStory Classic World）自由市场的报价采集、价格统计与图鉴网站。
 

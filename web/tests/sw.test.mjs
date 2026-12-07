@@ -78,8 +78,8 @@ test('push without data or with bad JSON still shows a notification', async () =
   await dispatch(handlers.push, pushEvent(undefined));
   await dispatch(handlers.push, pushEvent('not json'));
   assert.deepEqual(shown.map(({ title, options }) => [title, options.body, options.data.url, 'tag' in options]), [
-    ['枫叶市集', '', '/watch', false],
-    ['枫叶市集', 'not json', '/watch', false],
+    ['一根蕉', '', '/watch', false],
+    ['一根蕉', 'not json', '/watch', false],
   ]);
 });
 
@@ -126,7 +126,7 @@ test('click opens a window when none is open or navigation is refused', async ()
 
 test('manifest and icons match what the head and worker reference', async () => {
   const manifest = JSON.parse(await readFile(path.join(web, 'manifest.webmanifest'), 'utf8'));
-  assert.equal(manifest.name, '枫叶市集');
+  assert.equal(manifest.name, '一根蕉');
   assert.equal(manifest.start_url, '/watch');
   assert.equal(manifest.scope, '/');
   assert.equal(manifest.display, 'standalone');

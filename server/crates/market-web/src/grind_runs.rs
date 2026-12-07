@@ -1145,7 +1145,7 @@ pub fn preview(share: &Value) -> (String, String) {
     } else {
         format!("{minutes}分钟")
     };
-    let title = format!("{who}在{map}刷了{length} · 枫叶市集");
+    let title = format!("{who}在{map}刷了{length} · 一根蕉");
     let mut parts = vec![];
     if let Some(v) = number(run, "exp_per_hour") {
         parts.push(format!("经验 {}/时", wan(v)));
@@ -1156,7 +1156,7 @@ pub fn preview(share: &Value) -> (String, String) {
     if let Some(v) = number(run, "kills") {
         parts.push(format!("击杀 {}", v as i64));
     }
-    parts.push("枫叶市集客户端自动记录经验、掉落和收益".into());
+    parts.push("一根蕉客户端自动记录经验、掉落和收益".into());
     (title, parts.join(" · "))
 }
 
@@ -1172,7 +1172,7 @@ async fn share_page(State(state): State<AppState>, Path(code): Path<String>) -> 
         let (title, description) = preview(&found);
         let url = format!("https://{}/g/{code}", state.settings.hostname);
         meta = format!(
-            "<meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"枫叶市集\">\
+            "<meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"一根蕉\">\
              <meta property=\"og:title\" content=\"{t}\"><meta property=\"og:description\" content=\"{d}\">\
              <meta property=\"og:url\" content=\"{u}\"><meta name=\"description\" content=\"{d}\">\
              <meta name=\"twitter:card\" content=\"summary\"><title>{t}</title>",
@@ -1211,7 +1211,7 @@ mod tests {
         let share = json!({"run": {"character": {"name": "Skyyyy"}, "map_name": "第2军营", "active_seconds": 9119,
             "exp_per_hour": 196000.0, "net_per_hour": 10000.0, "kills": 1973}});
         let (title, description) = preview(&share);
-        assert_eq!(title, "Skyyyy在第2军营刷了2小时32分 · 枫叶市集");
+        assert_eq!(title, "Skyyyy在第2军营刷了2小时32分 · 一根蕉");
         assert!(description.starts_with("经验 19.6万/时 · 收益 1.0万/时 · 击杀 1973"));
         let anonymous = json!({"run": {"job_name": "猎人", "active_seconds": 600}});
         assert!(preview(&anonymous)

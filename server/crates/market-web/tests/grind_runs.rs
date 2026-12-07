@@ -115,7 +115,7 @@ async fn runs_sync_once_share_by_code_and_list_only_for_the_linked_account() {
         .unwrap()
         .is_none());
     let (title, _) = grind_runs::preview(&shared);
-    assert_eq!(title, "一位猎人在第2军营刷了1小时0分 · 枫叶市集");
+    assert_eq!(title, "一位猎人在第2军营刷了1小时0分 · 一根蕉");
     db.close().await;
 }
 

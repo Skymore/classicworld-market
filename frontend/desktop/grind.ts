@@ -85,6 +85,8 @@ export interface GrindSettings {
   /** Whether drops from a party member's kills alert too (default true). */
   drop_party?: boolean;
   /** 掉落分级提醒: drops alert in one to five stars by unit price (default true). */
+  /** 掉落语音提醒: chime and spoken name of a valuable drop (default true). */
+  drop_voice?: boolean;
   drop_tiers?: boolean;
 }
 

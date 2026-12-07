@@ -506,7 +506,7 @@ def ask_update(tag):
     import ctypes
     return ctypes.windll.user32.MessageBoxW(None,
         f'发现新版本 {tag}。现在更新并重启客户端吗？\n配置与采集记录会保留。更新后游戏连接和背包会保留。\n\nUpdate and restart? Your settings and records will be kept.',
-        '枫叶市集 · 客户端更新 / Collector update', 0x4 | 0x20 | 0x10000) == 6
+        '一根蕉 · 客户端更新 / Collector update', 0x4 | 0x20 | 0x10000) == 6
 
 
 def show_error(message):

@@ -136,7 +136,7 @@ fn page_shell(
     asset_version: &str,
     preloads: &Preloads,
 ) -> Markup {
-    let brand = ctx.t("枫叶市集", "Maple Market");
+    let brand = ctx.t("一根蕉", "One Banana");
     // Fetch the React route alongside the entry instead of one import level at a time.
     let views: Vec<&RoutePreloads> = if ctx.here.starts_with("/search") {
         vec![&preloads.catalogue, &preloads.search]
@@ -157,7 +157,7 @@ fn page_shell(
                 meta name="color-scheme" content="light dark";
                 meta name="theme-color" content="#3b5f8a";
                 // Add to Home Screen from any page gets the app name and icon (WEB_PUSH.md).
-                meta name="apple-mobile-web-app-title" content="枫叶市集";
+                meta name="apple-mobile-web-app-title" content="一根蕉";
                 link rel="manifest" href="/manifest.webmanifest";
                 link rel="apple-touch-icon" href="/web/icons/apple-touch-icon.png";
                 @for host in IMAGE_HOSTS {
@@ -249,8 +249,8 @@ pub fn page_data_script(ctx: &Ctx, kind: &str, page: serde_json::Value) -> Optio
 fn brand_link(ctx: &Ctx, size: u32) -> Markup {
     html! {
         a.brand href="/" {
-            (PreEscaped(leaf(size)))
-            span { (ctx.t("枫叶市集", "Maple Market")) }
+            img src="/web/img/brand.svg" width=(size) height=(size) alt="" aria-hidden="true";
+            span { (ctx.t("一根蕉", "One Banana")) }
         }
     }
 }
@@ -381,6 +381,7 @@ pub enum Icon {
     Map,
 }
 
+#[cfg(test)]
 const LEAF: &str = "
 .....r.....
 ....rrr....
@@ -549,6 +550,7 @@ pub fn icon(which: Icon) -> String {
     px(art, size, &[])
 }
 
+#[cfg(test)]
 fn leaf(size: u32) -> String {
     px(LEAF, size, &[('r', "var(--maple)"), ('k', "var(--edge)")])
 }
