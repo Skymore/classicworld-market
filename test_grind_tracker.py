@@ -398,6 +398,8 @@ class TrackerTest(unittest.TestCase):
 
     def test_drop_tiers_pick_the_pickups_worth_showing_by_unit_price(self):
         self.grind_with_loot_and_potions()
+        self.assertIs(self.tracker.settings['drop_tiers'], True)        # on by default
+        self.tracker.settings.update(drop_tiers=False)
         loot = {r['item_id']: r for r in self.summary()['loot']}
         self.assertNotIn('tier', loot[1082002])                          # off: no stars
         self.tracker.settings.update(drop_tiers=True)

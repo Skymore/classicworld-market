@@ -212,7 +212,7 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
       <summary className="well-h"><h3>{tr('高级', 'Advanced')}</h3></summary>
       <Check label={tr('队友打出的掉落也提醒', 'Alert on party members\' drops too')} checked={settings.drop_party !== false}
         onChange={v => save({ drop_party: v })} />
-      <Check label={tr('掉落分级提醒：按单价分一星到五星', 'Drop tiers: one to five stars by unit price')} checked={settings.drop_tiers === true}
+      <Check label={tr('掉落分级提醒：按单价分一星到五星', 'Drop tiers: one to five stars by unit price')} checked={settings.drop_tiers !== false}
         onChange={v => save({ drop_tiers: v })} />
       <Check label={tr('物品排除：指定物品不计入收益或成本', 'Item exclusion: leave chosen items out of profit or cost')}
         checked={settings.exclude_enabled === true} onChange={v => save({ exclude_enabled: v })} />

@@ -89,14 +89,12 @@ try {
       await page.goto(base + '/overlay.html');
       await page.locator('.ov-team-row.own').waitFor();
       assert.equal(await page.locator('.ov-team-row').count(), 6);
-      assert.equal(await page.locator('.ov-site').count(), 1);
-      assert(await page.locator('.ov-site').evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 12));
-      if (layout === 'standard' || layout === 'detailed') {
-        const site = await page.locator('.ov-head .ov-site').boundingBox();
-        const timer = await page.locator('.ov-head em').boundingBox();
-        const header = await page.locator('.ov-head').boundingBox();
-        assert(site.y >= header.y && site.y + site.height <= timer.y, 'website stays inside title bar above timer');
-      }
+      // The title bar on top of every layout: logo, 一根蕉 and the site, above everything else.
+      assert.equal(await page.locator('.ov-title').count(), 1);
+      assert.match(await page.locator('.ov-title').innerText(), /一根蕉\s*mxd\.ruit\.me/);
+      assert(await page.locator('.ov-title-site').evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 10));
+      const title = await page.locator('.ov-title').boundingBox(), first = await page.locator('.ov-title + *').boundingBox();
+      assert(title.y + title.height <= first.y + 1, `title bar on top (${layout} ${theme}: ${JSON.stringify(title)} next ${await page.locator('.ov-title + *').getAttribute('class')} ${JSON.stringify(first)})`);
       if (out && theme === 'market' && layout === 'detailed') await page.screenshot({ path: path.join(out, 'grind-title-market.png') });
       if (layout === 'detailed' || layout === 'standard') {
         assert.equal(await page.getByText('×7', { exact: true }).count(), 1);
@@ -173,11 +171,11 @@ try {
     await page.addInitScript(() => { window.testUpdate = { state: 'ready_to_update', version: '0.7.99' }; });
     await page.goto(base + '/overlay.html');
     await page.locator('.ov-ground-row').first().waitFor();
-    // A client update ready: offered on the site line at the bottom.
-    assert.equal(await page.locator('.ov-foot .ov-update').innerText(), '更新到 v0.7.99');
-    await page.locator('.ov-foot .ov-update').click();
+    // A client update ready: offered in the title bar.
+    assert.equal(await page.locator('.ov-title .ov-update').innerText(), '更新到 v0.7.99');
+    await page.locator('.ov-title .ov-update').click();
     assert.equal(await page.evaluate(() => window.updated), true);
-    assert.equal(await page.locator('.ov-foot .ov-updating').innerText(), '正在更新…');
+    assert.equal(await page.locator('.ov-title .ov-updating').innerText(), '正在更新…');
     const rows = (await page.locator('.ov-ground-row > b').allInnerTexts()).map(t => t.replace(/\d+秒/, 'N秒'));
     assert.deepEqual(rows, ['✓ Pig捡了', '✓ 你的宠物捡了', '约24万', '没人捡，消失了']);
     assert.equal(await page.locator('.ov-ground-row > b.warn').count(), 2, 'near the end on the ground (its price) and expired are red');

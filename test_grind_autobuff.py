@@ -408,6 +408,7 @@ class GroundDropTest(unittest.TestCase):
         character.character_id, character.party_id = 165043, 586474
         character.party = {82978: dict(name='SHadowFiend', channel=1)}
         self.assertIs(self.tracker.settings['drop_party'], True)       # on by default
+        self.tracker.settings.update(drop_tiers=False)                 # the plain rule (tiers: below)
         def kill(killer, owner, item, oid, mob):
             character.deaths_seen[mob] = (self.clock(), killer, None)
             packet = bytearray(self.drop(item, owner, oid=oid))
@@ -426,23 +427,26 @@ class GroundDropTest(unittest.TestCase):
         character = self.tracker.characters['s1']
         character.character_id, character.party_id = 165043, 586474
         character.party = {82978: dict(name='SHadowFiend', channel=1)}
-        self.assertIs(self.tracker.settings['drop_tiers'], False)      # off by default
+        self.assertIs(self.tracker.settings['drop_tiers'], True)       # on by default
+        self.tracker.settings.update(drop_tiers=False)
         rows = self.tracker.prices.rows
         for item, price in ((2070005, 22_599_999), (1102006, 1_000_000), (2070003, 900_000), (1402008, 455_000),
-                            (2044702, 99_999), (1041076, 30_000), (1060050, 20_000), (1041001, 9)):
+                            (2044702, 99_999), (1041076, 30_000), (1060050, 20_000), (1041001, 9), (4000021, 20_000)):
             rows[item] = dict(name=str(item), typical=price, at=1e12)
         self.send(self.drop(1060050, 165043, oid=1))                   # off: equipment always, no tier
         self.assertEqual([(d['object'], d.get('tier'), d['alert'], d['listed']) for d in character.drops], [(1, None, True, True)])
         self.tracker.settings.update(drop_tiers=True)
         for oid, item in enumerate((2070005, 1102006, 2070003, 1402008, 2044702, 1041076, 1060050, 1041001,
-                                    1302999, 4031000), 10):
+                                    1302999, 4031000, 4000021), 10):
             self.send(self.drop(item, 165043, oid=oid))
-        # 5 over a million (a million itself is 4), 4 from 500,000, 3 from 100,000, 2 from 30,000,
-        # 1 from 5,000 (listed, quiet); cheaper ones are left out, cheap equipment too. A price
-        # not known yet: equipment counts as 2, anything else is left out.
+        # 5 over a million (a million itself is 4), 4 from 500,000, 3 from 100,000, 2 from 30,000;
+        # under that 1 (listed, quiet) for what the plain rule always shows, however cheap (equipment
+        # at 9), and nothing else (an etc item at 20,000). A price not known yet: equipment counts as
+        # 2, anything else is left out.
         self.assertEqual([(d['object'], d['tier'], d['alert'], d['listed']) for d in list(character.drops)[1:]],
                          [(10, 5, True, True), (11, 4, True, True), (12, 4, True, True), (13, 3, True, True),
-                          (14, 2, True, True), (15, 2, True, True), (16, 1, False, True), (18, 2, True, True)])
+                          (14, 2, True, True), (15, 2, True, True), (16, 1, False, True), (17, 1, False, True),
+                          (18, 2, True, True)])
         self.tracker.settings.update(drop_party=False)
         character.deaths_seen[555] = (self.clock(), 82978, None)       # a party member's kill
         packet = bytearray(self.drop(2070005, 586474, oid=30))

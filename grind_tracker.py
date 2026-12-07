@@ -38,9 +38,9 @@ DEFAULTS = dict(enabled=True, record_frames=True, upload=True, idle_seconds=90, 
                 exclude_enabled=False, exclude_loot=[], exclude_used=[],
                 # 设置 › 高级: whether drops from a party member's kills alert too (on by default).
                 drop_party=True,
-                # 设置 › 高级: 掉落分级提醒 (off by default): ground drops and pickups alert by their
+                # 设置 › 高级: 掉落分级提醒 (on by default): ground drops and pickups alert by their
                 # unit price in one to five stars (drop_tier) instead of the one notable rule.
-                drop_tiers=False,
+                drop_tiers=True,
                 count_mesos_spent=True, min_upload_seconds=300, min_record_seconds=60, buff_warn_seconds=3, buff_warn_version=2, buff_sound=True, hp_warn=True, auto_buff=False, auto_potion=False,
                 hotkeys=dict(overlay='Ctrl+Alt+O', pause='Ctrl+Alt+P', end='Ctrl+Alt+E'),
                 overlay=dict(enabled=True, layout='slim', theme='dark', opacity=0.92, scale=1.0,
@@ -65,9 +65,10 @@ HISTORY_LIMIT = 500
 # A buff kept on over half the time on a map in the last three days stays on screen there.
 PIN_DAYS, PIN_SHARE, PIN_MIN_SECONDS = 3, 0.5, 600
 ITEM_MATCH_SECONDS = 2
-# 掉落分级提醒: the least unit price of one to five stars (five: over a million). One star is
-# only listed on the ground; two and up pop up and are announced. Cheaper items are not shown.
-TIER_PRICES = (5_000, 30_000, 100_000, 500_000)
+# 掉落分级提醒: the least unit price of two to four stars; five over a million. One star is whatever
+# the plain rule always shows (equipment, scrolls, stars, bullets) below 30,000, only listed on the
+# ground; two and up pop up and are announced. Other cheap items are not shown.
+TIER_PRICES = (30_000, 100_000, 500_000)
 TIER_TOP = 1_000_000
 # Items per exclusion list. The account keeps the shared grind settings in at most 8,192
 # bytes (market-web accounts.rs valid_grind_settings); 2 x 100 item IDs is about 1.6 KB.
@@ -97,12 +98,14 @@ NO_EXCLUSIONS = Exclusions(frozenset(), frozenset())
 
 
 def drop_tier(unit):
-    """Stars (1-5) of an item worth this much each, 0 below 5,000 or while its price is unknown."""
+    """Stars (1-5) of an item worth this much each: one below 30,000 (no least price), five over a
+    million (a million itself is four); 0 while its price is unknown. Whether a one-star item is
+    shown at all is item_tier's."""
     if unit is None:
         return 0
     if unit > TIER_TOP:
         return 5
-    return sum(unit >= least for least in TIER_PRICES)
+    return 1 + sum(unit >= least for least in TIER_PRICES)
 
 
 def always_shown(item):
@@ -111,11 +114,15 @@ def always_shown(item):
 
 
 def item_tier(item, unit):
-    """Stars of an item on the ground or picked up (掉落分级提醒). While its price is not known
-    yet, equipment, scrolls, throwing stars and bullets count as two stars, anything else 0."""
+    """Stars of an item on the ground or picked up (掉落分级提醒). Under 30,000 only what the
+    plain rule always shows (equipment, scrolls, throwing stars, bullets) counts, as one star
+    however cheap; anything else that cheap is left out (0). While its price is not known yet,
+    those count as two stars, anything else 0."""
+    shown = always_shown(item or 0)
     if unit is None:
-        return 2 if always_shown(item or 0) else 0
-    return drop_tier(unit)
+        return 2 if shown else 0
+    tier = drop_tier(unit)
+    return 0 if tier == 1 and not shown else tier
 
 
 def basic_drop(item):
@@ -1001,9 +1008,9 @@ class Tracker:
         """Remember a valuable item that just fell for this character or its party
         (a party member's kill included): equipment, scrolls, throwing stars and
         bullets always, anything else worth at least the notable value. With 掉落分级提醒
-        on, anything worth 5,000 or more each instead, with its stars (drop_tier); one
-        whose price is not known yet counts as two stars if it is always shown, else
-        is left out (as a cheap one would be)."""
+        on, by its stars instead (item_tier): one to five by unit price, one only for what
+        is always shown; one whose price is not known yet counts as two stars if it is
+        always shown, else is left out (as a cheap one would be)."""
         drop = proto.drop(data)
         if not drop or not drop['fresh'] or drop['mesos'] or drop['thrown']:
             return

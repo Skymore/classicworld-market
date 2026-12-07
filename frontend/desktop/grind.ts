@@ -84,7 +84,7 @@ export interface GrindSettings {
   exclude_enabled?: boolean; exclude_loot?: number[]; exclude_used?: number[];
   /** Whether drops from a party member's kills alert too (default true). */
   drop_party?: boolean;
-  /** 掉落分级提醒: drops alert in one to five stars by unit price (default false). */
+  /** 掉落分级提醒: drops alert in one to five stars by unit price (default true). */
   drop_tiers?: boolean;
 }
 

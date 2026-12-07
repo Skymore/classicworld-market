@@ -56,7 +56,7 @@ async function bridge(page, extra = {}) {
 }
 
 try {
-  // 设置 › 高级 (folded): 掉落分级提醒, off by default, saved as drop_tiers; on, the price bands show.
+  // 设置 › 高级 (folded): 掉落分级提醒, on by default, saved as drop_tiers.
   {
     const page = await browser.newPage({ viewport: { width: 880, height: 900 } });
     const errors = []; page.on('pageerror', e => errors.push(e.message));
@@ -68,10 +68,10 @@ try {
     await advanced.waitFor();
     await advanced.locator('summary').click();
     const tiers = advanced.getByLabel('掉落分级提醒：按单价分一星到五星');
-    assert.equal(await tiers.isChecked(), false, 'off by default');
+    assert.equal(await tiers.isChecked(), true, 'on by default');
     assert.equal(await advanced.locator('.note').count(), 0);
-    await tiers.check();
-    assert.deepEqual(await page.evaluate(() => window.saved), [{ drop_tiers: true }]);
+    await tiers.uncheck();
+    assert.deepEqual(await page.evaluate(() => window.saved), [{ drop_tiers: false }]);
     assert.equal(await advanced.locator('.note').count(), 0, 'no explanatory paragraph (AGENTS.md: explained in GRIND_TRACKER.md)');
     assert.deepEqual(errors, []);
     await page.close();
@@ -92,22 +92,24 @@ try {
     await page.locator('.ov-ground-row.t1').waitFor();
     await page.waitForTimeout(1200);
     assert.equal(await page.locator('.ov-drop').count(), 0, 'no pop-up for one star');
-    assert.equal(await page.locator('.ov-stars').count(), 0, 'no stars: the tier is the icon frame');
+    assert.equal(await page.locator('.ov-ground-row.t1 .ov-stars path').count(), 1, 'framed icon with its stars');
     assert.match(await page.locator('.ov-ground-row.t1').innerText(), /约/, 'the ground list shows the price');
     assert.deepEqual(await page.evaluate(() => window.played), []);
-    // Three at once: the five-star one pops up, in red with five stars, and is announced as 五星掉落.
+    // Three at once: the five-star one pops up, in orange with five stars, and is announced as 五星掉落.
     await drops([{ object: 2, item_id: 1402008, name: '虎剑', tier: 3, alert: true, listed: true },
                  { object: 3, item_id: 2070005, name: '金钱镖', tier: 5, alert: true, listed: true },
                  { object: 4, item_id: 2044702, name: '拳套攻击卷轴', tier: 2, alert: true, listed: true }]);
     const pop = page.locator('.ov-drop.tier.t5');
     await pop.waitFor();
     assert.match(await pop.innerText(), /金钱镖/);
+    assert.equal(await pop.locator('.ov-stars path').count(), 5);
     await page.waitForFunction(() => window.played.length >= 2);
     assert.deepEqual(await page.evaluate(() => window.played.slice(0, 2)), ['voice/zh/drop_t5.mp3', 'voice/zh/item/2070005.mp3']);
     assert.equal(await page.locator('.ov-ground-row.tier').count(), 4);
     assert.equal(await page.locator('.ov-ground-row.t3 img').evaluate(i => getComputedStyle(i).boxShadow.includes('rgb')), true, 'framed icon');
     // Four stars say 四星掉落; two and three the usual 有好东西掉了.
     await page.evaluate(() => { window.played = []; });
+    await page.waitForTimeout(1100);
     await drops([{ object: 5, item_id: 2070003, name: '雪花镖', tier: 4, alert: true, listed: true }]);
     await page.waitForFunction(() => window.played.length >= 2);
     assert.equal(await page.evaluate(() => window.played[0]), 'voice/zh/drop_t4.mp3');
@@ -125,6 +127,7 @@ try {
       unit: 900000, basis: 'typical', value: 900000, notable: true, alert: true, tier: 4 }));
     await page.locator('.ov-toast.tier.t4').waitFor();
     assert.match(await page.locator('.ov-toast').innerText(), /雪花镖/);
+    assert.equal(await page.locator('.ov-toast .ov-stars path').count(), 4);
     assert.deepEqual(errors, []);
     await page.close();
   }

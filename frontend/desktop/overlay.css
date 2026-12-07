@@ -39,7 +39,6 @@
 .ov-tally>small{flex:none;width:3.4em;font-size:.85em;opacity:.6}
 .ov-icons{flex:1;min-width:0;display:flex;gap:.7em;overflow:hidden}.ov-icons>span{flex:none;display:inline-flex;align-items:center;font-size:.9em;opacity:.9}
 .ov-tally>b{flex:none}
-.ov-site.foot{margin:.5em 0 0;font-size:.8em;font-weight:400;opacity:.45;text-align:right}
 .ov-t-market.ov-slim .ov-head{margin:-.8em -.95em .7em;padding:.4em .95em}
 .ov-t-maple.ov-slim{padding:.8em .95em .55em}
 .ov-compact{display:flex;align-items:center;padding:.35em .7em}
@@ -169,23 +168,49 @@
 .ov-t-market .ov-sign.plus,.ov-t-cute .ov-sign.plus,.ov-t-market .ov-tally>b.plus,.ov-t-cute .ov-tally>b.plus{color:#2e8b57}.ov-t-market .ov-sign.plus,.ov-t-cute .ov-sign.plus{background:rgba(46,139,87,.12)}
 .ov-t-market .ov-sign.minus,.ov-t-cute .ov-sign.minus,.ov-t-market .ov-tally>b.minus,.ov-t-cute .ov-tally>b.minus{color:#b3261e}.ov-t-market .ov-sign.minus,.ov-t-cute .ov-sign.minus{background:rgba(179,38,30,.1)}
 .ov-side .ov-mesos{font-size:1.05em}
-.ov-foot{display:flex;align-items:center;justify-content:space-between;gap:.6em;margin:.5em 0 0}
-.ov-foot .ov-site{font-size:.92em;font-weight:500;opacity:.6}
 .ov-update{font:inherit;font-size:.85em;font-weight:700;padding:.2em .7em;border-radius:1em;cursor:pointer;color:#1b3a5c;background:#7fb2e6;border:0}
 .ov-update:hover{filter:brightness(1.1)}.ov-updating{font-size:.85em;opacity:.7}
 .ov-buffs .ending{opacity:.75}.ov-buffs .ending b{font-size:.85em}
 /* Clicks come through the system mouse, so hover may never show: keep the switches findable. */
 .ov .ov-switches{opacity:.55}.ov:hover .ov-switches{opacity:1}
-/* 掉落分级提醒: tiers 1-5 in the usual game rarity colours 灰 绿 蓝 紫 橙, as a frame round the
-   item's icon (an item slot); the pop-up, toast and ground rows otherwise keep the theme's own look.
-   A dark hairline inside the frame keeps it visible on any background; the light themes take deeper
-   tones. Four and five stars pulse their frame a few times. */
+/* 掉落分级提醒: tiers 1-5 in the usual game rarity colours 灰 绿 蓝 紫 橙: a frame round the item's
+   icon (an item slot) and its stars right of it; the pop-up, toast and ground rows otherwise keep the
+   theme's own look. A dark hairline inside the frame and a dark edge on the stars keep them visible on
+   any background (the maple toast is orange); the light themes take deeper tones. Four and five
+   stars pulse their frame a few times. */
 .ov .t1{--tier:#9aa3aa}.ov .t2{--tier:#5cb860}.ov .t3{--tier:#4a90d9}.ov .t4{--tier:#a66bd6}.ov .t5{--tier:#f08a24}
 .ov-t-market .t1,.ov-t-cute .t1{--tier:#7d868c}.ov-t-market .t2,.ov-t-cute .t2{--tier:#2e8b3e}.ov-t-market .t3,.ov-t-cute .t3{--tier:#2f6fae}
 .ov-t-market .t4,.ov-t-cute .t4{--tier:#7a4fb0}.ov-t-market .t5,.ov-t-cute .t5{--tier:#c8650a}
-.ov .tier img{border-radius:3px;margin:0 .15em;background:color-mix(in srgb,var(--tier) 16%,transparent);
-  box-shadow:0 0 0 1px rgba(0,0,0,.45),0 0 0 2.5px var(--tier)}
+/* Icon, frame and stars as one group (.ov-slot) with fixed spacing inside; the same gap (.35em)
+   follows it to the name in the pop-up, the toast and the ground list. The frame is drawn as a
+   shadow outside the icon, so the group leaves room for it (3px) on both sides. The stars are one
+   SVG of five equal slots as tall as the icon, in the frame's colour. */
+.ov-slot{display:inline-flex;align-items:center;gap:calc(3px + .25em);flex:none;vertical-align:middle;margin:0 .35em 0 0}
+.ov-drop .ov-slot,.ov-ground-row .ov-slot{margin-right:0}
+.ov-drop{gap:.35em}
+.ov .tier .ov-slot{padding:3px 0 3px 3px}
+.ov .tier .ov-slot img{border-radius:3px;background:color-mix(in srgb,var(--tier) 24%,transparent);
+  box-shadow:0 0 0 1px rgba(0,0,0,.55),0 0 0 3px var(--tier)}
+.ov-slot img{margin:0;vertical-align:middle}
+/* The same size everywhere (1.8em tall, a fifth as wide), centred on the icon. */
+.ov .ov-stars{margin:0;opacity:1;vertical-align:middle;flex:none;align-self:center;width:.36em;height:1.8em;fill:var(--tier);stroke:rgba(0,0,0,.55);stroke-width:.9;paint-order:stroke;overflow:visible}
 .ov-drop.t4 img{animation:ov-tier-pulse 1s ease-in-out 2}
 .ov-drop.t5 img{animation:ov-tier-pulse 1s ease-in-out 4}
-.ov-ground-row.t1>span{opacity:.75}
-@keyframes ov-tier-pulse{50%{box-shadow:0 0 0 1px rgba(0,0,0,.45),0 0 0 2.5px var(--tier),0 0 6px 3px var(--tier)}}
+.ov-ground-row.t1>span{opacity:.8}
+@keyframes ov-tier-pulse{50%{box-shadow:0 0 0 1px rgba(0,0,0,.55),0 0 0 3px var(--tier),0 0 7px 3px var(--tier)}}
+/* Title bar: the 一根蕉 logo, name and site on top of every layout (room on the right for the switches). */
+.ov-title{display:flex;align-items:center;gap:.35em;margin:0 0 .5em;padding:0 0 .35em;border-bottom:1px solid rgba(127,127,127,.25);font-size:.88em;line-height:1.2;white-space:nowrap}
+.ov-title img{width:1.25em;height:1.25em;flex:none}
+.ov-title b{font-weight:800;letter-spacing:.04em}
+.ov-title-site{opacity:.55;font-weight:500}
+.ov-title .ov-update,.ov-title .ov-updating{margin-left:auto;font-size:.92em;padding:.1em .6em}
+/* The switches end the title bar, centred on its line (no longer floating in the corner). */
+.ov-title .ov-switches{position:static;margin-left:auto;flex:none}
+.ov-title .ov-update~.ov-switches,.ov-title .ov-updating~.ov-switches{margin-left:.35em}
+.ov-title .ov-switches button{width:1.6em;height:1.6em}
+.ov-switches button svg{margin:0;vertical-align:0}
+/* The market theme's blue band at the top of the card is the title bar now; the header under it is a
+   plain row. */
+.ov-t-market .ov-title{margin:-.6em -.8em .4em;padding:.3em .8em;background:#3b5f8a;color:#f4efe4;border-bottom:0}
+.ov-t-market.ov-slim .ov-title{margin:-.8em -.95em .7em;padding:.4em .95em}
+.ov-t-market .ov-title~.ov-head,.ov-t-market.ov-slim .ov-title~.ov-head{margin:0 0 .35em;padding:0;background:none;color:inherit}
