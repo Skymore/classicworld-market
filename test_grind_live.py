@@ -111,6 +111,25 @@ class LiveLayoutTest(unittest.TestCase):
     def character(self):
         return self.tracker.characters['s']
 
+    def test_channel_changes_keep_one_connection_and_its_pets(self):
+        # Each channel change opens a new connection; the old ones must not pile up, or the
+        # overlay (no run open) read the oldest one's pets: never refreshed, "宠物没出来".
+        from test_grind_pets import pet, refresh
+        for i in range(6):
+            session = f'c{i}'
+            self.clock.t += 3
+            self.tracker.observe(session, snapshot(exp=self.exp) + pet(fullness=60), self.inv)
+            self.tracker.observe(session, refresh(pet(fullness=60)), self.inv)
+        self.assertEqual(list(self.tracker.characters), ['c5'])
+        self.tracker.observe('c2', stat(hp=400), self.inv)     # an old connection's last message
+        self.assertEqual(list(self.tracker.characters), ['c5'])
+        self.clock.t += 60
+        self.tracker.observe('anon', stat(hp=400), self.inv)  # a connection not known yet
+        self.tracker.publish(self.clock.t)
+        state = json.loads((self.tracker.folder / 'grind_state.json').read_text(encoding='utf-8'))
+        self.assertEqual([c['key'] for c in state['characters']], ['Tester', None])
+        self.assertEqual([p['out'] for p in state['characters'][0]['pets']], [True])
+
     def test_snapshot_layout_reads_level_job_and_id(self):
         character = self.character()
         self.assertEqual((character.name, character.level, character.job, character.character_id, character.exp),

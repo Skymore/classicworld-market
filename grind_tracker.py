@@ -478,6 +478,7 @@ class Character:
         self.mob_attacks = {}
         self.staged_combat = []
         self.run = None
+        self.seen_at = None         # its last server message (publish lists the newest first)
 
     def facts(self):
         return dict(key=self.key, name=self.name, level=self.level, job=self.job)
@@ -498,6 +499,9 @@ class Tracker:
         self.prices = prices
         self.now = now
         self.characters = {}
+        # Connections a newer one of the same character replaced (channel change): their
+        # last messages are ignored, so they never come back as a character (retire).
+        self.retired = {}
         self.connections = {}       # session -> captured TCP connection, for the game window
         self.auto_buff = None
         self.finished = []          # summaries of runs ended this process
@@ -548,10 +552,13 @@ class Tracker:
         now = self.now()
         if self.frames is not None:
             self.frames.write(session, data, now)
+        if session in self.retired:
+            return
         character = self.characters.get(session)
         if character is None:
             character = self.characters[session] = Character(session)
             self.adopt(character)
+        character.seen_at = now
         op = int.from_bytes(data[:2], 'little')
         if op in AUTO_BUFF_OPS and (self.read_presets or op not in autobuff.PRESET_OPCODES):
             autobuff.observe_server(character, op, data)
@@ -697,14 +704,31 @@ class Tracker:
         for other in self.characters.values():
             if other is not character and other.key == character.key and other.run:
                 character.run, other.run = other.run, None
+        self.retire(character)
         for run in self.restored:
             if run.character.get('key') == character.key:
                 character.run = run
                 self.restored.remove(run)
                 break
 
+    RETIRED_LIMIT = 512
+
+    def retire(self, character):
+        """Drop the character's older connections once its new one is known (its run and
+        buffs were just taken over). A channel change opens a new connection, and the old
+        one's close is not always seen, so they piled up (2,561 in 36 hours of channel
+        hopping, 2026-12-05) and the overlay, with no run open, read the pets of the oldest:
+        never refreshed, so "宠物没出来" with the pet out."""
+        for session, other in list(self.characters.items()):
+            if other is not character and other.key == character.key and not other.run:
+                del self.characters[session]
+                self.connections.pop(session, None)
+                self.retired[session] = True
+        while len(self.retired) > self.RETIRED_LIMIT:
+            del self.retired[next(iter(self.retired))]
+
     def stat(self, character, data, now):
-        sizes = (self.profile.get('stat') or {}).get('sizes') or {}
+        sizes =(self.profile.get('stat') or {}).get('sizes') or {}
         values = proto.parse_stat(data, sizes)
         if values is None:
             header = proto.stat_header(data)
@@ -2055,7 +2079,9 @@ class Tracker:
                      calibration=[dict(label=a, state=b) for a, b in calibration_summary(self.profile)],
                      recording=self.frames is not None and not self.frames.failed,
                      characters=[dict(c.facts(), map_id=c.map_id, buffs=self.buffs(c, now), pets=grind_pets.view(c.pets, now),
-                                      drops=[self.drop_view(d) for d in c.drops if self.drop_shown(c, d, now)]) for c in self.characters.values()],
+                                      drops=[self.drop_view(d) for d in c.drops if self.drop_shown(c, d, now)])
+                                 # Known characters first, newest connection first (the overlay reads the first).
+                                 for c in sorted(self.characters.values(), key=lambda c: (not c.key, -(c.seen_at or 0)))],
                      protocol_warning=bool(self.suspect()),
                      auto_buff=self.auto_buff.status() if self.auto_buff else None)
         write_json(self.folder / 'grind_state.json', state)
