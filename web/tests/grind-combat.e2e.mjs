@@ -179,8 +179,8 @@ try {
     assert.equal(await page.evaluate(() => window.updated), true);
     assert.equal(await page.locator('.ov-foot .ov-updating').innerText(), '正在更新…');
     const rows = (await page.locator('.ov-ground-row > b').allInnerTexts()).map(t => t.replace(/\d+秒/, 'N秒'));
-    assert.deepEqual(rows, ['✓ Pig捡了', '✓ 你的宠物捡了', '地上 N秒', '没人捡，消失了']);
-    assert.equal(await page.locator('.ov-ground-row > b.warn').count(), 2, 'over 90 s on the ground and expired are red');
+    assert.deepEqual(rows, ['✓ Pig捡了', '✓ 你的宠物捡了', '约24万', '没人捡，消失了']);
+    assert.equal(await page.locator('.ov-ground-row > b.warn').count(), 2, 'near the end on the ground (its price) and expired are red');
     const ground = await page.locator('.ov-ground').boundingBox(), stat = await page.locator('.ov-slim .ov-sec > .ov-stat').last().boundingBox();
     assert(ground.y > stat.y, 'drops come after the rates');
     assert.equal(await page.locator('.ov-tally').count(), 2, 'consumables and loot right after the rates');

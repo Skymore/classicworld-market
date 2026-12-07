@@ -146,9 +146,7 @@ export function announceDrop(itemId: number, nameOf: () => string | null | undef
   }, 300);
 }
 
-/** 掉落分级提醒: the stars of a drop, in its tier's colour. */
-const Stars = ({ n, small = false }: { n: number; small?: boolean }) =>
-  <i className={'ov-stars' + (small ? ' small' : '')} aria-label={tr(`${n} 星`, `${n} stars`)}>{'★'.repeat(n)}</i>;
+/** 掉落分级提醒: the tier shows as a coloured frame round the item's icon (overlay.css). */
 const tierClass = (tier?: number) => tier ? ` tier t${tier}` : '';
 
 let lowHpAt = 0;
@@ -292,7 +290,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
   const box = (content: React.ReactNode) => <div className={`ov ov-${o.layout} ov-t-${o.theme || 'dark'}`} style={style} ref={cardRef}>
     {!run || !['standard', 'detailed', 'slim'].includes(o.layout) ? <div className="ov-site">mxd.ruit.me</div> : null}
     {prompt && <div className="ov-prompt warn" role="alert">⚠ {prompt}</div>}
-    {drop && <div className={'ov-drop gold' + tierClass(drop.tier)} role="status">{drop.tier ? <Stars n={drop.tier} /> : null}<img src={itemIcon(drop.item_id)} alt="" />
+    {drop && <div className={'ov-drop gold' + tierClass(drop.tier)} role="status"><img src={itemIcon(drop.item_id)} alt="" />
       {drop.by === 'me' ? tr('你打出：', 'You dropped: ') : drop.by === 'party' ? tr(`队友${drop.by_name ? ` ${drop.by_name} ` : ''}打出：`, `${drop.by_name || 'Party'} dropped: `) : tr('掉落：', 'Dropped: ')}
       {drop.name || `#${drop.item_id}`}{drop.value ? <b> {tr('约', '~')}{big(drop.value)}</b> : null}</div>}
     {content}{run && run.status !== 'ended' && <Controls paused={run.status !== 'active'} command={command} />}{grip}</div>;
@@ -328,7 +326,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     <Ground live={live} /></section>}
     {show('profit') && rule && <section className="ov-sec"><RateStat run={run} kind="points" rule={rule} /></section>}
     {show('buffs') && <Buffs live={live} settings={settings} tiles section voice={!!grip} />}
-    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
     <div className="ov-foot"><UpdateButton update={update} onUpdate={onUpdate} /><span className="ov-site">mxd.ruit.me</span></div></>);
   if (o.layout === 'compact') return box(<><div className="ov-line">{dot}
     {show('time') && <span><Clock3 size={I} style={ico} /><b>{clock(run.active_seconds)}</b></span>}
@@ -345,7 +343,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('level') && <div className="ov-row">{level}</div>}
     <Ground live={live} />
     {show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />}
-    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}</>);
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}</>);
   if (o.layout === 'rail') return box(<>
     <div className="ov-cell">{dot}<b>{clock(run.active_seconds)}</b></div>
     {show('exp_rate') && <RateMetrics run={run} kind="exp" />}
@@ -356,7 +354,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('dps') && <div className="ov-cell"><CrosshairIcon /><b>{big(run.dps)}</b><small>DPS</small></div>}
     {show('potions') && potion && <div className="ov-cell"><img src={itemIcon(potion.item_id)} alt="" />{tr('用', 'Used ')}{potion.used}</div>}
     {show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />}
-    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" /><b>{big(toast.value)}</b></div>}</>);
+    {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><img src={itemIcon(toast.item_id)} alt="" /><b>{big(toast.value)}</b></div>}</>);
   const detailed = o.layout === 'detailed';
   return box(<>
     <div className="ov-head"><div className="ov-site">mxd.ruit.me</div>{dot}<b className="ov-job">{run.job_name || '—'} · Lv.{run.level ?? '—'}</b><span>{mapLabel(run)}</span>
@@ -377,7 +375,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     <Ground live={live} />
     {show('buffs') && <Buffs live={live} settings={settings} voice={!!grip} />}
     {party}
-    {toast && <div className={'ov-toast' + tierClass(toast.tier)}>{toast.tier ? <Stars n={toast.tier} /> : null}<img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
+    {toast && <div className={'ov-toast' + tierClass(toast.tier)}><img src={itemIcon(toast.item_id)} alt="" />{toast.name} <b>{big(toast.value)}</b></div>}
   </>);
 }
 /** Valuable drops of this character or its party (newest first): still on the ground and for
@@ -392,8 +390,10 @@ function Ground({ live }: { live: Live | null }) {
   if (!rows.length) return null;
   const status = (d: GroundDrop) => {
     if (!d.how) {
+      // Its price (as the pop-up said it); the time on the ground only while the price is not known.
+      // Turns to the warning colour near the end (they vanish at about 120 s).
       const age = Math.max(0, Math.round(now - d.t));
-      return <b className={age >= 90 ? 'warn' : 'dim'}>{tr(`地上 ${age}秒`, `on ground ${age}s`)}</b>;
+      return <b className={age >= 90 ? 'warn' : 'dim'}>{d.value ? tr(`约${big(d.value)}`, `≈${big(d.value)}`) : tr(`地上 ${age}秒`, `on ground ${age}s`)}</b>;
     }
     if (d.how === 'expired') return <b className="warn">{tr('没人捡，消失了', 'expired')}</b>;
     const who = d.taker === 'me' ? tr('你', 'You') : d.taker_name || tr('别人', 'Someone');
@@ -401,7 +401,7 @@ function Ground({ live }: { live: Live | null }) {
   };
   return <div className="ov-ground" aria-label={tr('掉落', 'Drops')}>{rows.map(d =>
     <div className={'ov-ground-row' + (d.how ? ' done' : '') + tierClass(d.tier)} key={`${d.object}@${d.t}`}>
-      <span>{d.tier ? <Stars n={d.tier} small /> : null}<img src={itemIcon(d.item_id)} alt="" />{d.name && !d.name.startsWith('#') ? d.name : `#${d.item_id}`}
+      <span><img src={itemIcon(d.item_id)} alt="" />{d.name && !d.name.startsWith('#') ? d.name : `#${d.item_id}`}
         <small>{d.by === 'me' ? tr('你打的', 'yours') : d.by === 'party' ? d.by_name || tr('队友', 'party') : ''}</small></span>{status(d)}</div>)}</div>;
 }
 /** "更新到 vX" when the collector has a release ready (same as its window's footer). */
