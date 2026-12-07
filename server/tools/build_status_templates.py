@@ -7,7 +7,7 @@ Input is a folder of PNGs exported from the Classic World client's UI.wz (any WZ
                                 ('%' is an _outlink to UI/_Canvas/StatusBar.img/gauge/number/%)
   level_<d>.png                 UI/_Canvas/Basic.img/LevelNo/<d> for 0-9
   count_<d>.png                 UI/_Canvas/Basic.img/ItemNo/<d> for 0-9 (item counts, as on the quickslot)
-  icons/<item id>.png           Item/Consume/_Canvas/020[012].img/<id>/info/icon (potions and food, to tell
+  icons/<item id>.png           Item/Consume/_Canvas/020[012].img and 0212.img (pet food)/<id>/info/icon (to tell
                                 what a quickslot slot holds): base64 RGBA
 
 Each picture is stored as luma over a plain dark background (what the status bar has behind it),
@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 OUT = Path(__file__).resolve().parents[1] / 'crates' / 'market-core' / 'assets' / 'status.json'
 BACKGROUND = 48
@@ -47,10 +47,40 @@ def icon(path):
     return dict(w=image.width, h=image.height, rgba=base64.b64encode(image.tobytes()).decode())
 
 
+# The minimap's title (street and map name) is drawn much like Arial Bold 12 without smoothing; the
+# reader reads it with these glyphs allowing a few wrong pixels. Each glyph: 12 rows from the cap
+# top (descenders included), its inked columns only.
+TITLE_FONT = 'C:/Windows/Fonts/arialbd.ttf'
+TITLE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',-<>:&.()*!"
+TITLE_ROWS = 12
+
+
+def title_glyphs():
+    font = ImageFont.truetype(TITLE_FONT, 12)
+    def draw(text):
+        image = Image.new('L', (40, 30), 0)
+        d = ImageDraw.Draw(image)
+        d.fontmode = '1'
+        d.text((4, 4), text, fill=255, font=font)
+        return image
+    cap = draw('H').getbbox()[1]
+    out = {}
+    for c in TITLE_CHARS:
+        image = draw(c)
+        box = image.getbbox()
+        if not box:
+            continue
+        rows = []
+        for y in range(cap, cap + TITLE_ROWS):
+            rows.append(''.join('#' if image.getpixel((x, y)) > 128 else '.' for x in range(box[0], box[2])))
+        out[c] = rows
+    return out
+
+
 def main(folder):
     folder = Path(folder)
     data = dict(
-        version='status-2',
+        version='status-3',
         label=plane(folder / 'canvas_gaugeLabel.png', LABEL_COLUMNS),
         hp_label=plane(folder / 'canvas_gaugeLabel.png', HP_COLUMNS),
         mp_label=plane(folder / 'canvas_gaugeLabel.png', MP_COLUMNS),
@@ -58,6 +88,7 @@ def main(folder):
         level={str(d): plane(folder / f'level_{d}.png') for d in range(10)},
         count={str(d): plane(folder / f'count_{d}.png') for d in range(10)},
         icons={p.stem: icon(p) for p in sorted((folder / 'icons').glob('*.png'), key=lambda p: int(p.stem))},
+        title=title_glyphs(),
     )
     OUT.write_text(json.dumps(data, separators=(',', ':')) + '\n', encoding='utf-8')
     print(OUT, OUT.stat().st_size)

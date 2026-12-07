@@ -771,10 +771,10 @@ pub fn screen_run_value(run: &Value) -> Option<Value> {
         .flatten()
         .take(8)
         .filter_map(|row| {
-            // Not known (None) is fine; an ID outside potions and food is not a potion.
+            // Not known (None) is fine; an ID outside potions, food and pet food is not a consumable.
             let item = match row.get("item_id") {
                 None | Some(Value::Null) => None,
-                Some(v) => Some(v.as_i64().filter(|id| (2_000_000..2_100_000).contains(id))?),
+                Some(v) => Some(v.as_i64().filter(|id| (2_000_000..2_130_000).contains(id))?),
             };
             let used = bounded(row.get("used"), 100_000.0)?;
             let slot = bounded(row.get("slot"), 7.0);
