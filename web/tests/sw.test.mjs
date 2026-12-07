@@ -132,7 +132,8 @@ test('manifest and icons match what the head and worker reference', async () => 
   assert.equal(manifest.display, 'standalone');
   const html = await readFile(path.join(web, 'index.html'), 'utf8');
   assert.match(html, /<link rel="manifest" href="\/manifest\.webmanifest">/);
-  assert.match(html, /<link rel="apple-touch-icon" href="\/web\/icons\/apple-touch-icon\.png">/);
+  // A version query makes browsers fetch the icon again after it changes (they keep site icons long).
+  assert.match(html, /<link rel="apple-touch-icon" href="\/web\/icons\/apple-touch-icon\.png(\?v=\d+)?">/);
   assert.match(html, /<meta name="theme-color" content="#3b5f8a">/);
   const icons = [...manifest.icons, { src: '/web/icons/apple-touch-icon.png', sizes: '180x180' }, { src: '/web/icons/badge-96.png', sizes: '96x96' }];
   assert(manifest.icons.some(icon => icon.purpose === 'maskable'));

@@ -159,7 +159,8 @@ fn page_shell(
                 // Add to Home Screen from any page gets the app name and icon (WEB_PUSH.md).
                 meta name="apple-mobile-web-app-title" content="一根蕉";
                 link rel="manifest" href="/manifest.webmanifest";
-                link rel="apple-touch-icon" href="/web/icons/apple-touch-icon.png";
+                link rel="apple-touch-icon" href="/web/icons/apple-touch-icon.png?v=2";
+                link rel="icon" href="/web/img/favicon.svg?v=2" type="image/svg+xml";
                 @for host in IMAGE_HOSTS {
                     link rel="preconnect" href=(host);
                 }
