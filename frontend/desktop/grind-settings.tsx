@@ -214,9 +214,6 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
         onChange={v => save({ drop_party: v })} />
       <Check label={tr('掉落分级提醒：按单价分一星到五星', 'Drop tiers: one to five stars by unit price')} checked={settings.drop_tiers === true}
         onChange={v => save({ drop_tiers: v })} />
-      {settings.drop_tiers === true && <p className="note">{tr(
-        '五星 100 万以上、四星 50 万起、三星 10 万起、二星 3 万起：弹出并播报，星级越高声音越长。一星 5000 起只在地上清单里列出，更便宜的不提醒。代替「高价掉落提醒」的金额。',
-        'Five stars over 1,000,000, four from 500,000, three from 100,000, two from 30,000: popped up and announced, longer the higher. One star (from 5,000) is only listed on the ground; cheaper drops are not shown. Replaces the "Highlight loot worth" amount for alerts.')}</p>}
       <Check label={tr('物品排除：指定物品不计入收益或成本', 'Item exclusion: leave chosen items out of profit or cost')}
         checked={settings.exclude_enabled === true} onChange={v => save({ exclude_enabled: v })} />
       {settings.exclude_enabled === true && <>

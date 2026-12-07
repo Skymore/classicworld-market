@@ -72,7 +72,7 @@ try {
     assert.equal(await advanced.locator('.note').count(), 0);
     await tiers.check();
     assert.deepEqual(await page.evaluate(() => window.saved), [{ drop_tiers: true }]);
-    assert.match(await advanced.locator('.note').innerText(), /五星 100 万以上.*一星 5000 起只在地上清单里列出/s);
+    assert.equal(await advanced.locator('.note').count(), 0, 'no explanatory paragraph (AGENTS.md: explained in GRIND_TRACKER.md)');
     assert.deepEqual(errors, []);
     await page.close();
   }

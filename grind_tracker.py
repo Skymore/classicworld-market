@@ -110,6 +110,14 @@ def always_shown(item):
     return item // 1_000_000 == 1 or item // 10000 in (204, 207, 233)
 
 
+def item_tier(item, unit):
+    """Stars of an item on the ground or picked up (掉落分级提醒). While its price is not known
+    yet, equipment, scrolls, throwing stars and bullets count as two stars, anything else 0."""
+    if unit is None:
+        return 2 if always_shown(item or 0) else 0
+    return drop_tier(unit)
+
+
 def basic_drop(item):
     """Counted in 积分 (绩效模式): potions, foods and other recovery or buff consumables
     (200–202xxxx), monsters' own etc drops (4000xxx) and ores (crystal 4004xxx, mineral
@@ -1014,7 +1022,7 @@ class Tracker:
         unit, _ = self.prices.loot(item)
         tiers = self.settings['drop_tiers'] is True
         if tiers:
-            tier = drop_tier(unit) if unit is not None else 2 if always_shown(item) else 0
+            tier = item_tier(item, unit)
             valuable = tier > 0
         else:
             tier = None
@@ -1776,9 +1784,11 @@ class Tracker:
                             # Picked up and worth showing with its price on the overlay (never one left out):
                             # with 掉落分级提醒, two stars and up by its unit price, else as on the ground.
                             alert=e['kind'] == 'loot' and label != EXCLUDED_LABEL and (
-                                drop_tier(unit) >= 2 if tiers else
+                                item_tier(e.get('item_id'), None if label is None else unit) >= 2 if tiers else
                                 amount >= notable or always_shown(e.get('item_id') or 0)),
-                            **({'tier': drop_tier(unit)} if tiers and label != EXCLUDED_LABEL else {}))
+                            # value() counts a price not known yet as 0 with no label.
+                            **({'tier': item_tier(e.get('item_id'), None if label is None else unit)}
+                               if tiers and label != EXCLUDED_LABEL else {}))
                        for e, unit, label, amount in rows if e['kind'] == 'loot']
         recent_rows = loot_events[-RECENT:][::-1]
         loot_rows, stack_rows = [], {}

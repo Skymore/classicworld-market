@@ -408,6 +408,15 @@ class TrackerTest(unittest.TestCase):
         glove, = [r for r in self.summary()['loot'] if r['item_id'] == 1082002]
         self.assertEqual((glove.get('tier'), glove['alert']), (None, False))           # left out: never shown
 
+    def test_drop_tiers_unpriced_pickups_follow_the_ground_rule(self):
+        # Price not known yet: equipment (and scrolls, stars, bullets) count as two stars, as on the ground.
+        self.grind_with_loot_and_potions()
+        self.tracker.settings.update(drop_tiers=True)
+        self.tracker.prices.loot = lambda *args, **kwargs: (None, None)
+        loot = {r['item_id']: r for r in self.summary()['loot']}
+        self.assertEqual((loot[1082002]['tier'], loot[1082002]['alert']), (2, True))
+        self.assertEqual((loot[4000019]['tier'], loot[4000019]['alert']), (0, False))
+
     def test_excluded_valuable_loot_is_not_highlighted(self):           # AC-5
         self.grind_with_loot_and_potions()
         self.exclude(loot=[1082002])
