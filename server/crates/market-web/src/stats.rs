@@ -61,7 +61,7 @@ async fn load_since(
         "SELECT item_id, shop_id, extract(epoch FROM last_seen_at)::float8, variant_id,
                 market_unit_price(item_id,price,bundle) AS unit_price
          FROM listings WHERE stock > 0 {item_filter}
-         UNION ALL SELECT item_id,-external_shop_id,extract(epoch FROM seen_at)::float8,NULL::bigint,unit_price
+         UNION ALL SELECT item_id,-external_shop_id,extract(epoch FROM seen_at)::float8,variant_id,unit_price
          FROM external_market_listings WHERE up {item_filter}"
     ))
     .bind(&ids)

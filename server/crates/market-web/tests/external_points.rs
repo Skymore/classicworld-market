@@ -11,6 +11,62 @@ use market_web::{
 use serde_json::{json, Value};
 
 #[tokio::test]
+async fn row_tooltips_enrich_sales_once_and_survive_listing_replays() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let now = unix_now();
+    sqlx::query("INSERT INTO items(id,name_en,category) VALUES (1402007,'Zard','装备')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut input = points(now, 1402007, "Zard", "item", &[1250.]);
+    let tt = json!({"st":{"watk":52,"dex":1},"sl":4,"sn":7,"src":"hover"});
+    input.listings[0].raw["tt"] = tt.clone();
+    external::import(&db.pool, &input, "initial", now)
+        .await
+        .unwrap();
+    input.sales[0].raw["tt"] = tt;
+    let result = external::import(&db.pool, &input, "add-tooltip", now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            result.sales_added,
+            result.changed_sales,
+            result.duplicate_sales
+        ),
+        (0, 0, 1)
+    );
+    let quotes = external::quote_rows(&db.pool, &[1402007], now - 60.)
+        .await
+        .unwrap();
+    let eq = &quotes[0]["equipment"];
+    assert_eq!(eq["stats"][1]["key"], "weapon_attack");
+    assert_eq!(eq["stats"][1]["value"], 52);
+    assert_eq!(eq["remaining_upgrades"], 4);
+    assert!(eq["enhancements"].is_null());
+    let page = market_web::bestiary::queries::item_page(&db.pool, 1402007, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.market.sales.len(), 1);
+    assert_eq!(
+        page.market.sales[0].variant.as_ref().unwrap().id,
+        page.market.listings[0].variant.as_ref().unwrap().id
+    );
+    input.sales[0].unit_price += 10.;
+    assert_eq!(
+        external::import(&db.pool, &input, "price-correction", now)
+            .await
+            .unwrap()
+            .changed_sales,
+        1
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn external_equipment_stays_unknown_without_changing_known_gear_recommendations() {
     let Some(db) = TestDb::new().await else {
         return;

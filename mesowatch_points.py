@@ -18,6 +18,8 @@ import sqlite3
 
 from mesowatch_convert import ROOT, HOW, mapping_status, numeric_id, timestamp
 
+EQUIPMENT_POLICY = 'row_tooltip_v1'
+
 
 def location(raw):
     text = raw.get('location')
@@ -93,7 +95,7 @@ def build(snapshot, catalog, source_ids=None):
     return dict(version=1, source='mesowatch', world='ClassicWorld', generated_at=max(versions),
                 manifest=dict(built_at=datetime.now(timezone.utc).isoformat(), files=files,
                               notice=listing.get('notice'), terms=listing.get('terms'),
-                              rejected_items=rejected, raw_points_only=True, equipment_policy='unknown'),
+                              rejected_items=rejected, raw_points_only=True, equipment_policy=EQUIPMENT_POLICY),
                 items=items, sales=sales, listings=quotes)
 
 

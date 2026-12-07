@@ -9,6 +9,8 @@ use sqlx::{PgConnection, PgPool, Row};
 
 use crate::{stats, unix_now, MIGRATOR};
 
+mod equipment;
+
 #[derive(Debug, Deserialize)]
 pub struct Points {
     pub version: u32,
@@ -286,6 +288,7 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
     let mut seen = HashMap::new();
     let mut shops = HashMap::new();
     let mut inserts = Vec::new();
+    let mut tooltip_updates = Vec::new();
     let source_ids: Vec<&str> = points
         .items
         .iter()
@@ -337,11 +340,23 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             "Invalid source key"
         );
         let payload = serde_json::to_value(sale)?;
-        if let Some(old) = existing
+        if let Some(old) = seen
             .get(&sale.source_key)
-            .or_else(|| seen.get(&sale.source_key))
+            .or_else(|| existing.get(&sale.source_key))
         {
             if old != &payload {
+                // The publisher can attach a tooltip after the original sale.
+                // Only enrich the same evidence, keeping price, time and owner immutable.
+                if item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(old, &payload) {
+                    tooltip_updates.push(json!({"key":sale.source_key,"tt":sale.raw["tt"]}));
+                    seen.insert(sale.source_key.clone(), payload);
+                    outcome.duplicate_sales += 1;
+                    continue;
+                }
+                if item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(&payload, old) {
+                    outcome.duplicate_sales += 1;
+                    continue;
+                }
                 sqlx::query("INSERT INTO external_market_sale_conflicts(source,source_key,payload_hash,original_payload,incoming_payload) VALUES ('mesowatch',$1,$2,$3,$4) ON CONFLICT(source,source_key,payload_hash) DO NOTHING")
                     .bind(&sale.source_key).bind(digest(&payload)).bind(old).bind(&payload)
                     .execute(&mut *tx).await?;
@@ -418,6 +433,21 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             .and_modify(|v| *v = v.max(listing.time))
             .or_insert(listing.time);
     }
+    if !tooltip_updates.is_empty() {
+        sqlx::query(
+            "UPDATE sales s SET source_payload=jsonb_set(s.source_payload,'{raw,tt}',u.tt)
+                     FROM jsonb_to_recordset($1) u(key text,tt jsonb)
+                     WHERE s.source='mesowatch' AND s.source_key=u.key",
+        )
+        .bind(json!(tooltip_updates))
+        .execute(&mut *tx)
+        .await?;
+    }
+    for item in mapped.values() {
+        if item.item_id / 1_000_000 == 1 && equipment::assign(&mut tx, item.item_id).await? {
+            touched.insert(item.item_id);
+        }
+    }
     sqlx::query("INSERT INTO external_market_imports(source,fingerprint,source_generated_at,manifest) VALUES ('mesowatch',$1,to_timestamp($2),$3)")
         .bind(fingerprint).bind(points.generated_at).bind(&points.manifest).execute(&mut *tx).await?;
     if !touched.is_empty() {
@@ -484,8 +514,9 @@ pub async fn quote_rows(
     items: &[i32],
     cutoff: f64,
 ) -> sqlx::Result<Vec<serde_json::Map<String, Value>>> {
-    let rows=sqlx::query("SELECT q.*,extract(epoch FROM q.seen_at)::float8 AS time,i.name_zh,i.name_en,i.icon_url,i.subcategory
+    let rows=sqlx::query("SELECT q.*,v.stats,v.stats_hash,extract(epoch FROM q.seen_at)::float8 AS time,i.name_zh,i.name_en,i.icon_url,i.subcategory,i.is_cash
         FROM external_market_listings q JOIN items i ON i.id=q.item_id
+        LEFT JOIN equipment_variants v ON v.id=q.variant_id
         WHERE q.item_id=ANY($1) AND q.up AND q.seen_at>=to_timestamp($2)")
         .bind(items).bind(cutoff).fetch_all(db).await?;
     Ok(quote_values(rows))
@@ -496,9 +527,10 @@ pub async fn latest_quote_rows(
     cutoff: f64,
 ) -> sqlx::Result<Vec<serde_json::Map<String, Value>>> {
     let rows = sqlx::query(
-        "SELECT DISTINCT ON (q.item_id) q.*,extract(epoch FROM q.seen_at)::float8 AS time,
+        "SELECT DISTINCT ON (q.item_id) q.*,v.stats,v.stats_hash,extract(epoch FROM q.seen_at)::float8 AS time,
         i.name_zh,i.name_en,i.icon_url,i.subcategory,i.is_cash FROM external_market_listings q
-        JOIN items i ON i.id=q.item_id WHERE q.up AND q.seen_at>=to_timestamp($1)
+        JOIN items i ON i.id=q.item_id LEFT JOIN equipment_variants v ON v.id=q.variant_id
+        WHERE q.up AND q.seen_at>=to_timestamp($1)
         ORDER BY q.item_id,q.seen_at DESC,q.source,q.source_key",
     )
     .bind(cutoff)
@@ -510,6 +542,8 @@ pub async fn latest_quote_rows(
 fn quote_values(rows: Vec<sqlx::postgres::PgRow>) -> Vec<serde_json::Map<String, Value>> {
     rows.into_iter().map(|r| {
         let item:i32=r.get("item_id");
+        let variant = r.get::<Option<Vec<u8>>, _>("stats_hash").map(|hash| hex::encode(&hash[..8]))
+            .unwrap_or_else(|| if item/1_000_000==1 {"unknown"} else {"standard"}.into());
         json!({"world":"ClassicWorld","item_id":item,"name_zh":r.get::<Option<String>,_>("name_zh"),
           "name_en":r.get::<String,_>("name_en"),"icon_url":r.get::<Option<String>,_>("icon_url"),
           "subcategory":r.get::<Option<String>,_>("subcategory"),"category":market_core::item::listing_category(i64::from(item),r.try_get::<bool,_>("is_cash").unwrap_or(false)),
@@ -518,7 +552,7 @@ fn quote_values(rows: Vec<sqlx::postgres::PgRow>) -> Vec<serde_json::Map<String,
           "shop":null,"owner_name":r.get::<Option<String>,_>("seller"),"shop_id":null,"slot":null,"visit_id":null,
           "shop_key":format!("mesowatch:{}",r.get::<i64,_>("external_shop_id")),
           "time":r.get::<f64,_>("time"),"location":r.get::<Value,_>("location"),
-          "variant":if item/1_000_000==1 {"unknown"} else {"standard"},"equipment":null,
+          "variant":variant,"variant_id":r.get::<Option<i64>,_>("variant_id"),"equipment":r.get::<Option<Value>,_>("stats"),
           "experimental":false,"requires_validation":true,"raw_available":false})
           .as_object().unwrap().clone()
     }).collect()

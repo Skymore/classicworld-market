@@ -128,7 +128,7 @@ class SyncTests(unittest.TestCase):
         result=sync_once(self.root,reader,self.importer)
         self.assertEqual((result['imported'],result['rejected']),(1,0))
         self.assertEqual(self.imports[0]['items'][0]['item_id'],1402007)
-        self.assertEqual(self.imports[0]['manifest']['equipment_policy'],'unknown')
+        self.assertEqual(self.imports[0]['manifest']['equipment_policy'],'row_tooltip_v1')
         self.assertNotIn('equipment',self.imports[0]['listings'][0])
         self.assertEqual(sync_once(self.root,reader,self.importer)['status'],'unchanged')
 
@@ -163,6 +163,18 @@ class SyncTests(unittest.TestCase):
         self.docs['basil_04010001.json']['sales'] = [dict(id='sale',time='2026-11-10T12:00:33Z',
                                                            price=100,how='found sold out')]
         self.assertEqual(sync_once(self.root,Reader(self.listing,self.docs),self.importer)['imported'],2)
+
+    def test_stale_tail_larger_than_batch_releases_list(self):
+        reader = Reader(self.listing, self.docs)
+        for item in self.listing['items']:
+            item['lastSold'] = self.listing['generated_at']
+        sync_once(self.root,reader,self.importer,max_items=1)
+        result = sync_once(self.root,reader,self.importer,max_items=1)
+        self.assertTrue(result['waiting_for_source'])
+        self.assertEqual(result['pending'],2)
+        reader.calls.clear()
+        sync_once(self.root,reader,self.importer,max_items=1)
+        self.assertEqual(reader.calls[0],LIST_URL)
 
 
 if __name__ == '__main__':

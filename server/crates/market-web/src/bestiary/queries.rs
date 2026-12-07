@@ -888,7 +888,8 @@ async fn item_market(
     let expired_listings = expired.into_iter().map(listing).collect();
     let mut listings: Vec<Listing> = listings.into_iter().map(listing).collect();
     for row in external {
-        if variant_ids.is_some_and(|ids| !ids.contains(&0)) {
+        let variant_id = row["variant_id"].as_i64();
+        if variant_ids.is_some_and(|ids| !ids.contains(&variant_id.unwrap_or(0))) {
             continue;
         }
         if let Some(seen_at) =
@@ -904,7 +905,7 @@ async fn item_market(
                 unit_price: row["unit_price"].as_f64().unwrap_or(0.),
                 stock: None,
                 seen_at,
-                variant: None,
+                variant: variant_id.map(|id| parse_variant(id, &row["equipment"])),
             });
         }
     }

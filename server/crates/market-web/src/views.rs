@@ -1817,7 +1817,8 @@ pub async fn agent_listings(
     let mut found: Vec<Value> = rows.iter().map(|r| Value::Object(row_json(r))).collect();
     let external: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(x) FROM (SELECT item_id,source,unit_basis,unit_price,NULL::text AS shop,seller AS owner_name,
-         location,extract(epoch FROM seen_at)::float8 AS time,NULL::int AS stock,NULL::jsonb AS equipment
+         location,extract(epoch FROM seen_at)::float8 AS time,NULL::int AS stock,
+         (SELECT stats FROM equipment_variants WHERE id=variant_id) AS equipment
          FROM external_market_listings WHERE item_id=$1 AND up AND seen_at>=to_timestamp($2)
          AND seen_at<=to_timestamp($6)
          AND ($4::int2 IS NULL OR (location->>'channel')::int2=$4)

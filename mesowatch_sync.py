@@ -17,7 +17,7 @@ import time
 
 from mesowatch_bridge import BridgeReader, BrowserBlocked, prepare_extension
 from mesowatch_convert import mapping_status, numeric_id, timestamp
-from mesowatch_points import build
+from mesowatch_points import build, EQUIPMENT_POLICY
 
 ROOT = Path(__file__).resolve().parent
 ORIGIN = 'https://meso.watch'
@@ -107,14 +107,15 @@ def sync_once(root, reader, importer=None, max_items=150):
     snapshot = home / 'snapshot'
     state_path = home / 'state.json'
     state = read_json(state_path, {'items': {}})
-    if state.get('equipment_policy') != 'unknown':
+    if state.get('equipment_policy') != EQUIPMENT_POLICY:
         # Revisit an unchanged list after enabling equipment, including evidence
         # acknowledged before the old exclusion policy moved it out of the market.
         state.pop('completed_list_hash', None)
+        state.pop('active_list_hash', None)
         for source_id, cached in state['items'].items():
             if numeric_id(source_id) // 1_000_000 == 1:
                 cached.pop('imported_summary', None)
-        state['equipment_policy'] = 'unknown'
+        state['equipment_policy'] = EQUIPMENT_POLICY
     # Finish a frozen list before starting a newer one. Otherwise frequently
     # changing top-volume items can starve the tail of an initial full sync.
     listing = read_json(snapshot / 'list.json') if state.get('active_list_hash') else None
@@ -207,11 +208,13 @@ def sync_once(root, reader, importer=None, max_items=150):
         write_json(state_path, state)
     else:
         totals['status'] = 'partial'
-        if totals['pending'] == len(totals['deferred']):
+        if all(state['items'].get(item['id'], {}).get('deferred_at')
+               for item, _ in selected[max_items:]):
             # Only stale files remain. Check a fresh list next cycle so one
             # bad export cannot freeze updates to every other item indefinitely.
             state.pop('active_list_hash', None)
             write_json(state_path, state)
+            totals['waiting_for_source'] = True
     return totals
 
 
@@ -258,7 +261,7 @@ def main():
                 else:
                     import_points(root, '--prune')
                     result = sync_once(root, reader, max_items=max(1, min(150, int(settings.get('max_items', 150)))))
-                retry_batch = result['pending'] > len(result.get('deferred', []))
+                retry_batch = result['pending'] and not result.get('waiting_for_source')
                 result['next_run_at'] = time.time() + (60 if retry_batch else interval)
                 result['last_success_at'] = time.time()
             except Exception as error:
