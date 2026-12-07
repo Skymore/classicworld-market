@@ -524,7 +524,7 @@ fn sale_json(r: &PgRow) -> Map<String, Value> {
     let kind = SaleKind::parse(r.get("kind")).expect("sales.kind check constraint");
     let (price, bundle): (Option<i64>, Option<i32>) = (r.get("sale_price"), r.get("sale_bundle"));
     let id = if let Some(key) = r.get::<Option<String>, _>("source_key") {
-        format!("mesowatch:{key}")
+        format!("{}:{key}", r.get::<String, _>("source"))
     } else {
         sale_id(
             row["visit_id"].as_str().expect("collector visit_id"),
@@ -823,12 +823,12 @@ async fn item_history(db: &PgPool, item: i32) -> sqlx::Result<Vec<Value>> {
 fn sales_from() -> String {
     format!(
         "SELECT o.visit_key,extract(epoch FROM s.detected_at)::float8 AS time,
-         COALESCE(sh.title,'') AS title,COALESCE(sh.owner_name,s.source_seller) AS owner_name,sh.shop_id AS game_shop_id,
+         COALESCE(sh.title,s.source_location->>'shop_title','') AS title,COALESCE(sh.owner_name,s.source_seller) AS owner_name,sh.shop_id AS game_shop_id,
          COALESCE(sh.channel,o.map_channel,(s.source_location->>'channel')::int2) AS channel,
          COALESCE(sh.room,(s.source_location->>'room')::int2) AS room,o.map_id AS observed_map_id,
          (SELECT name_zh FROM maps WHERE id=o.map_id) AS map_name_zh,
          (SELECT name_en FROM maps WHERE id=o.map_id) AS map_name_en,
-         COALESCE(sh.public_key,'mesowatch:'||s.external_shop_id::text) AS public_key,
+         COALESCE(sh.public_key,s.source||':'||s.external_shop_id::text) AS public_key,
          r.slot,s.item_id,s.variant_id,v.stats_hash,v.stats AS equipment,r.price,r.bundle,r.stock,
          COALESCE(NULLIF(i.name_zh,''),i.id::text) AS name_zh,i.name_en,i.icon_url,i.subcategory,
          i.req_level,i.req_job_mask,i.is_cash,COALESCE(o.source,s.source) AS source,s.source_key,

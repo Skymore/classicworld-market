@@ -1,6 +1,6 @@
 {
  "shell": [
-  "chunks/main-CQOZCY3X.js",
+  "chunks/main-DyzGvub0.js",
   "chunks/shared-CZlXS89m.js",
   "chunks/assistant-icon-D8L_lunp.js",
   "chunks/shell-t4RpQNxb.js",
@@ -12,12 +12,12 @@
   "chunks/item-tip-DqmKcuAU.js",
   "chunks/entity-ref-DdPH9oL0.js",
   "chunks/client-icons-Xq9BJSI_.js",
-  "chunks/toasts-B0mKIRVL.js",
-  "chunks/list-rows-CVppmQph.js",
-  "chunks/equipment-summary-F022Yyuh.js",
+  "chunks/toasts-DJNhdQg2.js",
+  "chunks/list-rows-CDkAT6f_.js",
+  "chunks/equipment-summary-Bmww75Pw.js",
   "chunks/push-CYeGC0_a.js",
   "chunks/account-api-dEnzUEyg.js",
-  "chunks/watch-alerts-CyO3coeQ.js",
+  "chunks/watch-alerts-Y1GtpC1s.js",
   "chunks/watchlist-core-CnJpcWvS.js",
   "chunks/item-offer-filters-Bqp-qBXH.js",
   "chunks/watch-reminders-pyT7no6d.js",
@@ -26,8 +26,8 @@
  ],
  "catalogue": {
   "modules": [
-   "chunks/catalogue-C6sen8Sq.js",
-   "chunks/catalogue-B-O8RkO1.js",
+   "chunks/catalogue-DsUVMZgM.js",
+   "chunks/catalogue-CfCFxPPK.js",
    "chunks/shop-view-CHu5Tgo_.js",
    "chunks/chevron-left-BPdOuQmc.js",
    "chunks/chevron-right-B_Gr-PIh.js",
@@ -45,7 +45,7 @@
  },
  "search": {
   "modules": [
-   "chunks/catalogue-search-DqhEX4JL.js",
+   "chunks/catalogue-search-CSkq1_AK.js",
    "chunks/dialog-7adfc1MT.js",
    "chunks/price-state-K28CjAnt.js"
   ],

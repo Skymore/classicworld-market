@@ -11,6 +11,43 @@ use market_web::{
 use serde_json::{json, Value};
 
 #[tokio::test]
+async fn cozy_replay_and_mesowatch_overlap_count_once() {
+    let Some(db) = TestDb::new().await else { return; };
+    let now = unix_now();
+    sqlx::query("INSERT INTO items(id,name_en,category) VALUES (4010001,'Iron Ore','其他')")
+        .execute(&db.pool).await.unwrap();
+    let meso = points(now, 4010001, "Iron Ore", "item", &[500.]);
+    external::import(&db.pool, &meso, "meso-first", now).await.unwrap();
+    let mut cozy = points(now, 4010001, "Iron Ore", "item", &[500.]);
+    cozy.source = "cozy".into();
+    cozy.world = "Windia".into();
+    cozy.items[0].source_item_id = "cozy:123".into();
+    cozy.sales[0].source_item_id = "cozy:123".into();
+    cozy.sales[0].source_key = "cozy:123:stable".into();
+    cozy.listings[0].source_item_id = "cozy:123".into();
+    cozy.listings[0].source_key = "cozy:123:quote-1".into();
+    let first = external::import(&db.pool, &cozy, "cozy-first", now).await.unwrap();
+    assert_eq!(first.sales_added, 1);
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM market_sales WHERE item_id=4010001")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(visible, 1);
+    let matched: i64 = sqlx::query_scalar("SELECT count(*) FROM cozy_sale_matches WHERE item_id=4010001")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(matched, 1);
+    cozy.generated_at += 30.;
+    cozy.sales[0].time += 30.; // Rescan moved the observation time, not its identity.
+    cozy.items[0].listings_generated_at = Some(cozy.generated_at);
+    cozy.listings[0].generated_at = cozy.generated_at;
+    cozy.listings[0].source_key = "cozy:123:quote-2".into();
+    let replay = external::import(&db.pool, &cozy, "cozy-replay", now+30.).await.unwrap();
+    assert_eq!((replay.sales_added,replay.changed_sales,replay.listings_removed),(0,1,1));
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM market_sales WHERE item_id=4010001")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(visible, 1);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn row_tooltips_enrich_sales_once_and_survive_listing_replays() {
     let Some(db) = TestDb::new().await else {
         return;

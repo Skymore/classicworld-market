@@ -24,6 +24,7 @@
 | `tunnel` | cloudflared，配置 `shared_data/tunnel.yml` |
 | `dashboard` | 旧版 8765 私人网页，可在 `native-runtime.json` 中用 `legacy_dashboard_enabled: false` 关闭 |
 | `mesowatch` | 可选的外部原始证据同步，由普通 Chrome 扩展读取、逐物品导入，默认每 30 分钟检查一次 |
+| `cozy` | Cozy Market 逐笔明细同步，由普通 Chrome 扩展逐物品打开页面并读取同源 JSON |
 
 Cloudflare Tunnel 只把指定域名的 HTTP 流量映射到 `127.0.0.1:8766`，其他 hostname 返回 404；数据库、8765 私人网页、1088 代理与游戏连接都不对公网开放，不需要 WSL 或端口转发。隧道凭据放在用户的 `.cloudflared` 目录，`shared_data/tunnel.yml` 指向该凭据。
 
@@ -34,6 +35,14 @@ PostgreSQL 的非默认参数用 `ALTER SYSTEM` 写入 `shared_data/postgres/pos
 启动、日常守护、发布、迁移及批量导入均不自动备份数据库，只有用户明确要求时才备份（见 [网站发布](#网站发布)）。
 
 ## 网站发布
+
+### Cozy Market 定时同步
+
+`cozy_sync.py` 使用 `tools/cozy-extension/` 在普通 Chrome 中依次打开 Cozy 物品页，通过页面同源接口读取完整逐笔明细。扩展仅连接 `cozy.markets` 和本机 `127.0.0.1:18768`，不申请 cookie 或浏览历史权限。Chrome 需要保持运行；站点验证或网络失败会写入 `shared_data/cozy-sync/status.json`，保留已下载和已导入的检查点。
+
+从当前发布的 `market-web.exe --import-mesowatch` 导入 Cozy 的原始已售记录和在售挂单，不导入 Cozy 的汇总价格。必须同时核对图鉴物品编号与英文名。Cozy 的 `shop` 是角色名，`shop_title` 才是店铺标题；它们分别进入 owner 和 shop 字段。无逐件属性的装备标为属性未知。Cozy 不发布成交 ID，因此同物品、同角色、同精确单价和同属性采用稳定键；同一角色再次按同价出售可能被保守合并。跨来源同角色、同物品、同价、时间相差不超过六小时的一对一成交只在统计中计一次，原始记录仍保留。重新扫到而 `at` 改变的同键记录登记在 `external_market_sale_conflicts`，不会新增成交。
+
+在共享目录运行 `.venv/Scripts/python.exe cozy_sync.py --prepare-extension`，把 `shared_data/cozy-sync/extension` 加载到常用 Chrome。私有 `shared_data/native-runtime.json` 配置 `"cozy": {"enabled": true, "interval_seconds": 1800, "request_delay_seconds": 2, "max_items": 30}`，再用 `shared_supervisor.py --adopt-running` 接管现有进程。首次积压期间每分钟续跑一个受限批次，全部物品走完后每 30 分钟重新检查；`active-inventory.json` 固定一轮清单以免高频物品使尾部饥饿。每件成功导入才确认进度，原文留在 `snapshot/`。扩展页面和接收端均只允许固定的 Cozy API 路径，令牌及浏览器状态不随 Git 或网站包发布。
 
 ### MesoWatch 定时同步
 
