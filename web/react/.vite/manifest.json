@@ -183,8 +183,8 @@
       "_shared-CZlXS89m.js"
     ]
   },
-  "_main-oarnTor4.js": {
-    "file": "chunks/main-oarnTor4.js",
+  "_main-DGCLOIdA.js": {
+    "file": "chunks/main-DGCLOIdA.js",
     "name": "main",
     "imports": [
       "_shared-CZlXS89m.js",
@@ -456,7 +456,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-oarnTor4.js"
+      "_main-DGCLOIdA.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -614,7 +614,7 @@
     ]
   },
   "src/pages/grind.tsx": {
-    "file": "chunks/grind-BXYN3ZyN.js",
+    "file": "chunks/grind-DC2YbQax.js",
     "name": "grind",
     "src": "src/pages/grind.tsx",
     "isDynamicEntry": true,
@@ -635,7 +635,7 @@
       "_x-Dn6emNpx.js"
     ],
     "css": [
-      "chunks/grind-Dmn66hCj.css"
+      "chunks/grind-CZeTBWai.css"
     ]
   },
   "src/pages/hollow.tsx": {
@@ -782,7 +782,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-oarnTor4.js"
+      "_main-DGCLOIdA.js"
     ]
   }
 }
