@@ -103,12 +103,19 @@ fn digest(value: &Value) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(value).expect("JSON")))
 }
 
+fn source_sql(sql: &str, source: &str) -> String {
+    // The envelope is validated before this helper runs. Only these two
+    // literal source names can reach SQL; never interpolate publisher text.
+    if source == "cozy" { sql.replace("'mesowatch'", "'cozy'") } else { sql.to_owned() }
+}
+
 async fn shop(
     conn: &mut PgConnection,
     seller: &Option<String>,
     location: &Value,
     unknown: &str,
     cache: &mut HashMap<String, i64>,
+    source: &str,
 ) -> Result<i64> {
     let key = digest(&json!([
         seller,
@@ -118,10 +125,9 @@ async fn shop(
     if let Some(id) = cache.get(&key) {
         return Ok(*id);
     }
-    let id = sqlx::query_scalar(
-        "INSERT INTO external_market_shops(source,source_key) VALUES ('mesowatch',$1)
-         ON CONFLICT(source,source_key) DO UPDATE SET source_key=EXCLUDED.source_key RETURNING id",
-    )
+    let sql = source_sql("INSERT INTO external_market_shops(source,source_key) VALUES ('mesowatch',$1)
+         ON CONFLICT(source,source_key) DO UPDATE SET source_key=EXCLUDED.source_key RETURNING id", source);
+    let id = sqlx::query_scalar(&sql)
     .bind(&key)
     .fetch_one(conn)
     .await?;
@@ -132,6 +138,10 @@ async fn shop(
 /// Commit one item at a time, releasing the upload lock between items. A retry
 /// resumes through durable per-item receipts; changed events are quarantined.
 pub async fn import(db: &PgPool, points: &Points, fingerprint: &str, now: f64) -> Result<Outcome> {
+    ensure!(points.version == 1 &&
+        ((points.source == "mesowatch" && points.world == "ClassicWorld") ||
+         (points.source == "cozy" && points.world == "Windia")),
+        "Unsupported evidence format");
     let mut coordinator = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(stats::WRITE_LOCK + 2)
@@ -144,11 +154,12 @@ pub async fn import(db: &PgPool, points: &Points, fingerprint: &str, now: f64) -
             ids.insert(item.item_id) && sources.insert(item.source_item_id.as_str()),
             "Duplicate item mapping"
         );
-        ensure!(
-            (item.source_item_id == format!("basil:{:08}", item.item_id)
-                || item.source_item_id == format!("cash:{:08}", item.item_id)),
-            "Source item id mismatch"
-        );
+        ensure!(if points.source == "cozy" {
+            item.source_item_id.strip_prefix("cozy:").is_some_and(|id| id.parse::<u32>().is_ok())
+        } else {
+            item.source_item_id == format!("basil:{:08}", item.item_id)
+                || item.source_item_id == format!("cash:{:08}", item.item_id)
+        }, "Source item id mismatch");
     }
     let mut sales: HashMap<&str, Vec<Sale>> = HashMap::new();
     let mut listings: HashMap<&str, Vec<Listing>> = HashMap::new();
@@ -178,7 +189,8 @@ pub async fn import(db: &PgPool, points: &Points, fingerprint: &str, now: f64) -
     }
     // Validate the envelope even when there are no mapped items.
     ensure!(
-        points.version == 1 && points.source == "mesowatch" && points.world == "ClassicWorld",
+        points.version == 1 && ((points.source == "mesowatch" && points.world == "ClassicWorld")
+            || (points.source == "cozy" && points.world == "Windia")),
         "Unsupported evidence format"
     );
     ensure!(valid_time(points.generated_at, now), "Invalid export time");
@@ -221,12 +233,13 @@ pub async fn import(db: &PgPool, points: &Points, fingerprint: &str, now: f64) -
 
 async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) -> Result<Outcome> {
     ensure!(
-        points.version == 1 && points.source == "mesowatch" && points.world == "ClassicWorld",
+        points.version == 1 && ((points.source == "mesowatch" && points.world == "ClassicWorld")
+            || (points.source == "cozy" && points.world == "Windia")),
         "Unsupported evidence format"
     );
     ensure!(valid_time(points.generated_at, now), "Invalid export time");
     let mut tx = db.begin().await?;
-    let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_market_imports WHERE source='mesowatch' AND fingerprint=$1)")
+    let duplicate: bool = sqlx::query_scalar(&source_sql("SELECT EXISTS(SELECT 1 FROM external_market_imports WHERE source='mesowatch' AND fingerprint=$1)", &points.source))
         .bind(fingerprint).fetch_one(&mut *tx).await?;
     if duplicate {
         return Ok(Outcome {
@@ -279,7 +292,7 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
     }
     let keys: Vec<&str> = points.sales.iter().map(|s| s.source_key.as_str()).collect();
     let existing: HashMap<String, Value> =
-        sqlx::query_as("SELECT source_key,source_payload FROM sales WHERE source='mesowatch' AND source_key=ANY($1)")
+        sqlx::query_as(&source_sql("SELECT source_key,source_payload FROM sales WHERE source='mesowatch' AND source_key=ANY($1)", &points.source))
             .bind(&keys)
             .fetch_all(&mut *tx)
             .await?
@@ -294,8 +307,8 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
         .iter()
         .map(|i| i.source_item_id.as_str())
         .collect();
-    let mut listing_versions: HashMap<String,f64> = sqlx::query_as(
-        "SELECT source_item_id,extract(epoch FROM generated_at)::float8 FROM external_market_item_state WHERE source='mesowatch' AND source_item_id=ANY($1)")
+    let mut listing_versions: HashMap<String,f64> = sqlx::query_as(&source_sql(
+        "SELECT source_item_id,extract(epoch FROM generated_at)::float8 FROM external_market_item_state WHERE source='mesowatch' AND source_item_id=ANY($1)", &points.source))
         .bind(&source_ids).fetch_all(&mut *tx).await?.into_iter().collect();
     let mut accepted_listings = HashSet::new();
     let mut touched = HashSet::new();
@@ -312,10 +325,10 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             listing_versions.insert(item.source_item_id.clone(), generated);
             accepted_listings.insert(item.source_item_id.as_str());
             touched.insert(item.item_id);
-            sqlx::query("INSERT INTO external_market_item_state(source,source_item_id,generated_at) VALUES ('mesowatch',$1,to_timestamp($2))
-                ON CONFLICT(source,source_item_id) DO UPDATE SET generated_at=EXCLUDED.generated_at")
+            sqlx::query(&source_sql("INSERT INTO external_market_item_state(source,source_item_id,generated_at) VALUES ('mesowatch',$1,to_timestamp($2))
+                ON CONFLICT(source,source_item_id) DO UPDATE SET generated_at=EXCLUDED.generated_at", &points.source))
                 .bind(&item.source_item_id).bind(generated).execute(&mut *tx).await?;
-            outcome.listings_removed += sqlx::query("DELETE FROM external_market_listings WHERE source='mesowatch' AND source_item_id=$1 AND source_generated_at<to_timestamp($2)")
+            outcome.listings_removed += sqlx::query(&source_sql("DELETE FROM external_market_listings WHERE source='mesowatch' AND source_item_id=$1 AND source_generated_at<to_timestamp($2)", &points.source))
                 .bind(&item.source_item_id).bind(generated).execute(&mut *tx).await?.rows_affected();
         }
     }
@@ -347,17 +360,17 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             if old != &payload {
                 // The publisher can attach a tooltip after the original sale.
                 // Only enrich the same evidence, keeping price, time and owner immutable.
-                if item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(old, &payload) {
+                if points.source == "mesowatch" && item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(old, &payload) {
                     tooltip_updates.push(json!({"key":sale.source_key,"tt":sale.raw["tt"]}));
                     seen.insert(sale.source_key.clone(), payload);
                     outcome.duplicate_sales += 1;
                     continue;
                 }
-                if item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(&payload, old) {
+                if points.source == "mesowatch" && item.item_id / 1_000_000 == 1 && equipment::only_tooltip_added(&payload, old) {
                     outcome.duplicate_sales += 1;
                     continue;
                 }
-                sqlx::query("INSERT INTO external_market_sale_conflicts(source,source_key,payload_hash,original_payload,incoming_payload) VALUES ('mesowatch',$1,$2,$3,$4) ON CONFLICT(source,source_key,payload_hash) DO NOTHING")
+                sqlx::query(&source_sql("INSERT INTO external_market_sale_conflicts(source,source_key,payload_hash,original_payload,incoming_payload) VALUES ('mesowatch',$1,$2,$3,$4) ON CONFLICT(source,source_key,payload_hash) DO NOTHING", &points.source))
                     .bind(&sale.source_key).bind(digest(&payload)).bind(old).bind(&payload)
                     .execute(&mut *tx).await?;
                 outcome.changed_sales += 1;
@@ -372,6 +385,7 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             &sale.location,
             &sale.source_key,
             &mut shops,
+            &points.source,
         )
         .await?;
         inserts.push(json!({"item_id":item.item_id,"kind":sale.kind,"time":sale.time,"source_key":sale.source_key,
@@ -386,10 +400,10 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             .or_insert(sale.time);
     }
     for batch in inserts.chunks(1000) {
-        sqlx::query("INSERT INTO sales(item_id,kind,detected_at,source,source_key,source_price,source_unit,source_seller,source_location,source_payload,external_shop_id)
+        sqlx::query(&source_sql("INSERT INTO sales(item_id,kind,detected_at,source,source_key,source_price,source_unit,source_seller,source_location,source_payload,external_shop_id)
           SELECT item_id,kind,to_timestamp(time),'mesowatch',source_key,price,unit,seller,location,payload,\"group\"
           FROM jsonb_to_recordset($1) AS x(item_id int,kind text,time float8,source_key text,price float8,unit text,
-            seller text,location jsonb,payload jsonb,\"group\" bigint)")
+            seller text,location jsonb,payload jsonb,\"group\" bigint)", &points.source))
             .bind(json!(batch)).execute(&mut *tx).await.context("inserting external sale batch")?;
     }
     for listing in &points.listings {
@@ -417,13 +431,14 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             &listing.location,
             &listing.source_key,
             &mut shops,
+            &points.source,
         )
         .await?;
-        sqlx::query("INSERT INTO external_market_listings(source,source_key,source_item_id,item_id,external_shop_id,unit_price,unit_basis,seller,location,seen_at,source_generated_at,up,raw)
+        sqlx::query(&source_sql("INSERT INTO external_market_listings(source,source_key,source_item_id,item_id,external_shop_id,unit_price,unit_basis,seller,location,seen_at,source_generated_at,up,raw)
           VALUES ('mesowatch',$1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9),to_timestamp($10),$11,$12)
           ON CONFLICT(source,source_key) DO UPDATE SET unit_price=EXCLUDED.unit_price,location=EXCLUDED.location,
             seen_at=EXCLUDED.seen_at,source_generated_at=EXCLUDED.source_generated_at,up=EXCLUDED.up,raw=EXCLUDED.raw
-          WHERE external_market_listings.source_generated_at<=EXCLUDED.source_generated_at")
+          WHERE external_market_listings.source_generated_at<=EXCLUDED.source_generated_at", &points.source))
             .bind(&listing.source_key).bind(&listing.source_item_id).bind(item.item_id).bind(group).bind(listing.unit_price)
             .bind(&item.unit_basis).bind(&listing.seller).bind(&listing.location).bind(listing.time)
             .bind(listing.generated_at).bind(listing.up).bind(&listing.raw).execute(&mut *tx).await?;
@@ -434,21 +449,20 @@ async fn import_item(db: &PgPool, points: &Points, fingerprint: &str, now: f64) 
             .or_insert(listing.time);
     }
     if !tooltip_updates.is_empty() {
-        sqlx::query(
+        sqlx::query(&source_sql(
             "UPDATE sales s SET source_payload=jsonb_set(s.source_payload,'{raw,tt}',u.tt)
                      FROM jsonb_to_recordset($1) u(key text,tt jsonb)
-                     WHERE s.source='mesowatch' AND s.source_key=u.key",
-        )
+                     WHERE s.source='mesowatch' AND s.source_key=u.key", &points.source))
         .bind(json!(tooltip_updates))
         .execute(&mut *tx)
         .await?;
     }
     for item in mapped.values() {
-        if item.item_id / 1_000_000 == 1 && equipment::assign(&mut tx, item.item_id).await? {
+        if points.source == "mesowatch" && item.item_id / 1_000_000 == 1 && equipment::assign(&mut tx, item.item_id).await? {
             touched.insert(item.item_id);
         }
     }
-    sqlx::query("INSERT INTO external_market_imports(source,fingerprint,source_generated_at,manifest) VALUES ('mesowatch',$1,to_timestamp($2),$3)")
+    sqlx::query(&source_sql("INSERT INTO external_market_imports(source,fingerprint,source_generated_at,manifest) VALUES ('mesowatch',$1,to_timestamp($2),$3)", &points.source))
         .bind(fingerprint).bind(points.generated_at).bind(&points.manifest).execute(&mut *tx).await?;
     if !touched.is_empty() {
         // Stage source-owned rows without the collector's lock. Only the final
@@ -542,15 +556,17 @@ pub async fn latest_quote_rows(
 fn quote_values(rows: Vec<sqlx::postgres::PgRow>) -> Vec<serde_json::Map<String, Value>> {
     rows.into_iter().map(|r| {
         let item:i32=r.get("item_id");
+        let source:String=r.get("source");
+        let raw:Value=r.get("raw");
         let variant = r.get::<Option<Vec<u8>>, _>("stats_hash").map(|hash| hex::encode(&hash[..8]))
             .unwrap_or_else(|| if item/1_000_000==1 {"unknown"} else {"standard"}.into());
         json!({"world":"ClassicWorld","item_id":item,"name_zh":r.get::<Option<String>,_>("name_zh"),
           "name_en":r.get::<String,_>("name_en"),"icon_url":r.get::<Option<String>,_>("icon_url"),
           "subcategory":r.get::<Option<String>,_>("subcategory"),"category":market_core::item::listing_category(i64::from(item),r.try_get::<bool,_>("is_cash").unwrap_or(false)),
-          "source":"mesowatch","source_key":r.get::<String,_>("source_key"),"unit_basis":r.get::<String,_>("unit_basis"),
-          "unit_price":r.get::<f64,_>("unit_price"),"price":null,"bundle":null,"stock":null,
-          "shop":null,"owner_name":r.get::<Option<String>,_>("seller"),"shop_id":null,"slot":null,"visit_id":null,
-          "shop_key":format!("mesowatch:{}",r.get::<i64,_>("external_shop_id")),
+          "source":source,"source_key":r.get::<String,_>("source_key"),"unit_basis":r.get::<String,_>("unit_basis"),
+          "unit_price":r.get::<f64,_>("unit_price"),"price":null,"bundle":null,"stock":raw.get("stock"),
+          "shop":raw.get("shop_title"),"owner_name":r.get::<Option<String>,_>("seller"),"shop_id":null,"slot":null,"visit_id":null,
+          "shop_key":format!("{}:{}",r.get::<String,_>("source"),r.get::<i64,_>("external_shop_id")),
           "time":r.get::<f64,_>("time"),"location":r.get::<Value,_>("location"),
           "variant":variant,"variant_id":r.get::<Option<i64>,_>("variant_id"),"equipment":r.get::<Option<Value>,_>("stats"),
           "experimental":false,"requires_validation":true,"raw_available":false})

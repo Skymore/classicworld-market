@@ -823,7 +823,7 @@ async fn item_market(
                 COALESCE(sh.title,'') AS title,COALESCE(sh.owner_name,s.source_seller) AS owner_name,
                 COALESCE(sh.channel,o.map_channel,(s.source_location->>'channel')::int2) AS channel,
                 COALESCE(sh.room,(s.source_location->>'room')::int2) AS room,
-                CASE WHEN s.source='mesowatch' THEN s.source_location->>'text'
+                CASE WHEN s.source IN ('mesowatch','cozy') THEN s.source_location->>'text'
                 WHEN sh.room IS NULL AND o.map_id IS NOT NULL THEN
                   COALESCE((SELECT COALESCE(name_zh,name_en) FROM maps WHERE id=o.map_id),o.map_id::text)
                 END AS observed_location, s.detected_at AS observed_at,

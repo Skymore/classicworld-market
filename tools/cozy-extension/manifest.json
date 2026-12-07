@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "一根蕉 · Cozy Market 同步",
+  "version": "0.1.0",
+  "description": "在普通 Chrome 中逐页读取 Cozy Market 的公开逐笔明细，交给本机同步服务。",
+  "minimum_chrome_version": "120",
+  "permissions": ["alarms", "scripting", "storage"],
+  "host_permissions": ["https://cozy.markets/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_title": "Cozy Market 同步"}
+}

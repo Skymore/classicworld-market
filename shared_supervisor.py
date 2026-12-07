@@ -45,6 +45,8 @@ def main():
         web_env=web_environment(ROOT,native,web)
         if native.get('mesowatch',{}).get('enabled',False):
             commands['mesowatch']=[service_python,'-u',str(ROOT/'mesowatch_sync.py'),'--loop','--root',str(ROOT)]
+        if native.get('cozy',{}).get('enabled',False):
+            commands['cozy']=[service_python,'-u',str(ROOT/'cozy_sync.py'),'--loop','--root',str(ROOT)]
     children={};logs={};retry={}
     if args.adopt_running:
         import psutil

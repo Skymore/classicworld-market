@@ -637,7 +637,7 @@ pub async fn refresh_all(conn: &mut PgConnection, now: f64) -> sqlx::Result<usiz
     let last_seen: HashMap<i32, f64> = sqlx::query_as(
         "SELECT item_id,extract(epoch FROM max(t))::float8 FROM (
           SELECT r.item_id,o.observed_at t FROM observation_rows r JOIN observations o ON o.id=r.observation_id
-          UNION ALL SELECT item_id,detected_at FROM sales WHERE source='mesowatch'
+          UNION ALL SELECT item_id,detected_at FROM sales WHERE source IN ('mesowatch','cozy')
           UNION ALL SELECT item_id,seen_at FROM external_market_listings) activity GROUP BY item_id",
     )
     .fetch_all(&mut *conn)

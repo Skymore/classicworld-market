@@ -28,7 +28,7 @@ def allowed_url(url):
     return url == LIST_URL or ITEM_RE.fullmatch(url) is not None
 
 
-def prepare_extension(home, source):
+def prepare_extension(home, source, *, port=PORT):
     """Stage reviewable extension files privately; never install or enable it."""
     home, source = Path(home), Path(source)
     home.mkdir(parents=True, exist_ok=True)
@@ -42,7 +42,7 @@ def prepare_extension(home, source):
         der = public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         key = base64.b64encode(der).decode('ascii')
         extension_id = ''.join(chr(ord('a') + int(n, 16)) for n in hashlib.sha256(der).hexdigest()[:32])
-        config = dict(token=secrets.token_urlsafe(32), key=key, extension_id=extension_id, port=PORT)
+        config = dict(token=secrets.token_urlsafe(32), key=key, extension_id=extension_id, port=port)
         config_path.write_text(json.dumps(config), encoding='utf-8')
     destination = home / 'extension'
     destination.mkdir(exist_ok=True)
@@ -58,11 +58,12 @@ def prepare_extension(home, source):
 
 
 class BridgeReader:
-    def __init__(self, home, *, delay=2.0, timeout=180, config=None):
+    def __init__(self, home, *, delay=2.0, timeout=180, config=None, allowed=allowed_url):
         self.home = Path(home)
         self.config = config or json.loads((self.home / 'bridge.json').read_text(encoding='utf-8'))
         self.delay = max(1, delay)
         self.timeout = timeout
+        self.allowed = allowed
         self.condition = threading.Condition()
         self.job = self.result = None
         self.last_request = self.last_browser_seen = 0.0
@@ -159,7 +160,7 @@ class BridgeReader:
         self.thread.join(timeout=2)
 
     def get(self, url):
-        if not allowed_url(url):
+        if not self.allowed(url):
             raise ValueError('Unexpected data URL')
         remaining = self.delay - (time.monotonic() - self.last_request)
         if remaining > 0:
