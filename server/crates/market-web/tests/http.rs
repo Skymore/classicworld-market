@@ -1448,6 +1448,13 @@ async fn signed_out_screen_runs_are_priced_but_not_kept() {
     assert_eq!(body["run"]["net"], 550.0);
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM grind_runs").fetch_one(&db.pool).await.unwrap();
     assert_eq!(kept, 0);
+    // A name with glyphs that did not read (over a white map) is matched when one item fits.
+    let partial = json!({"run": {"id": "e".repeat(32), "status": "active", "started_at": now - 600.0,
+        "active_seconds": 600, "level": 40, "exp": 1000, "mesos": 0,
+        "loot": [{"name": "?elvic Bo?e", "quantity": 1}]}});
+    let body = json_body(client.post("/api/v1/grind/screen/price", &partial, &site).await).await;
+    assert_eq!(body["run"]["loot"][0]["name"], "骨盆");
+    assert_eq!(body["run"]["item_value"], 250.0);
     // Another site's page cannot use it; a signed-out page still cannot save.
     let evil = client.post("/api/v1/grind/screen/price", &run, &[("origin", "https://evil.invalid")]).await;
     assert_eq!(evil.status(), StatusCode::FORBIDDEN);

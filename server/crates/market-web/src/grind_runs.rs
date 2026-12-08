@@ -845,6 +845,26 @@ async fn item_ids(db: &PgPool, names: &[String]) -> sqlx::Result<HashMap<String,
     }
     let missing: Vec<String> = names.iter().filter(|n| !out.contains_key(*n)).cloned().collect();
     for name in &missing {
+        // Read from the screen with glyphs that did not read ("Pum?kin Piece", "?elvic Bone"):
+        // each "?" one or more letters; taken when one item fits.
+        if name.contains('?') && name.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
+            let pattern: String = name
+                .chars()
+                .map(|c| match c {
+                    '?' => "%".to_string(),
+                    '%' | '_' | '\\' => format!("\\{c}"),
+                    c => c.to_string(),
+                })
+                .collect();
+            let fits: Vec<(i32,)> = sqlx::query_as("SELECT id FROM items WHERE name_en ILIKE $1 ORDER BY id LIMIT 2")
+                .bind(&pattern)
+                .fetch_all(db)
+                .await?;
+            if let [(id,)] = fits[..] {
+                out.insert(name.clone(), id);
+            }
+            continue;
+        }
         let candidates: Vec<(i32, String)> = sqlx::query_as(
             "SELECT id, name_en FROM items WHERE lower(left(name_en, 2)) = lower(left($1, 2))
              AND abs(length(name_en) - length($1)) <= 2",

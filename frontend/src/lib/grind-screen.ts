@@ -328,7 +328,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261208-known-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261208-ledger-1", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;

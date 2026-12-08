@@ -48,6 +48,8 @@ pub struct Notice {
     pub text: String,
     /// Glyph runs the font could not spell.
     pub unknown: usize,
+    /// Drawn at full brightness: a message that just came (they fade within a second).
+    pub fresh: bool,
 }
 
 /// What a message means for the tracker.
@@ -320,9 +322,14 @@ const TABS: [&str; 5] = ["Etc", "Use", "Setup", "Equip", "Cash"];
 /// A pickup line's fixed end put right: over a map as white as the text "rn" can read as "m"
 /// and "t" as "i:" ("x1 eamed. (Ei:c)"); the end is always " earned. (<tab>)".
 pub fn snap_item(text: &str) -> String {
-    let Some(open) = text.rfind(" (") else { return text.to_string() };
+    // The tab in parentheses at the end; over a white map "(" and ")" may read as "?" (or "?"
+    // may take "(" and the tab's first letter together).
+    let Some(open) = text.rfind(' ') else { return text.to_string() };
     let (head, tail) = text.split_at(open);
-    let Some(tab) = tail.strip_prefix(" (").and_then(|t| t.strip_suffix(')')) else { return text.to_string() };
+    let tab = tail[1..].trim_start_matches(['(', '?']).trim_end_matches([')', '?']);
+    if tab.is_empty() || tab.contains('?') || !(tail[1..].starts_with(['(', '?']) && tail.ends_with([')', '?'])) {
+        return text.to_string();
+    }
     let Some(word) = head.rfind(' ') else { return text.to_string() };
     let (name, verb) = head.split_at(word);
     if !name.rsplit_once(" x").is_some_and(|(_, q)| !q.is_empty() && q.chars().all(|c| c.is_ascii_digit())) || distance(verb, " earned.") > 3 {
@@ -343,8 +350,8 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     let letters = |lines: &[Notice]| -> i64 {
         lines.iter().flat_map(|n| n.text.chars()).map(|c| match c { '?' => -3, ' ' => 0, _ => 1 }).sum()
     };
-    let dark = read_lines(&g, label, 0.0, false);
-    let light = read_lines(&shadowed, label, LIGHT_FLOOR, std::env::var("FUZZY").is_ok());
+    let dark = read_lines(&g, &g, label, 0.0, false);
+    let light = read_lines(&shadowed, &g, label, LIGHT_FLOOR, std::env::var("FUZZY").is_ok());
     if letters(&light) > letters(&dark) { light } else { dark }
 }
 
@@ -363,7 +370,7 @@ const SHADOW_STEP: f32 = 90.0;
 /// sky are often over 120.
 const LIGHT_FLOOR: f32 = 1.0;
 
-fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
+fn read_lines(g: &Gray, plain: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
     let f = font();
     let (above, below) = (f.above as i64, f.below as i64);
     let (w, h) = (g.w as i64, g.h as i64);
@@ -398,6 +405,19 @@ fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
         Some((left, peak))
     };
     let exact = (label.scale - 1.0).abs() < 1e-9 && !fuzzy;
+    // How bright the text itself is (its pixels on the plain picture, as this pass found them).
+    let lit = |left: i64, base: i64, text: &dyn Fn(i64, i64) -> bool| -> bool {
+        let (mut sum, mut n) = (0f32, 0f32);
+        for y in base - above..=base + below {
+            for x in left..w {
+                if text(x, y) && x >= 0 && y >= 0 && (x as usize) < plain.w && (y as usize) < plain.h {
+                    sum += plain.at(x as usize, y as usize);
+                    n += 1.0;
+                }
+            }
+        }
+        n > 0.0 && sum / n >= FRESH
+    };
     let read = |base: i64| -> Option<Notice> {
         let (left, peak) = span(base)?;
         // This line's text is more than half as bright as its brightest pixel (old lines fade);
@@ -408,19 +428,21 @@ fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
             let certain = |x: i64, y: i64| x >= left && at(x, y) > (CERTAIN + ALLOWED) / 2.0;
             let allowed = |x: i64, y: i64| x >= left && at(x, y) > ALLOWED / 2.0;
             // A mesos or EXP line read whole against its known form first.
+            let fresh = lit(left, base, &certain);
             if let Some(text) = known_line(f, &certain, base) {
-                return Some(Notice { text, unknown: 0 });
+                return Some(Notice { text, unknown: 0, fresh });
             }
             let line = wild_line(f, &certain, &allowed, left, w, base)?;
-            return Some(Notice { text: snap_item(&fix_il(&line.0)), unknown: line.1 });
+            return Some(Notice { text: snap_item(&fix_il(&line.0)), unknown: line.1, fresh });
         }
+        let fresh = lit(left, base, &ink);
         if exact {
             let line = exact_line(f, &ink, left, w, base)?;
-            return Some(Notice { text: snap_item(&fix_il(&line.text)), unknown: line.unknown });
+            return Some(Notice { text: snap_item(&fix_il(&line.text)), unknown: line.unknown, fresh });
         }
         let text = tidy(&fuzzy_line(f, &ink, left, w, base)?);
         // Only lines that mean something are trusted from a fuzzy read.
-        parse(&text).map(|_| Notice { text, unknown: 0 })
+        parse(&text).map(|_| Notice { text, unknown: 0, fresh })
     };
     // Baselines: the bottom row of most letters, so a row with many bright pixels over a much
     // darker one (descenders are few). Every candidate is read; lines are then picked from the
@@ -450,7 +472,7 @@ fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
             }
             // A line between two read ones that did not read itself.
             for _ in 0..((gap + 7) / 14 - 1).clamp(0, 6) {
-                lines.push(Notice { text: "?".into(), unknown: 1 });
+                lines.push(Notice { text: "?".into(), unknown: 1, fresh: false });
             }
         }
         lines.push(n);
@@ -765,9 +787,12 @@ fn fits_partial(part: &str, full: &str) -> bool {
     true
 }
 
-/// Two reads of what may be the same line: equal, either unread ("?"), or one read in part.
+/// Two reads of what may be the same line: equal, either unread ("?"), one read in part, or
+/// both in part with different glyphs missing ("Milk Ju? x1 earned. (Etc)", "Milk Ju?x1 earned.
+/// ?Etc?") and otherwise nearly the same.
 fn same_line(a: &str, b: &str) -> bool {
     a == "?" || b == "?" || a == b || (is_partial(a) && fits_partial(a, b)) || (is_partial(b) && fits_partial(b, a))
+        || (is_partial(a) && is_partial(b) && a.len().min(b.len()) >= 12 && distance(&a.replace(['?', ' '], ""), &b.replace(['?', ' '], "")) <= 4)
 }
 
 // Counts of frames; the page reads 10 a second.
@@ -779,9 +804,25 @@ const BLOCKED_AFTER: u32 = 30;
 /// A line not seen before above the known ones (hidden by the pointer until now) is new unless
 /// the same text was counted this many frames ago or less (it was counted, then hidden).
 const RECENT: u64 = 150;
+/// Frames a pickup line with an unread glyph only in its name waits before it counts as it is.
+const PARTIAL_WAIT: u32 = 10;
 
-/// A faded old line read again with one character different ("+630" as "+633"): the same line,
-/// not a new one from behind the pointer.
+/// A pickup line read whole but for glyphs of the name: quantity, "earned." and the tab are clear,
+/// and enough of the name to look it up.
+fn partial_item(text: &str) -> bool {
+    matches!(parse(text), Some(Event::Item { ref name, .. }) if name.chars().filter(|c| c.is_alphanumeric()).count() >= 4)
+}
+
+/// Mean brightness of a line's text at which it counts as just drawn (new lines are about 255
+/// and fade to about 220 within half a second).
+const FRESH: f32 = 242.0;
+
+/// Frames within which a line a digit off one counted is taken as that line misread.
+const NEAR_RECENT: u64 = 20;
+
+/// A faded old line read again with one character different from how it read on the last
+/// frame ("+630" as "+633"): the same line, not a new one from behind the pointer. Only against
+/// the last frame: two real pickups in a row often differ by one digit (+124, +125).
 fn near_reread(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1
 }
@@ -811,6 +852,8 @@ pub struct NoticeTracker {
     frame: u64,
     /// Texts counted and on which frame.
     recent: Vec<(String, u64)>,
+    /// Frames each line of `last` has been on screen.
+    ages: Vec<u32>,
 }
 
 impl NoticeTracker {
@@ -832,6 +875,7 @@ impl NoticeTracker {
             // The first frame: what is on screen came before the run started.
             self.started = true;
             self.recent = now.iter().filter(|t| *t != "?").map(|t| (t.clone(), frame)).collect();
+            self.ages = vec![1; now.len()];
             self.last = now.into_iter().map(|t| (t, Seen::Counted)).collect();
             return Vec::new();
         }
@@ -850,16 +894,38 @@ impl NoticeTracker {
                     None if i < lowest => Seen::New,
                     None => Seen::Unsure,
                 };
+                // Read in part again: keep the reading of this line that spells a pickup.
+                let t = match matched[i] {
+                    Some(j) if is_partial(&t) && !partial_item(&t) && partial_item(&self.last[j].0) => self.last[j].0.clone(),
+                    _ => t,
+                };
                 (t, seen)
             })
             .collect();
+        let before: Vec<String> = self.last.iter().map(|(t, _)| t.clone()).collect();
+        let ages: Vec<u32> = matched.iter().map(|m| m.map_or(1, |j| self.ages.get(j).copied().unwrap_or(0) + 1)).collect();
         let mut out = Vec::new();
         // Oldest first.
-        for (text, seen) in next.iter_mut().rev() {
-            if *seen == Seen::Counted || text == "?" || is_partial(text) {
+        for (i, (text, seen)) in next.iter_mut().enumerate().rev() {
+            // A pickup whose name will not read whole (a glyph that never reads over this map) is
+            // counted with the gaps once it has stayed a second; the site matches the name.
+            let waited = is_partial(text) && ages[i] >= PARTIAL_WAIT && partial_item(text);
+            if *seen == Seen::Counted || text == "?" || (is_partial(text) && !waited) {
                 continue;
             }
-            if *seen == Seen::New || !self.recent.iter().any(|(r, _)| r == text || near_reread(r, text)) {
+            // Above a line matched to the last frame: an old line of the same box.
+            let old = matched[..i].iter().any(Option::is_some);
+            let counted = self.recent.iter().any(|(r, _)| r == text);
+            // A faded line a digit off one counted in the last seconds is that line misread; a
+            // fresh one only just after (two pickups in a row often differ by a digit).
+            let fresh = lines.get(i).is_some_and(|n| n.fresh);
+            let reread = self.recent.iter().any(|(r, at)| (frame - at <= NEAR_RECENT || !fresh) && near_reread(r, text))
+                || (old && before.iter().any(|r| near_reread(r, text)));
+            // A newer line below it: not the latest message. If it reads as one counted lately
+            // (exactly, or a digit off just now), it is that line back after a frame it did not
+            // read, or misread as it fades; the latest message always shows at the bottom first.
+            let seen_before = if *seen == Seen::New { i > 0 && (counted || reread) } else { counted || reread };
+            if !seen_before {
                 out.push(text.clone());
                 self.recent.push((text.clone(), frame));
             }
@@ -867,6 +933,7 @@ impl NoticeTracker {
         }
         let waiting = next.iter().any(|(t, c)| *c != Seen::Counted && is_partial(t));
         self.hidden = if waiting { self.hidden + 1 } else { 0 };
+        self.ages = ages;
         self.last = next;
         out
     }
@@ -978,7 +1045,7 @@ mod tests {
     }
 
     fn notes(lines: &[&str]) -> Vec<Notice> {
-        lines.iter().map(|t| Notice { text: t.to_string(), unknown: t.matches('?').count() }).collect()
+        lines.iter().map(|t| Notice { text: t.to_string(), unknown: t.matches('?').count(), fresh: true }).collect()
     }
 
     #[test]
@@ -993,11 +1060,70 @@ mod tests {
     }
 
     #[test]
+    fn two_pickups_a_digit_apart_both_count() {
+        let mut t = NoticeTracker::default();
+        t.push(&notes(&["Rib x1 earned. (Etc)"]));
+        assert_eq!(t.push(&notes(&["You have gained mesos (+124)", "Rib x1 earned. (Etc)"])).len(), 1);
+        // Two seconds later the box empties for a moment, then the next pickup shows above a line
+        // still read in part.
+        for _ in 0..20 {
+            t.push(&notes(&["You have gained mesos (+124)", "Rib x1 earned. (Etc)"]));
+        }
+        for _ in 0..7 {
+            t.push(&[]);
+        }
+        let fresh = t.push(&notes(&["Pum?kin Piece x1 earned. (Etc)", "You have gained mesos (+125)"]));
+        assert_eq!(fresh, vec!["You have gained mesos (+125)".to_string()]);
+    }
+
+    #[test]
+    fn a_line_back_after_a_frame_it_did_not_read_is_not_new() {
+        let mut t = NoticeTracker::default();
+        t.push(&notes(&["Rib x1 earned. (Etc)"]));
+        assert_eq!(t.push(&notes(&["You have gained mesos (+168)", "Rib x1 earned. (Etc)"])).len(), 1);
+        // One frame the mesos line does not read; the next it is back, a new pickup under it.
+        t.push(&notes(&["Rib x1 ea?ed. (Etc)"]));
+        let fresh = t.push(&notes(&["Milk Jug x1 earned. (Etc)", "You have gained mesos (+168)", "Rib x1 earned. (Etc)"]));
+        assert_eq!(fresh, vec!["Milk Jug x1 earned. (Etc)".to_string()]);
+        // The same amount again at the bottom is a new pickup.
+        let again = t.push(&notes(&["You have gained mesos (+168)", "Milk Jug x1 earned. (Etc)", "You have gained mesos (+168)"]));
+        assert_eq!(again, vec!["You have gained mesos (+168)".to_string()]);
+    }
+
+    #[test]
+    fn a_pickup_whose_name_never_reads_whole_counts_after_a_second() {
+        let mut t = NoticeTracker::default();
+        t.push(&notes(&["Rib x1 earned. (Etc)"]));
+        let line = &["Pum?kin Piece x1 earned. (Etc)", "Rib x1 earned. (Etc)"];
+        for _ in 0..PARTIAL_WAIT - 1 {
+            assert!(t.push(&notes(line)).is_empty());
+        }
+        assert_eq!(t.push(&notes(line)), vec!["Pum?kin Piece x1 earned. (Etc)".to_string()]);
+        // Once.
+        assert!(t.push(&notes(line)).is_empty());
+        assert!(t.push(&notes(&["Pumpkin Piece x1 earned. (Etc)", "Rib x1 earned. (Etc)"])).is_empty());
+    }
+
+    #[test]
+    fn a_name_missing_glyphs_differently_each_frame_still_counts() {
+        let mut t = NoticeTracker::default();
+        t.push(&notes(&["Rib x1 earned. (Etc)"]));
+        for i in 0..PARTIAL_WAIT {
+            let line = if i % 2 == 0 { "Milk Ju? x1 earned. (Etc)" } else { "Milk Ju?x1 earned. ?Etc?" };
+            let got = t.push(&notes(&[line, "Rib x1 earned. (Etc)"]));
+            assert_eq!(got.len(), usize::from(i == PARTIAL_WAIT - 1), "frame {i}: {got:?}");
+        }
+    }
+
+    #[test]
     fn a_pickup_lines_end_is_snapped() {
         assert_eq!(snap_item("Ligator Skin x1 eamed. (Ei:c)"), "Ligator Skin x1 earned. (Etc)");
         assert_eq!(snap_item("Red Potion x12 earned. (Use)"), "Red Potion x12 earned. (Use)");
         assert_eq!(snap_item("You have gained mesos (+55)"), "You have gained mesos (+55)");
         assert_eq!(snap_item("Snail Shell x1 eamed, (Etc)"), "Snail Shell x1 earned. (Etc)");
+        assert_eq!(snap_item("Horse Skull x1 earned. ?Etc?"), "Horse Skull x1 earned. (Etc)");
+        assert_eq!(snap_item("Horse Skull x1 earned. ?tc?"), "Horse Skull x1 earned. (Etc)");
+        assert_eq!(snap_item("Pum?kin Piece x1 earned. ?Etc)"), "Pum?kin Piece x1 earned. (Etc)");
     }
 
     #[test]
