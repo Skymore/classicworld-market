@@ -55,7 +55,7 @@ try {
       page.setDefaultTimeout(10000);
       await page.goto(`${origin}/?sort=lastsale&lang=${lang}&hours=all`);
       await page.locator('.hero .portal').first().waitFor();
-      assert.deepEqual(await page.locator('.hero .portal .p-top').allTextContents(),lang==='zh'?['关注','图鉴','云逛市场']:['Watch','Catalogue','Cloud market']);
+      assert.deepEqual(await page.locator('.hero .portal .p-top').allTextContents(),lang==='zh'?['关注','图鉴','云逛市场','刷图']:['Watch','Catalogue','Cloud market','Grind']);
       const sold = page.locator('[data-price-records=sales] .market-record');
       await sold.waitFor();
       const dot=page.locator(width<640?'.ptop .fresh i':'.dhead .fresh i');

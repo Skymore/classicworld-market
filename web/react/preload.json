@@ -1,40 +1,40 @@
 {
  "shell": [
-  "chunks/main-ZCBZUne0.js",
-  "chunks/shared-CZlXS89m.js",
-  "chunks/assistant-icon-D8L_lunp.js",
-  "chunks/shell-t4RpQNxb.js",
+  "chunks/main-D0_toWJN.js",
+  "chunks/shared-DnU3joYG.js",
+  "chunks/assistant-icon-khgzOhI3.js",
+  "chunks/shell-Di8DDkcK.js",
   "chunks/embed-MErqN2al.js",
-  "chunks/watch-ids-DvTCEgbl.js",
+  "chunks/watch-ids-CEI3xx2y.js",
   "chunks/item-market-DWTwTHNX.js",
-  "chunks/user-round-S1WyMSKs.js",
-  "chunks/createLucideIcon-2bFsqMkZ.js",
-  "chunks/item-tip-DqmKcuAU.js",
-  "chunks/entity-ref-DdPH9oL0.js",
+  "chunks/user-round-B0SM4upa.js",
+  "chunks/createLucideIcon-C0LTYDaV.js",
+  "chunks/item-tip-DDVI5sae.js",
+  "chunks/entity-ref-DwgDm1cS.js",
   "chunks/client-icons-Xq9BJSI_.js",
-  "chunks/toasts-DJNhdQg2.js",
-  "chunks/list-rows-CDkAT6f_.js",
+  "chunks/toasts-Yqm_lpmj.js",
+  "chunks/list-rows-BgjlJ_a7.js",
   "chunks/equipment-summary-Bmww75Pw.js",
-  "chunks/push-CYeGC0_a.js",
-  "chunks/account-api-dEnzUEyg.js",
-  "chunks/watch-alerts-Y1GtpC1s.js",
+  "chunks/push-JMKAWsN3.js",
+  "chunks/account-api-CY9P49qT.js",
+  "chunks/watch-alerts-CeSlcdpE.js",
   "chunks/watchlist-core-CnJpcWvS.js",
   "chunks/item-offer-filters-Bqp-qBXH.js",
   "chunks/watch-reminders-pyT7no6d.js",
-  "chunks/live-Dw1ousTe.js",
-  "chunks/list-copy-BSqeOwt5.js"
+  "chunks/live-CW_WyGhN.js",
+  "chunks/list-copy-TvwKmg9s.js"
  ],
  "catalogue": {
   "modules": [
-   "chunks/catalogue-DsUVMZgM.js",
-   "chunks/catalogue-CfCFxPPK.js",
-   "chunks/shop-view-CHu5Tgo_.js",
-   "chunks/chevron-left-BPdOuQmc.js",
-   "chunks/chevron-right-B_Gr-PIh.js",
-   "chunks/maximize-2-ByISQZKA.js",
-   "chunks/x-Dn6emNpx.js",
+   "chunks/catalogue-Bk273d3p.js",
+   "chunks/catalogue-B_pvKjGj.js",
+   "chunks/shop-view-Di7XggNF.js",
+   "chunks/chevron-left-CRj2BrOA.js",
+   "chunks/chevron-right-Dl6lMWHb.js",
+   "chunks/maximize-2-Bwq9HA-z.js",
+   "chunks/x-CVNKBUs0.js",
    "chunks/sweep-labels-CbOZ9kot.js",
-   "chunks/offer-filters-DVJNASCU.js",
+   "chunks/offer-filters-CTN0cHc6.js",
    "chunks/crafting-CXB4nJ1A.js"
   ],
   "styles": [
@@ -45,9 +45,9 @@
  },
  "search": {
   "modules": [
-   "chunks/catalogue-search-CSkq1_AK.js",
-   "chunks/dialog-7adfc1MT.js",
-   "chunks/price-state-K28CjAnt.js"
+   "chunks/catalogue-search-hniy4REr.js",
+   "chunks/dialog-D7BglxVr.js",
+   "chunks/price-state-CImC5GJk.js"
   ],
   "styles": []
  },

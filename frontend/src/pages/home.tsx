@@ -58,6 +58,12 @@ export default function Home() {
               {words("云逛市场", "Cloud market")}
             </span>
           </SiteLink>
+          <SiteLink className="portal" href="/grind" data-grind-portal="">
+            <span className="p-top">
+              <Icon name="chartMd" />
+              {words("刷图", "Grind")}
+            </span>
+          </SiteLink>
         </nav>
         <SiteLink className="topic-banner" href="/hollow" data-topic="hollow">
           <img
