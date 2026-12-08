@@ -10,7 +10,7 @@ import { big, signed, span } from "./grind-run";
 import { SiteLink } from "./shell";
 import { GrindWidget, openWidget } from "./grind-widget";
 import { useAccountGrindSettings } from "../lib/grind-settings";
-import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, summary, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
+import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, summary, type Miss, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
 import type { Live, LootRow, RunSummary } from "../../desktop/grind";
 import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
 import "./grind-screen.css";
@@ -28,10 +28,12 @@ const GUIDED = "grind.screen.guided";
 type Priced = Partial<Omit<RunSummary, "loot">> & { loot?: { item_id: number | null; name: string | null; quantity: number; value?: number; basis?: string | null }[] };
 type State = {
   on: boolean; busy: boolean; readable: boolean | null; error: string | null; error_kind: "save" | "reader" | "widget" | null;
-  tick: number; widget: Window | null; finished: Priced | null; blocked: boolean;
+  tick: number; widget: Window | null; finished: Priced | null; blocked: boolean; miss: Miss | null;
+  /** 上传画面: sending, sent (its id) or failed. */
+  upload: { busy?: boolean; id?: string; failed?: boolean } | null;
 };
 
-let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0, widget: null, finished: null, blocked: false };
+let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0, widget: null, finished: null, blocked: false, miss: null, upload: null };
 let capture: ScreenCapture | null = null;
 let run: ScreenRun | null = null;
 /** The site's latest pricing of the open run: item names, unit prices, the map. */
@@ -164,7 +166,7 @@ async function start() {
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
       board.push(step.buffs, now);
-      set({ readable: !!step.reading, blocked: !!step.blocked, tick: state.tick + 1 });
+      set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
     onError: (message) => set({ error: message, error_kind: "reader" }),
@@ -190,7 +192,26 @@ async function start() {
     set({ tick: state.tick + 1 });
   }, PUSH_MS);
   addEventListener("beforeunload", leave);
-  set({ on: true, readable: null });
+  set({ on: true, readable: null, miss: null, upload: null });
+}
+
+/** 上传画面: the frame shared now and the reader's state, kept on the site for debugging. */
+async function uploadFrame() {
+  if (!capture || state.upload?.busy) return;
+  set({ upload: { busy: true } });
+  try {
+    const shot = await capture.snapshot();
+    if (!shot) throw new Error("no frame");
+    const meta = JSON.stringify({ ...shot.state, level: run?.level ?? null, active: Math.round(run?.active ?? 0),
+      screen: [screen.width, screen.height, devicePixelRatio], agent: navigator.userAgent })
+      .replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+    const response = await fetch("/api/v1/grind/screen/debug", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "image/png", "X-Screen-Debug": meta, ...(csrf ? { "X-CSRF-Token": csrf } : {}) }, body: shot.png });
+    if (!response.ok) throw new Error(String(response.status));
+    set({ upload: { id: String((await response.json())?.id ?? "") } });
+  } catch {
+    set({ upload: { failed: true } });
+  }
 }
 
 function toggle() {
@@ -308,7 +329,8 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
   const now = Date.now() / 1000;
   const live = run ? summary(run, now) : null;
   const held = !!run?.held;
-  const status = held ? words("已暂停", "Paused") : s.readable === false ? words("找不到状态栏", "No status bar") : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
+  const missing = s.miss === "blank" ? words("画面是黑的", "Blank picture") : s.miss === "text" ? words("读不出经验", "EXP not read") : words("找不到状态栏", "No status bar");
+  const status = held ? words("已暂停", "Paused") : s.readable === false ? missing : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
   const card = s.widget && !s.widget.closed && live && live.level != null ? overlayRun(live, priced, run?.deaths, run?.exp_lost) : null;
   const overlayLive: Live = { alive_at: now, stale: false, runs: card ? [card] : [], finished: [], recording: true, calibration: [], characters: [] };
   const done = s.finished;
@@ -341,6 +363,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
             <button className="btn" onClick={toggle} data-screen-pause>{held ? words("继续", "Resume") : words("暂停", "Pause")}</button>
             <button className="btn" onClick={() => void end()} data-screen-end>{words("结束本场", "End run")}</button>
             <button className="btn" onClick={() => void stop()} data-screen-stop>{words("停止共享", "Stop sharing")}</button>
+            <button className="btn" disabled={!!s.upload?.busy} onClick={() => void uploadFrame()} data-screen-debug>{s.upload?.busy ? words("上传中…", "Uploading…") : words("上传画面", "Upload frame")}</button>
           </>
         ) : (
           <>
@@ -356,6 +379,9 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           {!account && <SiteLink className="btn primary" href="/account">{words("登录保存这一场", "Sign in to keep it")}</SiteLink>}
         </p>
       )}
+      {s.on && s.readable === false && s.miss === "blank" && !held && <p className="error" data-screen-blank>{words("共享到的画面是黑的：游戏请改成窗口模式，或改为共享整个屏幕。", "The shared picture is blank: run the game windowed, or share the whole screen.")}</p>}
+      {s.on && s.upload?.id && <p data-screen-uploaded>{words("画面已上传，编号", "Frame uploaded, id")} {s.upload.id}</p>}
+      {s.on && s.upload?.failed && <p className="error">{words("画面上传失败，请稍后再试。", "Couldn't upload the frame; try again later.")}</p>}
       {s.on && s.blocked && <p className="error" data-screen-blocked>{words("鼠标挡住了右侧的拾取消息，请把鼠标移开。", "The mouse is over the pickup messages on the right; move it away.")}</p>}
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}

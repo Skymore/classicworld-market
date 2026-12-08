@@ -2,7 +2,7 @@
 //! 2560x1440, status bar ~1.9x; name and job blanked) and on the client's own
 //! pictures drawn at several scales.
 
-use market_core::reader::status::{identify_slot, read_quickslot, read_status, StatusCache};
+use market_core::reader::status::{identify_slot, read_quickslot, read_status, Miss, StatusCache};
 use market_core::reader::RgbaBuf;
 use serde::Deserialize;
 
@@ -186,4 +186,48 @@ fn whole_frame_is_fast_enough_once_found() {
     let next = t1.elapsed();
     eprintln!("first {first:?}, next {next:?}");
     assert!(next < std::time::Duration::from_millis(150), "{next:?}");
+}
+
+#[test]
+fn game_window_inside_a_shared_screen() {
+    // The whole screen shared, the game a window in the middle: its bar is far above the
+    // bottom quarter. Each frame searches another band; it is found within a few frames.
+    let gray = std::fs::read(dir().join("n27-b.gray")).unwrap();
+    let (w, h) = (2560usize, 1440usize);
+    let mut big: Vec<u8> = (0..w * h).map(|i| ((i * 2654435761usize) >> 7) as u8).collect();
+    for y in 0..80 {
+        for x in 0..1080 {
+            big[(620 + y) * w + 400 + x] = gray[y * 1080 + x];
+        }
+    }
+    let img = rgba(&big, w, h);
+    let mut cache = StatusCache::default();
+    let mut frames = 0;
+    let read = loop {
+        frames += 1;
+        assert!(frames <= 8, "not found in 8 frames");
+        match read_status(&img.view(), &mut cache) {
+            Some(r) => break r,
+            None => assert_eq!(cache.miss(), Some(Miss::Label)),
+        }
+    };
+    assert_eq!(read.exp_percent, 60.64);
+    assert_eq!(read.level, Some(75));
+    assert!(read.label.y > 600 && read.label.y < 720, "{read:?}");
+    // Then every frame, where it was.
+    let t0 = std::time::Instant::now();
+    assert_eq!(read_status(&img.view(), &mut cache).unwrap().exp_percent, 60.64);
+    eprintln!("found on frame {frames}, next {:?}", t0.elapsed());
+    assert_eq!(cache.miss(), None);
+}
+
+#[test]
+fn blank_frames_say_so() {
+    let img = rgba(&vec![3u8; 640 * 480], 640, 480);
+    let mut cache = StatusCache::default();
+    assert!(read_status(&img.view(), &mut cache).is_none());
+    assert_eq!(cache.miss(), Some(Miss::Blank));
+    let noise: Vec<u8> = (0..640 * 480).map(|i| ((i * 2654435761usize) >> 7) as u8).collect();
+    assert!(read_status(&rgba(&noise, 640, 480).view(), &mut cache).is_none());
+    assert_eq!(cache.miss(), Some(Miss::Label));
 }

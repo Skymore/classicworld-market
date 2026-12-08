@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use super::image::{base64_decode, prepare, resample, Gray, Prepared, Searchable};
+use super::image::{base64_decode, luma601, prepare, resample, Gray, Prepared, Searchable};
 use super::Rgba;
 
 const STATUS_JSON: &str = include_str!("../../assets/status.json");
@@ -287,10 +287,28 @@ pub struct StatusRead {
 /// Item counts on the quickslot's 8 slots (top row 0-3, bottom row 4-7); None where no count shows.
 pub type Quickslot = [Option<u32>; 8];
 
+/// Why a frame gave no reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Miss {
+    /// One flat colour: nothing shared (a fullscreen game shared as a window, or minimised).
+    Blank,
+    /// No "EXP." label in the part of the frame searched.
+    Label,
+    /// The label, but not the percentage right of it.
+    Text,
+}
+
 /// What is kept between frames: where the label was and the scaled templates.
 #[derive(Default)]
 pub struct StatusCache {
     last: Option<Label>,
+    /// Which part of the frame the next search looks at (see `strip_tops`).
+    probe: usize,
+    miss: Option<Miss>,
+    /// Frames in a row with the label but no percentage: past `TEXT_MISSES` the label's place
+    /// is forgotten (something else that looks like it), and the search goes on.
+    text_misses: u32,
     /// Scaled glyphs by scale (in hundredths).
     glyphs: HashMap<i64, ScaledSet>,
 }
@@ -320,15 +338,65 @@ impl StatusCache {
     pub fn last(&self) -> Option<Label> {
         self.last
     }
+
+    /// Why the last frame gave no reading (None when it gave one).
+    pub fn miss(&self) -> Option<Miss> {
+        self.miss
+    }
 }
 
-/// The bottom of the frame, where the status bar is (also with a title bar or letterbox above).
-fn band(frame: &Rgba) -> (Gray, usize) {
-    let h = frame.height;
-    let top = h - (h / 4).max(140).min(h);
-    let g = Gray::from_rgba(frame);
-    let d = g.d[top * g.w..].to_vec();
-    (Gray::new(g.w, h - top, d), top)
+const TEXT_MISSES: u32 = 30;
+
+/// Rows searched at a time: a quarter of the frame, at least 140.
+fn band_height(h: usize) -> usize {
+    (h / 4).max(140).min(h)
+}
+
+/// Rows `top..top + n` as grey.
+fn rows(frame: &Rgba, top: usize, n: usize) -> Gray {
+    let w = frame.width;
+    let d = frame.data[top * w * 4..(top + n) * w * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| luma601(p[0], p[1], p[2]) as f32)
+        .collect();
+    Gray::new(w, n, d)
+}
+
+/// Where searches look, one band a frame: first the band around the label's last place (the
+/// bottom of the frame at first: the game window shared, also with a title bar or letterbox),
+/// then bands further up, overlapping, for a game window shared with the whole screen.
+fn strip_tops(h: usize, bh: usize, home: usize) -> Vec<usize> {
+    let mut tops = vec![home];
+    let step = bh.saturating_sub(60).max(1);
+    let mut top = h - bh;
+    loop {
+        if !tops.contains(&top) {
+            tops.push(top);
+        }
+        if top == 0 {
+            break;
+        }
+        top = top.saturating_sub(step);
+    }
+    tops
+}
+
+/// One flat colour (a black frame, a frozen blank window): sampled on a grid.
+fn blank(frame: &Rgba) -> bool {
+    let (w, h) = (frame.width, frame.height);
+    let (sx, sy) = ((w / 64).max(1), (h / 64).max(1));
+    let (mut lo, mut hi) = (255.0f64, 0.0f64);
+    for y in (0..h).step_by(sy) {
+        for x in (0..w).step_by(sx) {
+            let i = (y * w + x) * 4;
+            let v = luma601(frame.data[i], frame.data[i + 1], frame.data[i + 2]);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    hi - lo < 12.0
 }
 
 /// The "EXP." label at full size near (x, y) for scales around `s`.
@@ -767,21 +835,42 @@ fn read_level(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<u
 }
 
 /// The status bar in a frame, if read. `cache` keeps the label's place, so later frames
-/// look there first.
+/// look there first; until it is found, each frame searches another band of the frame.
 pub fn read_status(frame: &Rgba, cache: &mut StatusCache) -> Option<StatusRead> {
-    let (g, top) = band(frame);
-    let full = Searchable::of(&g);
-    let local = cache.last.map(|l| Label {
-        y: l.y.saturating_sub(top),
-        ..l
-    });
-    let label = match local.and_then(|l| refine(&full, cache, l.x as f64, l.y as f64, l.scale, 3.0)) {
-        Some(l) => Some(l),
-        None => search(&g, cache),
+    cache.miss = None;
+    if frame.width == 0 || frame.height == 0 || blank(frame) {
+        cache.miss = Some(Miss::Blank);
+        return None;
+    }
+    let h = frame.height;
+    let bh = band_height(h);
+    // The band ends a little below the label: everything read is on its row.
+    let home = match cache.last {
+        Some(l) => (l.y + 80).saturating_sub(bh).min(h - bh),
+        None => h - bh,
     };
-    let Some(label) = label else {
+    let mut found = None;
+    if let Some(l) = cache.last {
+        let g = rows(frame, home, bh);
+        let full = Searchable::of(&g);
+        if let Some(label) = refine(&full, cache, l.x as f64, (l.y - home) as f64, l.scale, 3.0) {
+            found = Some((g, home, label));
+        }
+    }
+    if found.is_none() {
+        let tops = strip_tops(h, bh, home);
+        let top = tops[cache.probe % tops.len()];
+        cache.probe += 1;
+        let g = rows(frame, top, bh);
+        if let Some(label) = search(&g, cache) {
+            found = Some((g, top, label));
+        }
+    }
+    let Some((g, top, label)) = found else {
+        cache.miss = Some(Miss::Label);
         return None;
     };
+    let full = Searchable::of(&g);
     let label = Label {
         scale: exact_scale(&full, cache, label).unwrap_or(label.scale),
         ..label
@@ -790,7 +879,17 @@ pub fn read_status(frame: &Rgba, cache: &mut StatusCache) -> Option<StatusRead> 
         y: label.y + top,
         ..label
     });
-    let (text, exp_percent) = read_text(&full, cache, label)?;
+    let Some((text, exp_percent)) = read_text(&full, cache, label) else {
+        cache.miss = Some(Miss::Text);
+        cache.text_misses += 1;
+        if cache.text_misses > TEXT_MISSES {
+            cache.last = None;
+            cache.text_misses = 0;
+        }
+        return None;
+    };
+    cache.probe = 0;
+    cache.text_misses = 0;
     let level = read_level(&full, cache, label);
     let hp = read_pair(&full, cache, label, true);
     let mp = read_pair(&full, cache, label, false);

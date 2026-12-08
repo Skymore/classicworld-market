@@ -4,8 +4,10 @@
 //      {type: "track", readable, every}  (a MediaStreamTrackProcessor's frames, read here every
 //        `every` ms: no page timer, so a page in the background is not slowed down)
 //      {type: "reset"}
-// Out: {type: "ready"} | {type: "step", step, ms, buffer} | {type: "error", message, buffer?}
-const READER_VERSION = '20261208-ledger-1';
+//      {type: "snapshot"}  (the last frame read, as PNG: only when the player presses 上传画面)
+// Out: {type: "ready"} | {type: "step", step, ms, size, buffer} | {type: "error", message, buffer?}
+//      | {type: "snapshot", blob}
+const READER_VERSION = '20261208-find-1';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))
@@ -49,7 +51,7 @@ async function pump(readable, every) {
     const t0 = performance.now();
     try {
       const step = read({ buffer: g.getImageData(0, 0, width, height).data.buffer, width, height, ts: performance.now() });
-      postMessage({ type: 'step', step, ms: performance.now() - t0 });
+      postMessage({ type: 'step', step, ms: performance.now() - t0, size: [width, height] });
     } catch (e) {
       postMessage({ type: 'error', message: String((e && e.message) || e) });
     }
@@ -60,6 +62,11 @@ onmessage = (ev) => {
   const m = ev.data || {};
   if (m.type === 'track') {
     pump(m.readable, m.every || 500).catch((e) => postMessage({ type: 'error', message: 'track: ' + String((e && e.message) || e) }));
+    return;
+  }
+  if (m.type === 'snapshot') {
+    const shot = canvas ? canvas.convertToBlob({ type: 'image/png' }) : Promise.resolve(null);
+    shot.then((blob) => postMessage({ type: 'snapshot', blob }), () => postMessage({ type: 'snapshot', blob: null }));
     return;
   }
   if (m.type === 'reset') {
@@ -74,7 +81,7 @@ onmessage = (ev) => {
   const t0 = performance.now();
   try {
     const step = read(m);
-    postMessage({ type: 'step', step, ms: performance.now() - t0, buffer: m.buffer }, [m.buffer]);
+    postMessage({ type: 'step', step, ms: performance.now() - t0, size: [m.width, m.height], buffer: m.buffer }, [m.buffer]);
   } catch (e) {
     postMessage({ type: 'error', message: String((e && e.message) || e), buffer: m.buffer }, [m.buffer]);
   }

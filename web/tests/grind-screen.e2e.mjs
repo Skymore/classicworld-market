@@ -26,6 +26,7 @@ let live = [];
 const saved = [];
 const pushes = [];
 const prices = [];
+const debugs = [];
 let signedIn = true;
 
 const json = (res, data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
@@ -46,6 +47,12 @@ const server = createServer(async (req, res) => {
     pushes.push(runs);
     live = runs.map((r) => ({ ...kept(r), live_at: Date.now() / 1000 }));
     return json(res, { ok: true, kept: live.length, runs: live.map((r) => ({ ...r, map_id: 10004141, map_name: '第2军营' })) });
+  }
+  if (url.pathname === '/api/v1/grind/screen/debug') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    debugs.push({ png: Buffer.concat(chunks), meta: JSON.parse(req.headers['x-screen-debug'] || '{}') });
+    return json(res, { ok: true, id: '1765170000_abcd1234' });
   }
   if (url.pathname === '/api/v1/grind/screen/run') {
     const { run } = await body(req);
@@ -129,6 +136,12 @@ try {
   await until(/HP 1468\/2124/, 'HP from the status bar');
   await page.evaluate(() => window.__showBar('b'));
   await until(/60\.64%/, 'the EXP went up');
+  // 上传画面: the frame shared now as PNG, the reader's state alongside.
+  await page.locator('[data-screen-debug]').click();
+  await page.locator('[data-screen-uploaded]').waitFor();
+  assert.equal(debugs.length, 1);
+  assert.deepEqual([...debugs[0].png.subarray(1, 4)].map((c) => String.fromCharCode(c)).join(''), 'PNG');
+  assert.ok(debugs[0].meta.size?.[0] > 0 && debugs[0].meta.status?.exp_percent === 60.64, JSON.stringify(debugs[0].meta));
   // Keep reading for over a minute of active time (5 s steps: no gap) so the run is kept.
   for (let i = 0; i < 14; i++) { await page.clock.runFor(5000); await page.waitForTimeout(250); }
   assert.ok(pushes.length >= 1, 'the open run was pushed');

@@ -285,7 +285,10 @@ export type ScreenSummary = ReturnType<typeof summary>;
  * frames (the pointer, other lines arriving); a 4.4 ms read leaves room for 10 a second. */
 export const FRAME_MS = 100;
 
-export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null;
+/** Why a frame gave no reading: a flat picture, no status bar, or its EXP text not read. */
+export type Miss = "blank" | "label" | "text";
+
+export type Step = { reading: Reading | null; miss?: Miss | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null;
   /** A new message has stayed partly hidden: likely the mouse pointer over the message box. */
   blocked?: boolean;
   /** The buff tray (grind-buffs.ts). */
@@ -307,6 +310,9 @@ export class ScreenCapture {
   private canvas: HTMLCanvasElement | null = null;
   private events: CaptureEvents;
   private spare: ArrayBuffer | null = null;
+  /** The last frame's reader state, sent with a debug frame. */
+  private last: Record<string, unknown> | null = null;
+  private shot: ((blob: Blob | null) => void) | null = null;
 
   constructor(events: CaptureEvents) {
     this.events = events;
@@ -328,18 +334,24 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261208-ledger-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261208-find-1", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
-      if (m.type === "error") {
+      if (m.type === "snapshot") {
+        this.shot?.(m.blob ?? null);
+        this.shot = null;
+      } else if (m.type === "error") {
         this.busy = false;
         this.events.onError(m.message);
       } else if (m.type === "step") {
         this.busy = false;
         const s = m.step?.status;
+        this.last = { size: m.size ?? null, ms: Math.round(m.ms ?? 0), miss: m.step?.miss ?? null, status: s ?? null,
+          blocked: !!m.step?.blocked, templates: m.step?.templates ?? null };
         this.events.onStep({
           reading: s ? { level: s.level ?? null, exp_percent: s.exp_percent, hp: s.hp ?? null, mp: s.mp ?? null } : null,
+          miss: m.step?.miss ?? null,
           quickslot: m.step?.quickslot,
           events: m.step?.events || [],
           map_title: m.step?.map_title ?? null,
@@ -367,6 +379,25 @@ export class ScreenCapture {
     this.video = video;
     this.canvas = document.createElement("canvas");
     this.timer = setInterval(() => this.grab(), FRAME_MS);
+  }
+
+  /** The frame shared now as PNG, with the reader's state on the last frame (上传画面). */
+  async snapshot(): Promise<{ png: Blob; state: Record<string, unknown> | null } | null> {
+    const state = this.last;
+    let png: Blob | null = null;
+    if (this.canvas) {
+      const canvas = this.canvas;
+      png = canvas.width ? await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png")) : null;
+    } else if (this.worker) {
+      const worker = this.worker;
+      png = await new Promise<Blob | null>((done) => {
+        this.shot?.(null);
+        this.shot = done;
+        worker.postMessage({ type: "snapshot" });
+        setTimeout(() => { if (this.shot === done) { this.shot = null; done(null); } }, 15_000);
+      });
+    }
+    return png ? { png, state } : null;
   }
 
   /** Tests: grab frames on the page even where the worker could read the track. */

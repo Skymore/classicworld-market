@@ -13,7 +13,7 @@ use super::map::MapCache;
 use super::map_title::{read_map_title, MapTitle};
 use super::buffs::{read_buffs, Buff, BuffTracker};
 use super::notices::{parse, read_notices, Event, NoticeTracker};
-use super::status::{identify_slot, read_quickslot, read_status, status_version, StatusCache, StatusRead};
+use super::status::{identify_slot, read_quickslot, read_status, status_version, Miss, StatusCache, StatusRead};
 use super::Rgba;
 
 /// The quickslot is read this often.
@@ -45,6 +45,9 @@ pub struct Slot {
 #[derive(Debug, Serialize)]
 pub struct GrindStep {
     pub status: Option<StatusRead>,
+    /// Why there is no status: "blank", "label" or "text".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub miss: Option<Miss>,
     /// On frames the quickslot was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quickslot: Option<Vec<Slot>>,
@@ -65,7 +68,7 @@ pub struct GrindStep {
 impl GrindSession {
     pub fn push(&mut self, frame: &Rgba, ts_ms: f64) -> GrindStep {
         let status = read_status(frame, &mut self.status);
-        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, blocked: false, buffs: Vec::new(), templates: status_version() };
+        let mut step = GrindStep { status: None, miss: self.status.miss(), quickslot: None, events: Vec::new(), map_title: None, blocked: false, buffs: Vec::new(), templates: status_version() };
         let Some(status) = status else {
             return step;
         };

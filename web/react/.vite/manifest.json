@@ -183,8 +183,8 @@
       "_shared-DnU3joYG.js"
     ]
   },
-  "_main-B9LZjc29.js": {
-    "file": "chunks/main-B9LZjc29.js",
+  "_main-BdVDeLcZ.js": {
+    "file": "chunks/main-BdVDeLcZ.js",
     "name": "main",
     "imports": [
       "_shared-DnU3joYG.js",
@@ -456,7 +456,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-B9LZjc29.js"
+      "_main-BdVDeLcZ.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -614,7 +614,7 @@
     ]
   },
   "src/pages/grind.tsx": {
-    "file": "chunks/grind-C3HundU7.js",
+    "file": "chunks/grind-Ds8hfal_.js",
     "name": "grind",
     "src": "src/pages/grind.tsx",
     "isDynamicEntry": true,
@@ -783,7 +783,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-B9LZjc29.js"
+      "_main-BdVDeLcZ.js"
     ]
   }
 }
