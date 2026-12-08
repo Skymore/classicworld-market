@@ -19,8 +19,8 @@ const ROOT = "grind-widget";
 export async function openWidget(): Promise<Window | null> {
   const pip = pipApi();
   const win = pip?.requestWindow
-    ? await pip.requestWindow({ width: 300, height: 400 })
-    : window.open("", ROOT, "popup,width=300,height=420");
+    ? await pip.requestWindow({ width: 300, height: 580 })
+    : window.open("", ROOT, "popup,width=300,height=600");
   if (!win) return null;
   const doc = win.document;
   doc.title = "一根蕉·蕉记";

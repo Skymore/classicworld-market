@@ -146,20 +146,34 @@
   color: var(--ink-3);
   font-size: 13px;
 }
+/* Four shortcuts as a 2x2 block beside the title, search and banner. */
 .hero .portals {
-  align-self: center;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-@media (max-width: 520px) {
-  .hero .portals {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .hero .portal {
-  min-height: 44px;
+  min-height: 56px;
   padding: 8px 10px;
   align-items: center;
   justify-content: center;
+}
+.hero .portal .p-top {
+  flex-direction: column;
+  gap: 6px;
+  font-size: 15px;
+}
+@media (min-width: 1101px) {
+  .hero .portals {
+    grid-row: 1 / 4;
+    align-self: stretch;
+    grid-auto-rows: 1fr;
+  }
+  .hero .portal {
+    min-height: 0;
+  }
+  /* Room under the cards for the snail along the bottom edge. */
+  .hero {
+    padding-bottom: 34px;
+  }
 }
 .price-tabs-bar {
   padding-left: 0;
