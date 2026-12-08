@@ -52,6 +52,7 @@
 !/design/
 !/server/
 /server/target/
+/server/target-*/
 /server/.env
 !/.github/
 !/msnet_reference/
