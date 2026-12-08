@@ -9,6 +9,7 @@
 //! The same code runs natively (uploaded recordings) and as WASM in the
 //! browser collector, so it does no IO and starts no threads.
 
+pub mod buffs;
 pub mod channel;
 pub mod font;
 pub mod grind;

@@ -7,6 +7,8 @@ import { OverlayCard } from "../../desktop/overlay-card";
 import type { GrindSettings, Live } from "../../desktop/grind";
 import { setTextLanguage, type Lang } from "../../desktop/i18n";
 import { usePreferences } from "../providers";
+import { BuffStrip } from "./grind-screen";
+import type { BuffView } from "../lib/grind-buffs";
 
 type PipApi = { requestWindow(options: { width: number; height: number }): Promise<Window> };
 const pipApi = () => (window as unknown as { documentPictureInPicture?: PipApi }).documentPictureInPicture;
@@ -46,10 +48,12 @@ export async function openWidget(): Promise<Window | null> {
 }
 
 /** The card, sized to the window: drag its edges to make it larger or smaller. */
-export function GrindWidget({ win, live, settings, command, notice = null }: {
+export function GrindWidget({ win, live, settings, command, notice = null, buffs = [] }: {
   win: Window; live: Live; settings: GrindSettings; command(action: "toggle" | "end"): void;
   /** A short warning over the card (the mouse over the message box). */
   notice?: string | null;
+  /** The buff tray as read (網頁讀屏): shown over the card. */
+  buffs?: BuffView[];
 }) {
   const { language } = usePreferences();
   setTextLanguage(language as Lang);
@@ -63,6 +67,7 @@ export function GrindWidget({ win, live, settings, command, notice = null }: {
   const root = win.document.getElementById(ROOT);
   return root ? createPortal(<>
     {notice && <div className="ov-prompt warn" role="alert" style={{ fontSize: `${12 * scale}px`, padding: ".4em .8em", background: "#5a2a12", color: "#ffd9a0" }}>⚠ {notice}</div>}
+    {buffs.length > 0 && <div className="grind-widget-buffs" style={{ fontSize: `${12 * scale}px` }}><BuffStrip buffs={buffs} big /></div>}
     <OverlayCard live={live} settings={settings} scale={scale} command={command} />
   </>, root) : null;
 }

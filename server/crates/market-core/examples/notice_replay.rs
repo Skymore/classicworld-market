@@ -4,6 +4,7 @@
 //! Run: python feed.py frames | cargo run --release -p market-core --example notice_replay
 use std::io::{BufRead, Read, Write};
 
+use market_core::reader::buffs::{read_buffs, BuffTracker};
 use market_core::reader::notices::{read_notices, NoticeTracker};
 use market_core::reader::status::{read_status, StatusCache};
 use market_core::reader::Rgba;
@@ -12,7 +13,7 @@ fn main() {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut out = std::io::stdout().lock();
-    let (mut cache, mut tracker) = (StatusCache::default(), NoticeTracker::default());
+    let (mut cache, mut tracker, mut buffs) = (StatusCache::default(), NoticeTracker::default(), BuffTracker::default());
     let mut header = String::new();
     loop {
         header.clear();
@@ -31,7 +32,11 @@ fn main() {
         let lines = read_notices(&frame, status.label);
         let fresh = tracker.push(&lines);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let tray = buffs.push(&read_buffs(&frame, status.label));
+        let buff_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let tray: Vec<_> = tray.into_iter().map(|mut b| { b.icon = b.icon.map(|_| "new".into()); b }).collect();
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-        writeln!(out, "{}", serde_json::json!({"n": v[0], "lines": texts, "new": fresh, "blocked": tracker.blocked(), "ms": ms})).unwrap();
+        writeln!(out, "{}", serde_json::json!({"n": v[0], "lines": texts, "new": fresh, "blocked": tracker.blocked(), "ms": ms, "buffs": tray, "buff_ms": buff_ms, "label": [status.label.x, status.label.y, status.label.scale]})).unwrap();
     }
 }

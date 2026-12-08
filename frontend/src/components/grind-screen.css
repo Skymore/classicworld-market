@@ -23,3 +23,17 @@
 .grind-guide footer{display:flex;align-items:center;gap:8px}
 .grind-guide footer span{margin-right:auto;color:var(--ink-3);font-size:12px}
 .grind-guide .x{position:absolute;top:6px;right:8px;border:0;background:none;font-size:18px;line-height:1;color:var(--ink-3);cursor:pointer}
+/* Buffs read from the tray: picture, bar of the cast left, time left. */
+.grind-buffs{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:flex-end}
+.grind-buff{display:inline-flex;flex-direction:column;align-items:center;gap:2px;min-width:30px}
+.grind-buff img,.grind-buff>i{width:24px;height:24px;image-rendering:pixelated;border-radius:3px}
+.grind-buff .bar{display:block;width:100%;height:3px;background:rgba(127,127,127,.35);border-radius:2px;overflow:hidden}
+.grind-buff .bar i{display:block;height:100%;background:#4caf50}
+.grind-buff small{font-size:10px;line-height:1;white-space:nowrap;color:inherit}
+.grind-buff.warn .bar i{background:#e53935}
+.grind-buff.warn img{animation:grind-buff-blink .6s steps(2) infinite}
+@keyframes grind-buff-blink{50%{opacity:.35}}
+.grind-buffs.big .grind-buff{width:3.6em}
+.grind-buffs.big .grind-buff img{width:2.4em;height:2.4em}
+.grind-buffs.big .grind-buff small{font-size:.85em}
+.grind-widget-buffs{padding:.45em .8em .2em;background:rgba(24,22,19,.92);color:#f4efe4}

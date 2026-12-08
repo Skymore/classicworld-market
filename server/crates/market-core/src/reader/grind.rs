@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::map::MapCache;
 use super::map_title::{read_map_title, MapTitle};
+use super::buffs::{read_buffs, Buff, BuffTracker};
 use super::notices::{parse, read_notices, Event, NoticeTracker};
 use super::status::{identify_slot, read_quickslot, read_status, status_version, StatusCache, StatusRead};
 use super::Rgba;
@@ -26,6 +27,7 @@ const IDENTIFY_EVERY_MS: f64 = 60_000.0;
 pub struct GrindSession {
     status: StatusCache,
     notices: NoticeTracker,
+    buffs: BuffTracker,
     quickslot_at: Option<f64>,
     map: MapCache,
     map_at: Option<f64>,
@@ -54,19 +56,23 @@ pub struct GrindStep {
     /// A new message has stayed partly hidden (the mouse pointer over the message box).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// The buff tray, rightmost first: lasting ids, minutes or seconds left, a new one's picture.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub buffs: Vec<Buff>,
     pub templates: &'static str,
 }
 
 impl GrindSession {
     pub fn push(&mut self, frame: &Rgba, ts_ms: f64) -> GrindStep {
         let status = read_status(frame, &mut self.status);
-        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, blocked: false, templates: status_version() };
+        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, blocked: false, buffs: Vec::new(), templates: status_version() };
         let Some(status) = status else {
             return step;
         };
         let label = status.label;
         let fresh = self.notices.push(&read_notices(frame, label));
         step.blocked = self.notices.blocked();
+        step.buffs = self.buffs.push(&read_buffs(frame, label));
         step.events = fresh
             .iter()
             .filter_map(|t| parse(t))

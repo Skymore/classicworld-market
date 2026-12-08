@@ -287,7 +287,9 @@ export const FRAME_MS = 100;
 
 export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null;
   /** A new message has stayed partly hidden: likely the mouse pointer over the message box. */
-  blocked?: boolean };
+  blocked?: boolean;
+  /** The buff tray (grind-buffs.ts). */
+  buffs?: { id: number; minutes?: number; seconds?: number; icon?: string }[] };
 
 export type CaptureEvents = {
   onStep: (step: Step, ms: number) => void;
@@ -326,7 +328,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-notices-2", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-buffs-1", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
@@ -342,6 +344,7 @@ export class ScreenCapture {
           events: m.step?.events || [],
           map_title: m.step?.map_title ?? null,
           blocked: !!m.step?.blocked,
+          buffs: m.step?.buffs,
         }, m.ms);
       }
     };

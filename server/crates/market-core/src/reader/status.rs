@@ -238,6 +238,23 @@ fn masked_best(g: &Gray, t: &Masked, x0: i64, x1: i64, y0: i64, y1: i64) -> Opti
     best
 }
 
+/// The best count digit (the quickslot's font, also the buff tray's minutes) with its top
+/// left in [x0, x1] x [y0, y1] of `g`: (digit, score, x, width, runner-up score).
+pub(super) fn best_count_digit(g: &Gray, s: f64, x0: i64, x1: i64, y0: i64, y1: i64) -> Option<(u8, f64, usize, usize, f64)> {
+    let mut fits: Vec<(u8, f64, usize, usize)> = templates()
+        .count
+        .iter()
+        .filter_map(|(d, p)| {
+            let t = masked(p, s);
+            masked_best(g, &t, x0, x1, y0, y1).map(|(v, x, _)| (*d, v, x, t.w))
+        })
+        .collect();
+    fits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let first = *fits.first()?;
+    let second = fits.get(1).map_or(0.0, |f| f.1);
+    Some((first.0, first.1, first.2, first.3, second))
+}
+
 /// A picture scaled by `s`, zero-mean.
 fn scaled(p: &Pic, s: f64) -> Prepared {
     let w = ((p.w as f64 * s).round() as usize).max(1);

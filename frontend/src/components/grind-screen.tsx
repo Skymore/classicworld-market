@@ -12,6 +12,7 @@ import { GrindWidget, openWidget } from "./grind-widget";
 import { useAccountGrindSettings } from "../lib/grind-settings";
 import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, summary, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
 import type { Live, LootRow, RunSummary } from "../../desktop/grind";
+import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
 import "./grind-screen.css";
 
 /** The open run is pushed (or priced) this often (the live view refreshes every 10 s). */
@@ -39,6 +40,30 @@ let csrf = "";
 let signedIn = false;
 let queries: QueryClient | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
+/** The account's 「BUFF 提前提醒」 seconds and sound switch, as the page last rendered them. */
+let warnSeconds = 3, buffSound = true;
+let board = new BuffBoard(() => warnSeconds);
+
+/** A buff about to end: a two-note chime and "BUFF 快结束了" in the page's voice. */
+function warnBuff(lang: string) {
+  if (!buffSound) return;
+  try {
+    const audio = new AudioContext(), gain = audio.createGain();
+    gain.gain.value = 0.08; gain.connect(audio.destination);
+    [880, 660].forEach((hz, i) => {
+      const tone = audio.createOscillator(); tone.type = "triangle"; tone.frequency.value = hz; tone.connect(gain);
+      tone.start(audio.currentTime + i * 0.16); tone.stop(audio.currentTime + i * 0.16 + 0.14);
+    });
+    setTimeout(() => audio.close(), 700);
+  } catch { /* no audio device */ }
+  const speech = window.speechSynthesis;
+  if (!speech) return;
+  const zh = lang !== "en";
+  const say = new SpeechSynthesisUtterance(zh ? "BUFF 快结束了" : "Buff ending");
+  say.lang = zh ? "zh-CN" : "en-US";
+  setTimeout(() => speech.speak(say), 350);
+}
+let voiceLang = "zh";
 const listeners = new Set<() => void>();
 
 function set(next: Partial<State>) {
@@ -132,6 +157,7 @@ async function start() {
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
+      board.push(step.buffs, now);
       set({ readable: !!step.reading, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
@@ -145,6 +171,8 @@ async function start() {
     return;
   }
   capture = next;
+  board = new BuffBoard(() => warnSeconds);
+  board.onWarn = () => warnBuff(voiceLang);
   run = startRun(Date.now() / 1000);
   priced = null;
   timer = setInterval(() => {
@@ -212,6 +240,22 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
 
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
+/** The buffs on now: picture, a bar of the cast left, the time left; red under the warning line. */
+export function BuffStrip({ buffs, big = false }: { buffs: BuffView[]; big?: boolean }) {
+  if (!buffs.length) return null;
+  return (
+    <span className={"grind-buffs" + (big ? " big" : "")} data-screen-buffs>
+      {buffs.map((b) => (
+        <span key={b.id} className={"grind-buff" + (b.warn ? " warn" : "")} title={b.share != null ? `${Math.round(b.share * 100)}%` : undefined}>
+          {b.icon ? <img src={b.icon} alt="" /> : <i />}
+          <span className="bar"><i style={{ width: `${Math.round((b.share ?? 1) * 100)}%` }} /></span>
+          <small>{buffClock(b.left)}{big && b.share != null && <> · {Math.round(b.share * 100)}%</>}</small>
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /** Three short steps, shown once and again from 「怎么用」. */
 function Guide({ close }: { close(): void }) {
   const words = useWords();
@@ -239,6 +283,9 @@ function Guide({ close }: { close(): void }) {
 export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string; signedIn: boolean }) {
   const words = useWords(), { language } = usePreferences(), en = language === "en";
   const [settings] = useAccountGrindSettings();
+  warnSeconds = Math.max(1, settings.buff_warn_seconds ?? 3);
+  buffSound = settings.buff_sound !== false;
+  voiceLang = en ? "en" : "zh";
   queries = useQueryClient();
   csrf = token;
   signedIn = account;
@@ -273,6 +320,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           <span><small>{words("时长", "Length")}</small> {span(live.active_seconds, en)}</span>
           {live.mesos > 0 && <span><small>{words("金币", "Mesos")}</small> +{big(live.mesos, en)}</span>}
           {live.vitals && <span><small>HP</small> {live.vitals.hp}/{live.vitals.max_hp}</span>}
+          <BuffStrip buffs={board.list()} />
         </span>
       )}
       <span className="actions">
@@ -300,7 +348,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
       {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
-      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} command={(action) => (action === "end" ? void stop() : toggle())} />}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void stop() : toggle())} />}
     </div>
   );
 }
