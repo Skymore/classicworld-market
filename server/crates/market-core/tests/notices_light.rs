@@ -1,0 +1,37 @@
+//! System messages over a light map (Rocky Road III: stone and sky about as bright as the
+//! text), shared at 1x. The box is stored in colour (290x190 from game (1076, 466)) and pasted
+//! into a dark frame: over such a map only the text's drop shadow tells it apart.
+
+use market_core::reader::notices::read_notices;
+use market_core::reader::status::Label;
+use market_core::reader::RgbaBuf;
+
+fn frame(file: &str) -> RgbaBuf {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/status");
+    let rgb = std::fs::read(dir.join(file)).unwrap();
+    let (w, h) = (290, 190);
+    let mut img = RgbaBuf::filled(1366, 768, [8, 8, 8]);
+    for y in 0..h {
+        for x in 0..w {
+            let p = &rgb[(y * w + x) * 3..];
+            img.set(1076 + x, 466 + y, [p[0], p[1], p[2]]);
+        }
+    }
+    img
+}
+
+const LABEL: Label = Label { x: 722, y: 736, scale: 1.0, score: 1.0 };
+
+fn lines(file: &str) -> Vec<String> {
+    read_notices(&frame(file).view(), LABEL).into_iter().map(|n| n.text).collect()
+}
+
+#[test]
+fn reads_new_lines_over_stone() {
+    assert_eq!(lines("notices-light-398.rgb"), ["You have gained mesos (+55)", "Pie Flour x1 earned. (Etc)"]);
+}
+
+#[test]
+fn reads_new_lines_over_sandstone() {
+    assert_eq!(lines("notices-light-724.rgb")[..2], ["You have gained mesos (+55)", "Pie Flour x1 earned. (Etc)"]);
+}

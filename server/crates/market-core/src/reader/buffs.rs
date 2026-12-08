@@ -110,13 +110,14 @@ fn tray(frame: &Rgba, label: Label) -> Option<Tray> {
 /// just inside (the picture seldom reaches the corners; the game's stone walls have no such
 /// corners). A smoothed (stretched) picture blurs them, so a few may miss.
 fn present(t: &Tray, x0: usize, y0: usize, exact: bool) -> bool {
-    let e = SIZE - 1;
-    const DARK: [(usize, usize); 12] = [(0, 0), (1, 0), (0, 1), (28, 0), (29, 0), (29, 1), (0, 28), (0, 29), (1, 29), (29, 28), (28, 29), (29, 29)];
-    let lit = [(1, 1), (e - 1, 1), (1, e - 1), (e - 1, e - 1)];
+    // The border's own pixels where it rounds off (the very corners outside it show the map,
+    // light on a sky), and the icon just inside them.
+    const DARK: [(usize, usize); 10] = [(1, 0), (0, 1), (28, 0), (29, 1), (0, 28), (1, 29), (2, 30), (29, 28), (28, 29), (27, 30)];
+    const LIT: [(usize, usize); 4] = [(1, 1), (28, 1), (1, 28), (28, 28)];
     let (dark_max, lit_min) = if exact { (60.0, 60.0) } else { (100.0, 50.0) };
     let hits = DARK.iter().filter(|&&(x, y)| t.bright(x0 + x, y0 + y) < dark_max).count()
-        + lit.iter().filter(|&&(x, y)| t.bright(x0 + x, y0 + y) > lit_min).count();
-    hits >= if exact { 14 } else { 12 }
+        + LIT.iter().filter(|&&(x, y)| t.bright(x0 + x, y0 + y) > lit_min).count();
+    hits >= if exact { 13 } else { 11 }
 }
 
 /// The digits' pure yellow (blue near 0); some icons are drawn in a duller yellow (blue 80+).

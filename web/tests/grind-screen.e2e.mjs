@@ -141,6 +141,7 @@ try {
   // Under 我的记录 the open run is a live card; on 蕉记 the panel above already shows it.
   await page.clock.runFor(10_000);
   assert.equal(await page.locator('.grind-live-card').count(), 0, 'not shown twice while recording');
+  await page.locator('.grind-live-view').waitFor();  // the only open run: its live page is the default
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-on.png') });
   assert.match(await panel.innerText(), /第2军营/, "the site's map");
   await page.getByRole('button', { name: '我的记录' }).click();
@@ -167,13 +168,20 @@ try {
   await page.clock.runFor(500);
   assert.doesNotMatch(await stats.innerText(), /已暂停/);
 
-  await page.locator('[data-screen-stop]').click();
-  await page.locator('[data-screen-start]').waitFor();
-  assert.ok(popup.isClosed(), 'stopping closes the widget');
-  assert.equal(saved.length, 1, 'stopping saves the run');
+  // 结束 saves this run and starts the next one; the share and the widget stay open.
+  await popup.locator('[data-press="end"]').click();
+  await popup.locator('[data-press="end"]').click();
+  for (let i = 0; i < 20 && !saved.length; i++) await page.waitForTimeout(100);
+  assert.equal(saved.length, 1, 'ending saves the run');
   assert.equal(saved[0].status, 'ended');
   assert.ok(saved[0].active_seconds >= 60, String(saved[0].active_seconds));
   assert.equal(saved[0].exp, pushed.exp);
+  assert.ok(!popup.isClosed(), 'ending keeps the widget');
+  assert.equal(await page.locator('[data-screen-start]').count(), 0, 'ending keeps sharing');
+  await page.locator('[data-screen-stop]').click();
+  await page.locator('[data-screen-start]').waitFor();
+  assert.ok(!popup.isClosed(), 'stopping the share keeps the widget');
+  assert.equal(saved.length, 1, 'the next run, too short, is not kept');
   assert.equal(live.length, 0);
 
   // The live page (the client's live view) and the run page draw a run with EXP only.

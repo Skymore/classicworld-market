@@ -95,12 +95,17 @@ async function push(current: ScreenSummary) {
 
 const leave = (e: BeforeUnloadEvent) => { e.preventDefault(); };
 
-function closeWidget() {
-  const win = state.widget;
-  if (win && !win.closed) win.close();
-  set({ widget: null });
+/** 结束: this run is saved and the next one starts at once; the share and the widget stay open. */
+async function end() {
+  const current = run;
+  if (!current) return;
+  run = startRun(Date.now() / 1000);
+  priced = null;
+  set({ tick: state.tick + 1 });
+  await save(current);
 }
 
+/** 停止共享 (or the browser's own stop): the share closes and the open run is saved. The widget stays. */
 async function stop() {
   const current = run;
   capture?.stop();
@@ -109,9 +114,11 @@ async function stop() {
   if (timer) clearInterval(timer);
   timer = null;
   removeEventListener("beforeunload", leave);
-  closeWidget();
   set({ on: false, readable: null });
-  if (!current) return;
+  if (current) await save(current);
+}
+
+async function save(current: ScreenRun) {
   const now = Date.now() / 1000;
   const done = summary(endRun(current, now), now);
   const keep = done.active_seconds >= MIN_SECONDS && current.level != null;
@@ -129,7 +136,6 @@ async function stop() {
   } catch {
     set({ error_kind: "save" });
   } finally {
-    priced = null;
     set({ busy: false });
   }
 }
@@ -333,7 +339,8 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           <>
             <button className="btn" onClick={() => void widget()} data-screen-widget>{words("小组件", "Widget")}</button>
             <button className="btn" onClick={toggle} data-screen-pause>{held ? words("继续", "Resume") : words("暂停", "Pause")}</button>
-            <button className="btn" onClick={() => void stop()} data-screen-stop>{words("结束", "Stop")}</button>
+            <button className="btn" onClick={() => void end()} data-screen-end>{words("结束本场", "End run")}</button>
+            <button className="btn" onClick={() => void stop()} data-screen-stop>{words("停止共享", "Stop sharing")}</button>
           </>
         ) : (
           <>
@@ -343,7 +350,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
         )}
       </span>
       {guide && !s.on && <Guide close={closeGuide} />}
-      {done && !s.on && (
+      {done && (
         <p className="grind-screen-done" data-screen-done>
           <span>{words("这一场", "This run")} {span(done.active_seconds ?? 0, en)} · {words("经验", "EXP")} {big(done.exp_per_hour ?? null, en)}/{words("时", "h")} · {words("净收益", "Net")} {signed(done.net ?? null, en)}</span>
           {!account && <SiteLink className="btn primary" href="/account">{words("登录保存这一场", "Sign in to keep it")}</SiteLink>}
@@ -353,7 +360,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
       {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
-      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void stop() : toggle())} />}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void end() : toggle())} />}
     </div>
   );
 }

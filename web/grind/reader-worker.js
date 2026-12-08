@@ -5,7 +5,7 @@
 //        `every` ms: no page timer, so a page in the background is not slowed down)
 //      {type: "reset"}
 // Out: {type: "ready"} | {type: "step", step, ms, buffer} | {type: "error", message, buffer?}
-const READER_VERSION = '20261207-buffs-1';
+const READER_VERSION = '20261208-light-1';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))

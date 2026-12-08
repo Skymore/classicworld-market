@@ -101,6 +101,13 @@ fn sample(g: &Gray, x: f64, y: f64) -> f32 {
 
 /// The messages' box on game pixels (brightest channel, so yellow and grey text count).
 pub fn game_pixels(frame: &Rgba, label: Label) -> Option<Gray> {
+    box_pixels(frame, label, false)
+}
+
+/// With `shadowed`, only pixels with the text's drop shadow: the messages are drawn with a dark
+/// pixel to the lower right (1 game px), so along that diagonal a text pixel runs into
+/// something much darker within a few steps; light stone or sky as bright as the text does not.
+fn box_pixels(frame: &Rgba, label: Label, shadowed: bool) -> Option<Gray> {
     let s = label.scale;
     let sx0 = label.x as f64 + DX0 * s;
     let sy0 = label.y as f64 + DY0 * s;
@@ -112,13 +119,52 @@ pub fn game_pixels(frame: &Rgba, label: Label) -> Option<Gray> {
         return None;
     }
     let mut d = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
+    // Pixels of a new message's colour (old lines fade into the map).
+    let mut tinted = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
     for y in by0..by1 {
         for x in bx0..bx1 {
             let (r, g, b) = frame.rgb(x, y);
             d.push(r.max(g).max(b) as f32);
+            let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+            tinted.push(lo >= TEXT_MIN && hi - lo <= TEXT_SPREAD);
         }
     }
-    let screen = Gray::new(bx1 - bx0, by1 - by0, d);
+    let mut screen = Gray::new(bx1 - bx0, by1 - by0, d);
+    if shadowed {
+        let step = s.round().max(1.0) as usize;
+        // A stroke's pixels are about one brightness (a fading or smoothed one takes some of the
+        // map); what this lets in from a white map is only allowed, never certain.
+        let even = 16.0;
+        let (sw, sh) = (screen.w, screen.h);
+        // Along the diagonal through the stroke (as bright as this pixel; "X" runs that way for
+        // 9 px), then the shadow:
+        // text less shadow is 224 times the line's opacity whatever the map behind.
+        // CERTAIN when the shadow is the very next pixel (then this is the text, whatever the map:
+        // the shadow is the text moved one step); ALLOWED further along (inside a "\" stroke, or
+        // a map as white as the text running into it).
+        let shadow = |x: usize, y: usize| -> f32 {
+            if !tinted[y * sw + x] {
+                return 0.0;
+            }
+            let v = screen.at(x, y);
+            for k in 1..=12 {
+                let (xx, yy) = (x + k * step, y + k * step);
+                if xx >= sw || yy >= sh {
+                    return 0.0;
+                }
+                let u = screen.at(xx, yy);
+                if v - u > SHADOW_STEP {
+                    return if k == 1 { CERTAIN } else { ALLOWED };
+                }
+                if (u - v).abs() > even {
+                    return 0.0;
+                }
+            }
+            0.0
+        };
+        let d = (0..sh).flat_map(|y| (0..sw).map(move |x| (x, y))).map(|(x, y)| shadow(x, y)).collect();
+        screen = Gray::new(sw, sh, d);
+    }
     if (s - 1.0).abs() < 1e-9 {
         let (ox, oy) = (sx0 as usize - bx0, sy0 as usize - by0);
         let gw = w.min(screen.w - ox);
@@ -269,11 +315,55 @@ pub fn tidy(text: &str) -> String {
     out
 }
 
+const TABS: [&str; 5] = ["Etc", "Use", "Setup", "Equip", "Cash"];
+
+/// A pickup line's fixed end put right: over a map as white as the text "rn" can read as "m"
+/// and "t" as "i:" ("x1 eamed. (Ei:c)"); the end is always " earned. (<tab>)".
+pub fn snap_item(text: &str) -> String {
+    let Some(open) = text.rfind(" (") else { return text.to_string() };
+    let (head, tail) = text.split_at(open);
+    let Some(tab) = tail.strip_prefix(" (").and_then(|t| t.strip_suffix(')')) else { return text.to_string() };
+    let Some(word) = head.rfind(' ') else { return text.to_string() };
+    let (name, verb) = head.split_at(word);
+    if !name.rsplit_once(" x").is_some_and(|(_, q)| !q.is_empty() && q.chars().all(|c| c.is_ascii_digit())) || distance(verb, " earned.") > 3 {
+        return text.to_string();
+    }
+    let Some(tab) = TABS.iter().filter(|t| distance(tab, t) <= 2).min_by_key(|t| distance(tab, t)) else { return text.to_string() };
+    format!("{name} earned. ({tab})")
+}
+
 /// The message lines in the box, newest (bottom) first; a line that shows but does not read is "?".
+/// Read twice: as text brighter than a dark map, and as pixels with the text's drop shadow only
+/// (over a light map, sky or stone, the first takes the scene for text); more letters wins.
 pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
-    let Some(g) = game_pixels(frame, label) else {
+    let (Some(g), Some(shadowed)) = (game_pixels(frame, label), box_pixels(frame, label, true)) else {
         return Vec::new();
     };
+    // Letters read, less three for each that did not.
+    let letters = |lines: &[Notice]| -> i64 {
+        lines.iter().flat_map(|n| n.text.chars()).map(|c| match c { '?' => -3, ' ' => 0, _ => 1 }).sum()
+    };
+    let dark = read_lines(&g, label, 0.0, false);
+    let light = read_lines(&shadowed, label, LIGHT_FLOOR, std::env::var("FUZZY").is_ok());
+    if letters(&light) > letters(&dark) { light } else { dark }
+}
+
+/// A new message is white, nearly opaque: its pixels are light and grey whatever the map.
+const TEXT_MIN: u8 = 200;
+const TEXT_SPREAD: u8 = 20;
+
+/// The shadow pass's marks: text for sure, and maybe text.
+const CERTAIN: f32 = 255.0;
+const ALLOWED: f32 = 128.0;
+
+/// How much darker the shadow is than the text, at the least (a faded line's is less).
+const SHADOW_STEP: f32 = 90.0;
+
+/// The ink floor over a light map: new messages are drawn about 230 bright, light stone and
+/// sky are often over 120.
+const LIGHT_FLOOR: f32 = 1.0;
+
+fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
     let f = font();
     let (above, below) = (f.above as i64, f.below as i64);
     let (w, h) = (g.w as i64, g.h as i64);
@@ -282,7 +372,7 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     // leftwards while the gaps stay word-sized (the game scene further left is not text); "x1  earned"
     // has two spaces after the 1.
     let span = |base: i64| -> Option<(i64, f32)> {
-        let lit = |x: i64| (base - above..=base + below).any(|y| at(x, y) > 120.0);
+        let lit = |x: i64| (base - above..=base + below).any(|y| at(x, y) > floor.max(120.0));
         let right = (0..w).rev().find(|&x| lit(x))?;
         // Messages end at the game's right edge: something lit only further left is the scene.
         if right < w - 24 {
@@ -307,16 +397,22 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
             .fold(0f32, f32::max);
         Some((left, peak))
     };
-    let exact = (label.scale - 1.0).abs() < 1e-9;
+    let exact = (label.scale - 1.0).abs() < 1e-9 && !fuzzy;
     let read = |base: i64| -> Option<Notice> {
         let (left, peak) = span(base)?;
         // This line's text is more than half as bright as its brightest pixel (old lines fade);
         // a smoothed picture's strokes are dimmer.
-        let cut = (peak * if exact { 0.55 } else { 0.42 }).max(60.0);
+        let cut = (peak * if exact { 0.55 } else { 0.42 }).max(60.0).max(floor);
         let ink = |x: i64, y: i64| x >= left && at(x, y) > cut;
+        if exact && floor > 0.0 {
+            let certain = |x: i64, y: i64| x >= left && at(x, y) > (CERTAIN + ALLOWED) / 2.0;
+            let allowed = |x: i64, y: i64| x >= left && at(x, y) > ALLOWED / 2.0;
+            let line = wild_line(f, &certain, &allowed, left, w, base)?;
+            return Some(Notice { text: snap_item(&fix_il(&line.0)), unknown: line.1 });
+        }
         if exact {
             let line = exact_line(f, &ink, left, w, base)?;
-            return Some(Notice { text: fix_il(&line.text), unknown: line.unknown });
+            return Some(Notice { text: snap_item(&fix_il(&line.text)), unknown: line.unknown });
         }
         let text = tidy(&fuzzy_line(f, &ink, left, w, base)?);
         // Only lines that mean something are trusted from a fuzzy read.
@@ -325,7 +421,7 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     // Baselines: the bottom row of most letters, so a row with many bright pixels over a much
     // darker one (descenders are few). Every candidate is read; lines are then picked from the
     // bottom up at least 12 rows apart.
-    let lit_row = |y: i64| (0..w).filter(|&x| at(x, y) > 110.0).count();
+    let lit_row = |y: i64| (0..w).filter(|&x| at(x, y) > floor.max(110.0)).count();
     let profile: Vec<usize> = (0..h).map(lit_row).collect();
     let mut read_at: Vec<(i64, Notice)> = Vec::new();
     for base in (above..h - below).rev() {
@@ -361,6 +457,114 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
         lines.pop();
     }
     lines
+}
+
+/// One line from the shadow pass: glyph runs split at columns with no certain pixel (a run
+/// broken by one such column inside a glyph, "X" at its crossing, is joined back), each run
+/// spelled by glyphs covering every certain pixel and only allowed ones; touching glyphs and
+/// gaps of up to 2 columns inside a run are tried. Text and runs that did not spell.
+fn wild_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, x0: i64, x1: i64, base: i64) -> Option<(String, usize)> {
+    let top = base - f.above as i64;
+    let band = f.band() as i64;
+    let sure = |x: i64| (top..top + band).any(|y| certain(x, y));
+    let maybe = |x: i64| (top..top + band).any(|y| allowed(x, y));
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    let mut x = x0;
+    while x < x1 {
+        if !sure(x) {
+            x += 1;
+            continue;
+        }
+        let a = x;
+        while x < x1 && (sure(x) || (maybe(x) && x + 1 < x1 && sure(x + 1))) {
+            x += 1;
+        }
+        runs.push((a, x));
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    // A glyph's edge column may hold only allowed pixels ("t"'s bar runs into its stem).
+    for i in 0..runs.len() {
+        let floor = if i == 0 { x0 } else { runs[i - 1].1 };
+        let ceil = runs.get(i + 1).map_or(x1, |r| r.0);
+        let (mut a, mut b) = runs[i];
+        for _ in 0..2 {
+            if a - 1 >= floor && maybe(a - 1) { a -= 1; }
+            if b < ceil && maybe(b) { b += 1; }
+        }
+        runs[i] = (a, b);
+    }
+    let mut text = String::new();
+    let mut unknown = 0;
+    let mut last: Option<(i64, String)> = None;
+    for (a, b) in runs {
+        let (ch, sa, sb) = wild_split(f, certain, allowed, a, b, top).unwrap_or_else(|| {
+            unknown += 1;
+            ("?".to_string(), a, b)
+        });
+        // Spaces by the glyphs' own columns (the allowed edges may be the map).
+        if let Some((end, prev)) = &last {
+            if sa - end >= if prev.ends_with('1') { 6 } else { 3 } {
+                text.push(' ');
+            }
+        }
+        text.push_str(&ch);
+        last = Some((sb, ch));
+    }
+    Some((text, unknown))
+}
+
+/// Each glyph costs this much more: "t" is one glyph, not "i" and ":" around its bar.
+const WILD_GLYPH: usize = 3;
+
+/// Glyphs spelling columns a..b, cheapest first: a glyph covers the certain pixels in its
+/// columns and only allowed ones, at least half of its own certain; each of its pixels that is
+/// only allowed costs one (the map as white as the text fills gaps), a blank column (no certain
+/// pixel) between or around glyphs costs one too.
+/// The text and the first and last columns its glyphs cover.
+fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, a: i64, b: i64, top: i64) -> Option<(String, i64, i64)> {
+    let n = (b - a) as usize;
+    let blank = |x: i64| (0..f.band() as i64).all(|r| !certain(x, top + r));
+    type Best = Option<(usize, String, Option<(i64, i64)>)>;
+    let mut best: Vec<Best> = vec![None; n + 1];
+    best[0] = Some((0, String::new(), None));
+    for i in 0..n {
+        let Some((cost, text, span)) = best[i].clone() else { continue };
+        let x = a + i as i64;
+        let mut offer = |j: usize, c: usize, t: String, sp: Option<(i64, i64)>| {
+            if best[j].as_ref().is_none_or(|(bc, _, _)| c < *bc) {
+                best[j] = Some((c, t, sp));
+            }
+        };
+        if blank(x) {
+            offer(i + 1, cost + 1, text.clone(), span);
+        }
+        for (ch, g) in &f.glyphs {
+            let gw = g[0].len();
+            if i + gw > n {
+                continue;
+            }
+            let (mut sure, mut maybe, mut ok) = (0usize, 0usize, true);
+            'rows: for (r, row) in g.iter().enumerate() {
+                for (c, on) in row.bytes().enumerate() {
+                    let (px, py) = (x + c as i64, top + r as i64);
+                    let is_sure = certain(px, py);
+                    if on == b'#' {
+                        if is_sure { sure += 1 } else if allowed(px, py) { maybe += 1 } else { ok = false; break 'rows; }
+                    } else if is_sure {
+                        ok = false;
+                        break 'rows;
+                    }
+                }
+            }
+            if ok && sure >= maybe {
+                let sp = Some((span.map_or(x, |s| s.0), x + gw as i64));
+                offer(i + gw, cost + maybe + WILD_GLYPH, format!("{text}{ch}"), sp);
+            }
+        }
+    }
+    best[n].take().and_then(|(_, t, sp)| sp.map(|(s, e)| (t, s, e)))
 }
 
 /// Enough of a partly hidden line read to tell it apart from others.
@@ -599,6 +803,14 @@ mod tests {
 
     fn notes(lines: &[&str]) -> Vec<Notice> {
         lines.iter().map(|t| Notice { text: t.to_string(), unknown: t.matches('?').count() }).collect()
+    }
+
+    #[test]
+    fn a_pickup_lines_end_is_snapped() {
+        assert_eq!(snap_item("Ligator Skin x1 eamed. (Ei:c)"), "Ligator Skin x1 earned. (Etc)");
+        assert_eq!(snap_item("Red Potion x12 earned. (Use)"), "Red Potion x12 earned. (Use)");
+        assert_eq!(snap_item("You have gained mesos (+55)"), "You have gained mesos (+55)");
+        assert_eq!(snap_item("Snail Shell x1 eamed, (Etc)"), "Snail Shell x1 earned. (Etc)");
     }
 
     #[test]

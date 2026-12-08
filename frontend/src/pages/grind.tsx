@@ -175,9 +175,17 @@ function LiveRun({ id }: { id: string }) {
   const account = useAccount();
   const query = useLive(!!account.data?.signed_in);
   const run = query.data?.runs.find((r) => r.id === id);
-  const [link, setLink] = useState<string | null>(null), [failed, setFailed] = useState(false);
   if (account.isLoading || query.isLoading) return <Loading />;
   if (!run) return <LiveEnded />;
+  return <section className="grind-page-run"><LiveRunView run={run} back /></section>;
+}
+
+/** An open run of the account with its share button: its own page, or the 蕉记 tab when it is the only one. */
+function LiveRunView({ run, back = false }: { run: OpenRun; back?: boolean }) {
+  const words = useWords();
+  const account = useAccount();
+  const id = run.id;
+  const [link, setLink] = useState<string | null>(null), [failed, setFailed] = useState(false);
   const share = async () => {
     setFailed(false);
     try {
@@ -190,9 +198,9 @@ function LiveRun({ id }: { id: string }) {
     } catch { setFailed(true); }
   };
   return (
-    <section className="grind-page-run">
+    <>
       <div className="grind-live-head">
-        <SiteLink className="grind-back" href="/grind">‹ {words("我的记录", "My runs")}</SiteLink>
+        {back && <SiteLink className="grind-back" href="/grind?tab=runs">‹ {words("我的记录", "My runs")}</SiteLink>}
         <LiveBadge run={run} /><Ago at={run.live_at} />
         <button className="btn primary" onClick={share}>{words("分享实时链接", "Share live link")}</button>
       </div>
@@ -200,7 +208,7 @@ function LiveRun({ id }: { id: string }) {
         <input className="grind-share-url" readOnly value={link} onFocus={(e) => e.currentTarget.select()} /></p>}
       {failed && <p className="grind-live-link">{words("没能生成链接，这一场可能刚结束。", "Couldn't make a link; the run may have just ended.")}</p>}
       <LiveBoard run={run} liveAt={run.live_at} own />
-    </section>
+    </>
   );
 }
 
@@ -258,17 +266,20 @@ function MyRuns() {
   );
 }
 
-/** The default tab: read the shared game window here, the account's open runs under it. */
+/** The default tab: read the shared game window here; under it the account's open run as its
+ * live page when there is just one (from this page or a client), else the open runs as cards. */
 function Record() {
   const account = useAccount();
   const signedIn = !!account.data?.signed_in;
   const live = useLive(signedIn);
   const recording = useScreenRecording();
+  const open = live.data?.runs || [];
   if (account.isLoading) return <Loading />;
   return (
     <>
     <ScreenTracker csrf={account.data?.csrf || ""} signedIn={signedIn} />
-    {signedIn ? <LiveStrip runs={(live.data?.runs || []).filter((run) => !(recording && screenRun(run)))} /> : <Intro />}
+    {!signedIn ? <Intro /> : open.length === 1 ? <div className="grind-page-run grind-record-live"><LiveRunView run={open[0]} /></div>
+      : <LiveStrip runs={open.filter((run) => !(recording && screenRun(run)))} />}
     </>
   );
 }

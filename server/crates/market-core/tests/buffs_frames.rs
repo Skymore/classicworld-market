@@ -1,5 +1,6 @@
 //! The buff tray on a real 1366x768 frame (2026-12-07 recording): minutes at the icons' bottom
-//! left, seconds in yellow under a minute, the light stone wall behind the tray not an icon;
+//! left, seconds in yellow under a minute, the light stone wall behind the tray not an icon,
+//! icons over a light sky (Rocky Road III) found by their border, not the map around it;
 //! and a buff keeps its id as the tray reorders.
 
 use market_core::reader::buffs::{read_buffs, BuffTracker};
