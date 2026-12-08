@@ -407,6 +407,10 @@ fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
         if exact && floor > 0.0 {
             let certain = |x: i64, y: i64| x >= left && at(x, y) > (CERTAIN + ALLOWED) / 2.0;
             let allowed = |x: i64, y: i64| x >= left && at(x, y) > ALLOWED / 2.0;
+            // A mesos or EXP line read whole against its known form first.
+            if let Some(text) = known_line(f, &certain, base) {
+                return Some(Notice { text, unknown: 0 });
+            }
             let line = wild_line(f, &certain, &allowed, left, w, base)?;
             return Some(Notice { text: snap_item(&fix_il(&line.0)), unknown: line.1 });
         }
@@ -458,6 +462,172 @@ fn read_lines(g: &Gray, label: Label, floor: f32, fuzzy: bool) -> Vec<Notice> {
     }
     lines
 }
+
+/// The last column of a message's text in the box: every line ends at the game's right edge
+/// less 8 (")" of a mesos or EXP line, measured on 322 lines of a 1x recording).
+const LINE_END: i64 = 274;
+
+/// The game's spacing: blank columns between two glyphs are 2 plus the left glyph's right
+/// bearing plus the right glyph's left one; a space is 5 instead of 2. Fitted with no error
+/// to 798 gaps of a 1x recording; glyphs not in it are taken as 0.
+fn bearings(c: char) -> (i64, i64) {
+    match c {
+        '(' => (0, -1),
+        ')' | '+' => (-1, 0),
+        '1' => (0, 2),
+        'A' | 'R' | 'T' | 'X' | 'Y' | 'f' | 'v' => (-1, -1),
+        'E' | 'r' => (0, -1),
+        _ => (0, 0),
+    }
+}
+
+/// Glyphs of `text` laid out as the game draws them: (glyph, left column), the last glyph's
+/// last column at `end`.
+fn layout<'a>(f: &'a Font, text: &str, end: i64) -> Option<Vec<(&'a [String], i64)>> {
+    let mut out: Vec<(&[String], i64)> = Vec::new();
+    let (mut x, mut prev, mut space) = (0i64, None::<char>, false);
+    for c in text.chars() {
+        if c == ' ' {
+            space = true;
+            continue;
+        }
+        let rows = f.glyphs.iter().find(|(g, _)| g.chars().eq(std::iter::once(c)))?.1.as_slice();
+        if let Some(p) = prev {
+            x += bearings(p).1 + bearings(c).0 + if space { 5 } else { 2 };
+        }
+        out.push((rows, x));
+        x += rows[0].len() as i64;
+        prev = Some(c);
+        space = false;
+    }
+    let shift = end - (x - 1);
+    Some(out.into_iter().map(|(g, gx)| (g, gx + shift)).collect())
+}
+
+/// How far a glyph at column `x` is from the certain pixels: each certain pixel in its columns
+/// it does not draw, and each of its pixels that casts the shadow (nothing of its own to the
+/// lower right) and is not certain. With the number of casting pixels.
+fn glyph_cost(g: &[String], x: i64, top: i64, certain: &dyn Fn(i64, i64) -> bool) -> (usize, usize) {
+    let on = |c: i64, r: i64| r >= 0 && c >= 0 && (r as usize) < g.len() && (c as usize) < g[0].len() && g[r as usize].as_bytes()[c as usize] == b'#';
+    let (mut cost, mut casts) = (0, 0);
+    for r in 0..g.len() as i64 {
+        for c in 0..g[0].len() as i64 {
+            let sure = certain(x + c, top + r);
+            if on(c, r) {
+                if !on(c + 1, r + 1) {
+                    casts += 1;
+                    cost += usize::from(!sure);
+                }
+            } else if sure {
+                cost += 1;
+            }
+        }
+    }
+    (cost, casts)
+}
+
+const KNOWN: [&str; 3] = ["You have gained mesos", "You received EXP", "Bonus EXP for PARTY"];
+
+/// Cost of `glyphs` (from `layout`) against the certain pixels, and their casting pixels.
+fn cost_of(glyphs: &[(&[String], i64)], top: i64, certain: &dyn Fn(i64, i64) -> bool) -> (usize, usize) {
+    glyphs.iter().map(|(g, x)| glyph_cost(g, *x, top, certain)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// A mesos or EXP line read as its known form: "(+", 1-9 digits and ")" from the right edge (a
+/// digit takes 7 columns whatever it is, each the digit that fits best), then the prefix's words
+/// right to left, a space being 4 to 6 columns (it varies by a column on screen). Over a map as
+/// white as the text only the pixels right above the shadow are sure, too few to spell glyphs
+/// freely but plenty to tell which of a few forms it is.
+fn known_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, base: i64) -> Option<String> {
+    let top = base - f.above as i64;
+    let digits: Vec<(char, &[String])> =
+        f.glyphs.iter().filter_map(|(g, rows)| g.chars().next().filter(|c| c.is_ascii_digit() && g.len() == 1).map(|c| (c, rows.as_slice()))).collect();
+    let sure_in = |a: i64, b: i64| (a..b).map(|x| (top..top + f.band() as i64).filter(|&y| certain(x, y)).count()).sum::<usize>();
+    let mut best: Option<(f64, String)> = None;
+    let mut second = f64::MAX;
+    for end in [LINE_END - 1, LINE_END] {
+        for n in 1..=9usize {
+            // "(+" digits ")"
+            let tail = layout(f, &format!("(+{})", "0".repeat(n)), end)?;
+            let (mut cost, mut casts) = cost_of(&[tail[0], tail[1], tail[n + 2]], top, certain);
+            let mut number = String::new();
+            let mut clear = true;
+            for (_, x) in &tail[2..n + 2] {
+                let mut fits: Vec<(usize, usize, char)> = digits.iter().map(|(d, rows)| {
+                    let (c, k) = glyph_cost(rows, *x, top, certain);
+                    (c, k, *d)
+                }).collect();
+                fits.sort();
+                let (c, k, d) = fits[0];
+                // A digit only when no other digit fits nearly as well (half hidden, it is not read).
+                clear &= fits.get(1).is_none_or(|f| f.0 >= c + DIGIT_MARGIN);
+                cost += c;
+                casts += k;
+                number.push(d);
+            }
+            // Blank columns inside the tail hold nothing sure.
+            for w in tail.windows(2) {
+                cost += sure_in(w[0].1 + w[0].0[0].len() as i64, w[1].1);
+            }
+            for prefix in KNOWN {
+                let (mut pc, mut pk) = (cost, casts);
+                let mut right = tail[0].1; // first column of "("
+                let mut prev = '(';
+                let mut ok = true;
+                for word in prefix.split(' ').rev() {
+                    let last = word.chars().last().unwrap_or(' ');
+                    let mut pick: Option<(usize, usize, i64)> = None;
+                    for space in 4..=6 {
+                        let end = right - space - bearings(last).1 - bearings(prev).0 - 1;
+                        let Some(g) = layout(f, word, end) else { ok = false; break };
+                        let (mut c, k) = cost_of(&g, top, certain);
+                        for w in g.windows(2) {
+                            c += sure_in(w[0].1 + w[0].0[0].len() as i64, w[1].1);
+                        }
+                        c += sure_in(end + 1, right);
+                        if pick.is_none_or(|p| c < p.0) {
+                            pick = Some((c, k, g[0].1));
+                        }
+                    }
+                    let Some((c, k, start)) = pick else { ok = false; break };
+                    pc += c;
+                    pk += k;
+                    right = start;
+                    prev = word.chars().next().unwrap_or(' ');
+                }
+                if !ok || right < 6 {
+                    continue;
+                }
+                // Nothing sure just left of the line.
+                pc += sure_in(right - 6, right);
+                let score = pc as f64 / pk.max(1) as f64;
+                let text = if clear { format!("{prefix} (+{number})") } else { format!("{prefix} (+?)") };
+                if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                    if let Some((b, t)) = &best {
+                        if *t != text {
+                            second = second.min(*b);
+                        }
+                    }
+                    best = Some((score, text));
+                } else if best.as_ref().is_some_and(|(_, t)| *t != text) {
+                    second = second.min(score);
+                }
+            }
+        }
+    }
+    let (score, text) = best?;
+    if std::env::var("KNOWN_DEBUG").is_ok() {
+        eprintln!("known {base} {score:.3} {second:.3} {text}");
+    }
+    (score <= KNOWN_MAX && second - score >= KNOWN_MARGIN && !text.contains('?')).then_some(text)
+}
+
+/// A known form is taken when at most this share of its shadow-casting pixels is off, and the
+/// next best form (another prefix or digit count) is clearly worse.
+const KNOWN_MAX: f64 = 0.4;
+/// Pixels by which a digit must fit better than any other digit.
+const DIGIT_MARGIN: usize = 2;
+const KNOWN_MARGIN: f64 = 0.08;
 
 /// One line from the shadow pass: glyph runs split at columns with no certain pixel (a run
 /// broken by one such column inside a glyph, "X" at its crossing, is joined back), each run
@@ -610,6 +780,12 @@ const BLOCKED_AFTER: u32 = 30;
 /// the same text was counted this many frames ago or less (it was counted, then hidden).
 const RECENT: u64 = 150;
 
+/// A faded old line read again with one character different ("+630" as "+633"): the same line,
+/// not a new one from behind the pointer.
+fn near_reread(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1
+}
+
 /// Whether a line on screen was counted.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Seen {
@@ -683,7 +859,7 @@ impl NoticeTracker {
             if *seen == Seen::Counted || text == "?" || is_partial(text) {
                 continue;
             }
-            if *seen == Seen::New || !self.recent.iter().any(|(r, _)| r == text) {
+            if *seen == Seen::New || !self.recent.iter().any(|(r, _)| r == text || near_reread(r, text)) {
                 out.push(text.clone());
                 self.recent.push((text.clone(), frame));
             }
@@ -803,6 +979,17 @@ mod tests {
 
     fn notes(lines: &[&str]) -> Vec<Notice> {
         lines.iter().map(|t| Notice { text: t.to_string(), unknown: t.matches('?').count() }).collect()
+    }
+
+    #[test]
+    fn a_faded_line_misread_by_a_digit_is_not_new() {
+        let mut t = NoticeTracker::default();
+        t.push(&notes(&["Rib x1 earned. (Etc)"]));
+        assert_eq!(t.push(&notes(&["You have gained mesos (+630)", "Rib x1 earned. (Etc)"])), vec!["You have gained mesos (+630)".to_string()]);
+        // Two newer lines; the old one, fading, reads "+633" above them (and the oldest is gone).
+        t.push(&notes(&["You have gained mesos (+78)", "You have gained mesos (+630)", "Rib x1 earned. (Etc)"]));
+        let fresh = t.push(&notes(&["You have gained mesos (+359)", "You have gained mesos (+78)", "You have gained mesos (+633)"]));
+        assert_eq!(fresh, vec!["You have gained mesos (+359)".to_string()]);
     }
 
     #[test]

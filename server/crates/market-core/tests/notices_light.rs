@@ -35,3 +35,12 @@ fn reads_new_lines_over_stone() {
 fn reads_new_lines_over_sandstone() {
     assert_eq!(lines("notices-light-724.rgb")[..2], ["You have gained mesos (+55)", "Pie Flour x1 earned. (Etc)"]);
 }
+
+/// Over flat white cloud (Remains <Tomb> IV) only the pixels right above the shadow are sure:
+/// mesos and EXP lines are read against their known form.
+#[test]
+fn reads_known_lines_over_white_cloud() {
+    let got = lines("notices-cloud-86.rgb");
+    assert_eq!(got[..2], ["You have gained mesos (+147)", "You have gained mesos (+130)"]);
+    assert!(got.contains(&"You received EXP (+390)".to_string()), "{got:?}");
+}
