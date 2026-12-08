@@ -1,7 +1,11 @@
 -- Keep Cozy evidence separate and retain raw records when inferred duplicates match.
+-- sales is large and always in use: add the checks NOT VALID (no table scan) and give up
+-- quickly if the table lock is not free. VALIDATE CONSTRAINT runs by hand after deploy;
+-- the partial index is built CONCURRENTLY in 0064.
+SET LOCAL lock_timeout = '15s';
 ALTER TABLE sales DROP CONSTRAINT sales_source_check;
 ALTER TABLE sales ADD CONSTRAINT sales_source_check
-    CHECK (source IN ('collector', 'mesowatch', 'cozy'));
+    CHECK (source IN ('collector', 'mesowatch', 'cozy')) NOT VALID;
 ALTER TABLE sales DROP CONSTRAINT sales_evidence_check;
 ALTER TABLE sales ADD CONSTRAINT sales_evidence_check CHECK (
     (source='collector' AND shop_id IS NOT NULL AND slot IS NOT NULL AND price IS NOT NULL
@@ -12,7 +16,7 @@ ALTER TABLE sales ADD CONSTRAINT sales_evidence_check CHECK (
      AND source_unit IN ('item','set') AND external_shop_id IS NOT NULL AND source_payload IS NOT NULL
      AND shop_id IS NULL AND observation_id IS NULL AND slot IS NULL
      AND price IS NULL AND bundle IS NULL AND quantity IS NULL AND position IS NULL)
-);
+) NOT VALID;
 
 CREATE TABLE cozy_sale_matches (
     cozy_sale_id bigint PRIMARY KEY REFERENCES sales(id) ON DELETE CASCADE,
@@ -23,8 +27,6 @@ CREATE TABLE cozy_sale_matches (
     matched_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX cozy_sale_matches_item_idx ON cozy_sale_matches(item_id);
-CREATE INDEX sales_cozy_match_idx ON sales(item_id,source_seller,source_price,detected_at)
-    WHERE source='cozy';
 
 CREATE OR REPLACE VIEW market_sales AS
     SELECT s.*, COALESCE(s.source_price,market_unit_price(s.item_id,s.price,s.bundle)) AS unit_price,
