@@ -246,7 +246,13 @@ v0.7.15 刷图页“战斗统计”显示角色、近 30 秒 DPS、总伤害和�
 
 ### 网页读屏
 
-不装客户端也能在网站记录一场（参照枫记 fj.need.run 和 metaroad.gg 的做法）：`/grind`「我的记录」顶部的“网页读屏”，点“共享游戏窗口”用浏览器的屏幕共享（`getDisplayMedia`，带 `displaySurface: "window"`，Chrome 和 Edge 的选择框会默认打开“窗口”页；当前标签页不在候选里）选游戏窗口，浏览器每 0.5 秒取一帧交给 Web Worker（`web/grind/reader-worker.js`）里的 `web/grind/reader.wasm`。画面只在浏览器里处理，上传的只有读出的数字。需要登录（上传要会话和 CSRF）；手机浏览器没有屏幕共享，不显示。
+不装客户端也能在网站记录一场（参照枫记 fj.need.run 和 metaroad.gg 的做法）：`/grind`「我的记录」顶部的“网页读屏”，点“共享游戏窗口”用浏览器的屏幕共享（`getDisplayMedia`，带 `displaySurface: "window"`，Chrome 和 Edge 的选择框会默认打开“窗口”页；当前标签页不在候选里）选游戏窗口，浏览器每 0.5 秒取一帧交给 Web Worker（`web/grind/reader-worker.js`）里的 `web/grind/reader.wasm`。画面只在浏览器里处理，上传的只有读出的数字。手机浏览器没有屏幕共享，不显示。
+
+入口与引导（参照枫记）：未开始时这一栏是“第一步 · 共享冒险岛窗口”，第一次打开页面弹出三步引导（共享窗口、打开小组件、打怪自动记录，看过记在 `localStorage` 的 `grind.screen.guided`），之后点“怎么用”再看。
+
+不登录也能用：未登录时不推实时记录，每 10 秒把这一场发给 `POST /api/v1/grind/screen/price`（只校验 Origin、按 IP 每分钟 20 次，不存任何东西），拿回物品名、单价和地图；结束后显示这一场的时长、经验和净收益，并把这一场存在浏览器的 `grind.screen.pending`，登录后打开刷图页时自动 `POST /screen/run` 存进账号。登录时 `/screen/live` 的回复也带估价后的记录（`runs`，条数在 `kept`）。
+
+小组件：记录中点“小组件”，把客户端的悬浮窗卡片（`OverlayCard`，按账号的悬浮窗布局、主题和字段）放进置顶小窗。Chrome 和 Edge 用 Document Picture-in-Picture，其他浏览器退回弹出窗口；网页通过 portal 渲染，复制页面样式，字号随窗口宽度缩放。数字是本机实时读数，物品名和单价取最近一次估价。卡片上的暂停/结束和网页按钮相同：暂停期间（`holdRun`）读数只挪起点，经验、金币、拾取、药水和地图都不记，继续时快捷栏数量重新读起，暂停时买药或用药不算消耗。
 
 读什么（都以状态栏“EXP.”标签为基准定位，模板 `market-core/assets/status.json` 由 `server/tools/build_status_templates.py` 从 UI.wz、Item.wz 导出的 PNG 生成）：
 

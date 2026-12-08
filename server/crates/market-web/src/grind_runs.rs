@@ -48,6 +48,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/grind/live", get(my_live))
         .route("/api/v1/grind/screen/live", post(screen_live))
         .route("/api/v1/grind/screen/run", post(screen_run))
+        .route("/api/v1/grind/screen/price", post(screen_price))
         .route("/api/v1/grind/live/{run}/share", post(share_live))
         .route("/api/v1/grind/watch/{code}", get(watch))
         .route("/api/v1/grind/runs", get(my_runs))
@@ -1043,7 +1044,7 @@ async fn screen_live(State(state): State<AppState>, headers: HeaderMap, body: By
         }
     }
     match store_live(&state.db, collector, &runs, now).await {
-        Ok(kept) => Json(json!({"ok": true, "runs": kept})).into_response(),
+        Ok(kept) => Json(json!({"ok": true, "kept": kept, "runs": runs})).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -1068,6 +1069,24 @@ async fn screen_run(State(state): State<AppState>, headers: HeaderMap, body: Byt
             Json(json!({"ok": true, "row": id})).into_response()
         }
         Ok(None) => error(StatusCode::BAD_REQUEST, "Invalid grind run"),
+        Err(e) => internal(e),
+    }
+}
+
+/// `POST /api/v1/grind/screen/price {run}`: the screen reader's run priced and its map matched,
+/// nothing saved. Signed-out visitors use it for the live card and the summary at the end.
+async fn screen_price(State(state): State<AppState>, ClientAddr(addr): ClientAddr, headers: HeaderMap, body: Bytes) -> Response {
+    if !crate::contributors::origin_ok(&state, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid_request");
+    }
+    if !state.limiter.allow(&format!("grind-screen-price:{addr}"), 20) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Rate limited");
+    }
+    let Some(mut run) = body_run(&body).and_then(|run| screen_run_value(&run)) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid grind run");
+    };
+    match price_screen_run(&state.db, &mut run, unix_now()).await {
+        Ok(()) => Json(json!({"run": run})).into_response(),
         Err(e) => internal(e),
     }
 }

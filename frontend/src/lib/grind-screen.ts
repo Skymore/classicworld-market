@@ -50,6 +50,8 @@ export type ScreenRun = {
   vitals: { hp: number; max_hp: number; mp: number | null; max_mp: number | null } | null;
   /** Minimap titles read, by street and name, with how often: the run's map is the most read. */
   maps: Record<string, number>;
+  /** Paused by the user: readings only move the starting point, nothing counts. */
+  held: boolean;
 };
 
 export function newRunId() {
@@ -61,7 +63,7 @@ export function newRunId() {
 export function startRun(now: number, id = newRunId()): ScreenRun {
   return { id, started_at: now, level: null, level_start: null, exp_percent: null, seen_at: null, last_at: now, active: 0,
     gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
-    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {} };
+    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {}, held: false };
 }
 
 const same = (a: Reading, b: Reading) => a.level === b.level && a.exp_percent === b.exp_percent;
@@ -103,11 +105,22 @@ export function addReading(run: ScreenRun, reading: Reading | null, now: number)
   if (!reading) return run;
   if (reading.hp) run.vitals = { hp: reading.hp[0], max_hp: reading.hp[1], mp: reading.mp?.[0] ?? null, max_mp: reading.mp?.[1] ?? null };
   const gap = now - run.last_at;
-  if (gap > 0 && gap <= GAP_SECONDS && run.seen_at != null) run.active += gap;
+  if (gap > 0 && gap <= GAP_SECONDS && run.seen_at != null && !run.held) run.active += gap;
   run.last_at = now;
   const level = reading.level ?? run.level;
   if (level == null) return run;
   const read: Reading & { level: number } = { level, exp_percent: reading.exp_percent };
+  if (run.held) {
+    // Paused: a value read twice becomes the new starting point, with no gain or death.
+    if (run.pending && same(run.pending, read)) {
+      run.level = read.level;
+      run.exp_percent = read.exp_percent;
+      run.level_start ??= read.level;
+      run.seen_at = now;
+      run.pending = null;
+    } else run.pending = read;
+    return run;
+  }
   if (run.level == null || run.exp_percent == null) {
     // The first value is taken once it is read twice.
     if (run.pending && same(run.pending, read)) {
@@ -152,7 +165,7 @@ const MAX_USE_STEP = 200;
 
 /** Mesos and pickups first seen on a frame (only while the run reads the status bar). */
 export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: number): ScreenRun {
-  if (run.ended_at != null || run.level == null || !events?.length) return run;
+  if (run.ended_at != null || run.held || run.level == null || !events?.length) return run;
   for (const e of events) {
     if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
     else if (e.kind === "item" && e.quantity > 0 && e.quantity < 10_000) {
@@ -166,7 +179,7 @@ export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: 
 
 /** The quickslot once a second: a count read twice counts; down is used, up is restocked. */
 export function addQuickslot(run: ScreenRun, slots: Slot[] | undefined, now: number): ScreenRun {
-  if (run.ended_at != null || run.level == null || !slots) return run;
+  if (run.ended_at != null || run.held || run.level == null || !slots) return run;
   slots.forEach((read, i) => {
     const slot = run.slots[i];
     if (!slot) return;
@@ -198,7 +211,7 @@ const SEP = " | ";
 
 /** A minimap title read (every few seconds while the status bar reads). */
 export function addMapTitle(run: ScreenRun, title: MapTitle | null | undefined): ScreenRun {
-  if (run.ended_at != null || run.level == null || !title?.street || !title?.name) return run;
+  if (run.ended_at != null || run.held || run.level == null || !title?.street || !title?.name) return run;
   const key = `${title.street.slice(0, 60)}${SEP}${title.name.slice(0, 60)}`;
   run.maps[key] = (run.maps[key] || 0) + 1;
   return run;
@@ -213,6 +226,16 @@ export function mapTitles(run: ScreenRun): (MapTitle & { count: number })[] {
   });
 }
 
+/** Pause (true) or resume: on resume the quickslot counts are read afresh, so potions bought
+ * or used while paused do not count. */
+export function holdRun(run: ScreenRun, held: boolean): ScreenRun {
+  if (run.ended_at != null || run.held === held) return run;
+  run.held = held;
+  run.pending = null;
+  if (!held) run.slots.forEach((slot) => { slot.count = slot.pending = null; });
+  return run;
+}
+
 export function endRun(run: ScreenRun, now: number): ScreenRun {
   if (run.ended_at == null) run.ended_at = now;
   return run;
@@ -221,7 +244,7 @@ export function endRun(run: ScreenRun, now: number): ScreenRun {
 /** The run in the client's summary shape (what /api/v1/grind/screen/live and /run take). */
 export function summary(run: ScreenRun, now: number) {
   const ended = run.ended_at != null;
-  const paused = !ended && now - run.last_at > GAP_SECONDS;
+  const paused = !ended && (run.held || now - run.last_at > GAP_SECONDS);
   const hours = run.active / 3600;
   const average = hours > 0 ? run.exp / hours : null;
   const recent = rate(run, 300);
@@ -231,7 +254,7 @@ export function summary(run: ScreenRun, now: number) {
   return {
     id: run.id,
     status: ended ? "ended" : paused ? "paused" : "active",
-    pause_reason: paused ? "screen" : null,
+    pause_reason: paused ? (run.held ? "manual" : "screen") : null,
     started_at: run.started_at,
     ended_at: ended ? run.ended_at : null,
     active_seconds: Math.round(run.active),

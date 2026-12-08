@@ -183,8 +183,8 @@
       "_shared-CZlXS89m.js"
     ]
   },
-  "_main-DyzGvub0.js": {
-    "file": "chunks/main-DyzGvub0.js",
+  "_main-ZCBZUne0.js": {
+    "file": "chunks/main-ZCBZUne0.js",
     "name": "main",
     "imports": [
       "_shared-CZlXS89m.js",
@@ -456,7 +456,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-DyzGvub0.js"
+      "_main-ZCBZUne0.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -614,12 +614,13 @@
     ]
   },
   "src/pages/grind.tsx": {
-    "file": "chunks/grind-wqYhUdYx.js",
+    "file": "chunks/grind-BcMZojGV.js",
     "name": "grind",
     "src": "src/pages/grind.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_shared-CZlXS89m.js",
+      "_assistant-icon-D8L_lunp.js",
       "_shell-t4RpQNxb.js",
       "_embed-MErqN2al.js",
       "_client-icons-Xq9BJSI_.js",
@@ -635,7 +636,7 @@
       "_x-Dn6emNpx.js"
     ],
     "css": [
-      "chunks/grind-CZeTBWai.css"
+      "chunks/grind-VDUrRMR5.css"
     ]
   },
   "src/pages/hollow.tsx": {
@@ -782,7 +783,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-DyzGvub0.js"
+      "_main-ZCBZUne0.js"
     ]
   }
 }

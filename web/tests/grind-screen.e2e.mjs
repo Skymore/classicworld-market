@@ -25,6 +25,8 @@ const kept = (run) => ({ ...Object.fromEntries(FIELDS.filter((k) => k in run).ma
 let live = [];
 const saved = [];
 const pushes = [];
+const prices = [];
+let signedIn = true;
 
 const json = (res, data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
 const type = (file) => file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.wasm') ? 'application/wasm'
@@ -32,13 +34,18 @@ const type = (file) => file.endsWith('.js') ? 'text/javascript' : file.endsWith(
 const body = (req) => new Promise((resolve) => { let s = ''; req.on('data', (c) => { s += c; }); req.on('end', () => resolve(JSON.parse(s || '{}'))); });
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://fixture');
-  if (url.pathname === '/api/v1/account') return json(res, { signed_in: true, public_id: 'me', csrf: 'token', nickname: '测试', stats: {} });
+  if (url.pathname === '/api/v1/account') return json(res, signedIn ? { signed_in: true, public_id: 'me', csrf: 'token', nickname: '测试', stats: {} } : { signed_in: false });
+  if (url.pathname === '/api/v1/grind/screen/price') {
+    const { run } = await body(req);
+    prices.push(run);
+    return json(res, { run: { ...kept(run), map_id: 10004141, map_name: '第2军营' } });
+  }
   if (url.pathname === '/api/v1/grind/screen/live') {
     assert.equal(req.headers['x-csrf-token'], 'token');
     const { runs } = await body(req);
     pushes.push(runs);
     live = runs.map((r) => ({ ...kept(r), live_at: Date.now() / 1000 }));
-    return json(res, { ok: true, runs: live.length });
+    return json(res, { ok: true, kept: live.length, runs: live.map((r) => ({ ...r, map_id: 10004141, map_name: '第2军营' })) });
   }
   if (url.pathname === '/api/v1/grind/screen/run') {
     const { run } = await body(req);
@@ -83,6 +90,8 @@ try {
     };
     draw('a');
     window.__showBar = draw;
+    // No Picture-in-Picture in the test browser: the widget opens as a popup.
+    delete window.documentPictureInPicture;
     window.__shared = 0;
     // A stream of a canvas made at the call (one made by an init script crashes headless Edge), copying the picture.
     navigator.mediaDevices.getDisplayMedia = async () => {
@@ -98,7 +107,13 @@ try {
   await page.goto(origin + '/grind?lang=zh');
   const panel = page.locator('[data-grind-screen]');
   await panel.waitFor();
-  assert.match(await panel.innerText(), /网页读屏/);
+  assert.match(await panel.innerText(), /共享冒险岛窗口/);
+  // The first visit walks through three steps; it does not come back by itself.
+  const guide = page.locator('[data-screen-guide]');
+  assert.match(await guide.innerText(), /1 \/ 3/);
+  if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-guide.png') });
+  for (let i = 0; i < 3; i++) await page.locator('[data-screen-guide-next]').click();
+  assert.equal(await guide.count(), 0);
   await page.locator('[data-screen-start]').click();
   const stats = page.locator('[data-screen-stats]');
   // Frames go to the worker every 0.5 s of the page's (installed) clock.
@@ -130,9 +145,27 @@ try {
   assert.match(await card.innerText(), /网页读屏/);
   assert.match(await card.innerText(), /Lv 75/);
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-on.png') });
+  assert.match(await panel.innerText(), /第2军营/, "the site's map");
+
+  // 小组件: the client's overlay card in its own window, with pause and end.
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator('[data-screen-widget]').click()]);
+  await page.clock.runFor(500);
+  const widget = popup.locator('.ov');
+  await widget.waitFor();
+  assert.match(await widget.innerText(), /一根蕉/);
+  assert.match(await widget.innerText(), /第2军营/);
+  assert.match(await widget.innerText(), /Lv\.75/);
+  if (process.env.GRIND_SHOTS) await popup.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-widget.png') });
+  await popup.locator('[data-press="pause"]').click();
+  await page.clock.runFor(500);
+  assert.match(await stats.innerText(), /已暂停/);
+  await popup.locator('[data-press="pause"]').click();
+  await page.clock.runFor(500);
+  assert.doesNotMatch(await stats.innerText(), /已暂停/);
 
   await page.locator('[data-screen-stop]').click();
   await page.locator('[data-screen-start]').waitFor();
+  assert.ok(popup.isClosed(), 'stopping closes the widget');
   assert.equal(saved.length, 1, 'stopping saves the run');
   assert.equal(saved[0].status, 'ended');
   assert.ok(saved[0].active_seconds >= 60, String(saved[0].active_seconds));
@@ -155,6 +188,35 @@ try {
   await page.locator('.grind-page-run').waitFor();
   await page.waitForTimeout(300);
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-run.png'), fullPage: true });
+
+  // Signed out: the same reader works; the site only prices the run, which waits in the browser
+  // and goes into the account after signing in.
+  signedIn = false;
+  const before = pushes.length;
+  await page.goto(origin + '/grind?lang=zh');
+  await page.evaluate(() => window.__showBar('a'));
+  await page.locator('[data-screen-start]').click();
+  assert.equal(await page.locator('[data-screen-guide]').count(), 0, 'the guide was seen');
+  await until(/Lv 75\s*59\.89%/, 'signed-out reading');
+  await page.evaluate(() => window.__showBar('b'));
+  await until(/60\.64%/, 'signed-out gain');
+  for (let i = 0; i < 14; i++) { await page.clock.runFor(5000); await page.waitForTimeout(250); }
+  assert.ok(prices.length >= 1, 'priced while recording');
+  assert.equal(pushes.length, before, 'nothing pushed to an account');
+  await page.locator('[data-screen-stop]').click();
+  const done = page.locator('[data-screen-done]');
+  await done.waitFor();
+  assert.match(await done.innerText(), /登录保存这一场/);
+  if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-signed-out.png') });
+  assert.equal(saved.length, 1);
+  assert.ok(await page.evaluate(() => localStorage.getItem('grind.screen.pending')));
+  signedIn = true;
+  await page.goto(origin + '/grind?lang=zh');
+  await panel.waitFor();
+  for (let i = 0; i < 20 && saved.length < 2; i++) await page.waitForTimeout(100);
+  assert.equal(saved.length, 2, 'the signed-out run is saved after signing in');
+  assert.equal(saved[1].status, 'ended');
+  assert.equal(await page.evaluate(() => localStorage.getItem('grind.screen.pending')), null);
   assert.deepEqual(errors, []);
   console.log('grind-screen e2e: ok');
 } finally {

@@ -236,10 +236,12 @@ function MyRuns() {
   if (account.isLoading) return <Loading />;
   if (!signedIn)
     return (
+      <>
+      {!embeddedHost && <ScreenTracker csrf="" signedIn={false} />}
       <div className="grind-intro">
         <div className="grind-intro-text">
           <h2>{words("每一次刷图，自动记下来", "Every grind, recorded for you")}</h2>
-          <p>{words("客户端统计经验、掉落、收益和 DPS。登录后在这里按日、周、月回看。", "The client tracks EXP, loot, profit and DPS. Sign in to look back by day, week and month.")}</p>
+          <p>{words("不装客户端也能记：共享游戏窗口就开始。客户端还统计掉落、DPS 和 Buff。登录后按日、周、月回看。", "No install needed: share the game window to start. The client also tracks drops, DPS and buffs. Sign in to look back by day, week and month.")}</p>
           <div className="grind-empty-actions">
             <SiteLink className="btn primary" href="/account">{words("登录", "Sign in")}</SiteLink>
             <SiteLink className="btn" href={DOWNLOAD}>{words("下载客户端", "Download the client")}</SiteLink>
@@ -250,8 +252,9 @@ function MyRuns() {
           <img className="over" src="/web/img/client/overlay.webp" width={260} height={288} alt="" decoding="async" />
         </div>
       </div>
+      </>
     );
-  const tracker = embeddedHost ? null : <ScreenTracker csrf={account.data?.csrf || ""} />;
+  const tracker = embeddedHost ? null : <ScreenTracker csrf={account.data?.csrf || ""} signedIn />;
   if (query.isLoading) return <Loading />;
   if (query.isError) return <ErrorState retry={() => void query.refetch()} />;
   if (!runs.length)

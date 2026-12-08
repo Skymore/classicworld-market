@@ -9,3 +9,17 @@
 .grind-screen .btn{margin-left:auto}
 .grind-screen .error{flex-basis:100%;margin:0;color:var(--maple-ink);font-size:12px}
 .grind-screen.on{background:var(--maple-tint)}
+.grind-screen{position:relative}
+.grind-screen-step{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;flex:1 1 260px;min-width:0}
+.grind-screen-step small{color:var(--maple-ink);font-weight:700}
+.grind-screen-step b{font-size:15px}
+.grind-screen .actions{display:flex;gap:8px;margin-left:auto}
+.grind-screen .actions .btn{margin-left:0}
+.grind-screen .map{font-weight:600}
+.grind-screen-done{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:0;color:var(--ink-2)}
+.grind-guide{position:absolute;z-index:20;top:calc(100% + 6px);right:14px;width:min(320px,calc(100% - 28px));padding:14px 16px 12px;background:var(--sheet);border:1px solid var(--edge);box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.grind-guide b{display:block;font-size:15px;margin-right:20px}
+.grind-guide p{margin:6px 0 12px;color:var(--ink-2);line-height:1.5}
+.grind-guide footer{display:flex;align-items:center;gap:8px}
+.grind-guide footer span{margin-right:auto;color:var(--ink-3);font-size:12px}
+.grind-guide .x{position:absolute;top:6px;right:8px;border:0;background:none;font-size:18px;line-height:1;color:var(--ink-3);cursor:pointer}

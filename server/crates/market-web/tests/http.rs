@@ -1424,3 +1424,34 @@ async fn cash_equipment_is_listed_with_cash_items() {
     assert_eq!(sold(&equip), [1040020]);
     db.close().await;
 }
+
+#[tokio::test]
+async fn signed_out_screen_runs_are_priced_but_not_kept() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let client = Client::new(&db, true);
+    sqlx::query("INSERT INTO items(id,name_en,name_zh,category) VALUES (4000017,'Pelvic Bone','骨盆','其他')")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO item_stats (item_id, typical, sample_size, as_of) VALUES (4000017, 250, 10, now())")
+        .execute(&db.pool).await.unwrap();
+    let now = unix_now();
+    let run = json!({"run": {"id": "d".repeat(32), "status": "active", "started_at": now - 600.0,
+        "active_seconds": 600, "level": 40, "exp": 1000, "mesos": 50,
+        "loot": [{"name": "Pelvic Bone", "quantity": 2}]}});
+    let site = [("origin", "https://mxd.ruit.me")];
+    let priced = client.post("/api/v1/grind/screen/price", &run, &site).await;
+    assert_eq!(priced.status(), StatusCode::OK);
+    let body = json_body(priced).await;
+    assert_eq!(body["run"]["loot"][0]["name"], "骨盆");
+    assert_eq!(body["run"]["item_value"], 500.0);
+    assert_eq!(body["run"]["net"], 550.0);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM grind_runs").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(kept, 0);
+    // Another site's page cannot use it; a signed-out page still cannot save.
+    let evil = client.post("/api/v1/grind/screen/price", &run, &[("origin", "https://evil.invalid")]).await;
+    assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+    let save = client.post("/api/v1/grind/screen/run", &run, &site).await;
+    assert_eq!(save.status(), StatusCode::UNAUTHORIZED);
+    db.close().await;
+}

@@ -1,24 +1,42 @@
-// 网页读屏 on the 刷图 page: share the game window, the browser reads the status bar (level and
-// EXP %), and the run is pushed to the account like a client's (live view, watch link, history).
+// 网页读屏 on the 刷图 page: share the game window, the browser reads the status bar, the
+// system messages, the quickslot and the minimap title. Signed in, the run is pushed to the
+// account like a client's (live view, watch link, history); signed out, the site only prices it,
+// and the finished run waits in this browser until the visitor signs in.
 // The recording lives in this module, not in the component: moving around the site keeps it going.
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useWords, usePreferences } from "../providers";
-import { big, span } from "./grind-run";
-import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, startRun, summary, type ScreenRun } from "../lib/grind-screen";
+import { big, signed, span } from "./grind-run";
+import { SiteLink } from "./shell";
+import { GrindWidget, openWidget } from "./grind-widget";
+import { useAccountGrindSettings } from "../lib/grind-settings";
+import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, summary, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
+import type { Live, LootRow, RunSummary } from "../../desktop/grind";
 import "./grind-screen.css";
 
-/** The open run is pushed this often (the live view refreshes every 10 s). */
+/** The open run is pushed (or priced) this often (the live view refreshes every 10 s). */
 const PUSH_MS = 10_000;
 /** Shorter runs are dropped instead of kept as history. */
 const MIN_SECONDS = 60;
+/** A signed-out visitor's finished run, saved to the account once they sign in. */
+const PENDING = "grind.screen.pending";
+/** The first-visit guide has been seen. */
+const GUIDED = "grind.screen.guided";
 
-type State = { on: boolean; busy: boolean; readable: boolean | null; error: string | null; error_kind: "save" | "reader" | null; tick: number };
+/** The site's pricing of a run (grind_runs::price_screen_run): loot in the order sent. */
+type Priced = Partial<Omit<RunSummary, "loot">> & { loot?: { item_id: number | null; name: string | null; quantity: number; value?: number; basis?: string | null }[] };
+type State = {
+  on: boolean; busy: boolean; readable: boolean | null; error: string | null; error_kind: "save" | "reader" | "widget" | null;
+  tick: number; widget: Window | null; finished: Priced | null;
+};
 
-let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0 };
+let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0, widget: null, finished: null };
 let capture: ScreenCapture | null = null;
 let run: ScreenRun | null = null;
+/** The site's latest pricing of the open run: item names, unit prices, the map. */
+let priced: Priced | null = null;
 let csrf = "";
+let signedIn = false;
 let queries: QueryClient | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
 const listeners = new Set<() => void>();
@@ -30,7 +48,7 @@ function set(next: Partial<State>) {
 
 async function post(url: string, body: unknown) {
   const response = await fetch(url, { method: "POST", credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
+    headers: { "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) }, body: JSON.stringify(body) });
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
 }
@@ -40,7 +58,23 @@ function refresh() {
   void queries?.invalidateQueries({ queryKey: ["grind-runs"] });
 }
 
+/** Signed in: the live row (priced on the way in); signed out: pricing only. */
+async function push(current: ScreenSummary) {
+  if (signedIn) {
+    const reply = await post("/api/v1/grind/screen/live", { runs: [current] });
+    void queries?.invalidateQueries({ queryKey: ["grind-live"] });
+    return (reply?.runs?.[0] ?? null) as Priced | null;
+  }
+  return ((await post("/api/v1/grind/screen/price", { run: current }))?.run ?? null) as Priced | null;
+}
+
 const leave = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+
+function closeWidget() {
+  const win = state.widget;
+  if (win && !win.closed) win.close();
+  set({ widget: null });
+}
 
 async function stop() {
   const current = run;
@@ -50,22 +84,46 @@ async function stop() {
   if (timer) clearInterval(timer);
   timer = null;
   removeEventListener("beforeunload", leave);
+  closeWidget();
   set({ on: false, readable: null });
   if (!current) return;
   const now = Date.now() / 1000;
   const done = summary(endRun(current, now), now);
+  const keep = done.active_seconds >= MIN_SECONDS && current.level != null;
   set({ busy: true });
   try {
-    if (done.active_seconds >= MIN_SECONDS && current.level != null) await post("/api/v1/grind/screen/run", { run: done });
-    else await post("/api/v1/grind/screen/live", { runs: [] });
-    refresh();
+    if (signedIn) {
+      if (keep) await post("/api/v1/grind/screen/run", { run: done });
+      else await post("/api/v1/grind/screen/live", { runs: [] });
+      refresh();
+    } else if (keep) {
+      try { localStorage.setItem(PENDING, JSON.stringify(done)); } catch { /* private mode */ }
+      const reply = await post("/api/v1/grind/screen/price", { run: done }).catch(() => null);
+      set({ finished: (reply?.run as Priced | undefined) ?? (done as unknown as Priced) });
+    }
   } catch {
     set({ error_kind: "save" });
-  } finally { set({ busy: false }); }
+  } finally {
+    priced = null;
+    set({ busy: false });
+  }
+}
+
+/** A run finished while signed out goes into the account once there is one. */
+async function savePending() {
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(PENDING); } catch { return; }
+  if (!raw || !signedIn) return;
+  localStorage.removeItem(PENDING);
+  try {
+    await post("/api/v1/grind/screen/run", { run: JSON.parse(raw) });
+    set({ finished: null });
+    refresh();
+  } catch { localStorage.setItem(PENDING, raw); }
 }
 
 async function start() {
-  set({ error: null, error_kind: null });
+  set({ error: null, error_kind: null, finished: null });
   const next = new ScreenCapture({
     onStep: (step) => {
       if (!run) return;
@@ -88,10 +146,11 @@ async function start() {
   }
   capture = next;
   run = startRun(Date.now() / 1000);
+  priced = null;
   timer = setInterval(() => {
     if (run && run.level != null) {
-      post("/api/v1/grind/screen/live", { runs: [summary(run, Date.now() / 1000)] })
-        .then(() => void queries?.invalidateQueries({ queryKey: ["grind-live"] }))
+      push(summary(run, Date.now() / 1000))
+        .then((reply) => { if (reply && run) priced = reply; })
         .catch(() => { /* the next push retries */ });
     }
     set({ tick: state.tick + 1 });
@@ -100,24 +159,115 @@ async function start() {
   set({ on: true, readable: null });
 }
 
+function toggle() {
+  if (!run) return;
+  holdRun(run, !run.held);
+  set({ tick: state.tick + 1 });
+}
+
+async function widget() {
+  if (state.widget && !state.widget.closed) { state.widget.focus(); return; }
+  try {
+    const win = await openWidget();
+    if (!win) throw new Error("blocked");
+    win.addEventListener("pagehide", () => { if (state.widget === win) set({ widget: null }); }, { once: true });
+    set({ widget: win, error_kind: state.error_kind === "widget" ? null : state.error_kind });
+  } catch {
+    set({ error_kind: "widget" });
+  }
+}
+
+/** The open run as the client's overlay card reads it: this browser's live numbers with the
+ * site's names and unit prices from the last push. */
+export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, exp_lost = 0): RunSummary {
+  const pricedLoot = p?.loot || [];
+  const loot: LootRow[] = local.loot.map((row, i) => {
+    const match = pricedLoot[i];
+    const unit = match?.quantity ? (match.value || 0) / match.quantity : 0;
+    return { t: row.t, kind: "item", item_id: match?.item_id ?? 0, name: match?.name ?? row.name, quantity: row.quantity,
+      unit, basis: match?.basis ?? null, value: unit * row.quantity, priced: !!match?.item_id && unit > 0, notable: false };
+  }).sort((a, b) => b.t - a.t);
+  const consumables = local.consumables.map((row) => {
+    const match = row.item_id != null ? (p?.consumables || []).find((c) => c.item_id === row.item_id) : undefined;
+    const unit = match?.used ? (match.cost || 0) / match.used : 0;
+    return { item_id: row.item_id ?? 0, name: match?.name ?? null, used: row.used, cost: unit * row.used, remaining: row.remaining, per_hour: null, minutes_left: null };
+  });
+  const item_value = loot.reduce((n, row) => n + row.value, 0);
+  const consume_cost = consumables.reduce((n, row) => n + row.cost, 0);
+  const net = local.mesos + item_value - consume_cost;
+  const hours = local.active_seconds / 3600;
+  const net_per_hour = hours > 0 ? net / hours : null;
+  return {
+    ...local, status: local.status as RunSummary["status"],
+    character: { key: null, name: null, level: local.level, job: null }, job_name: null,
+    map_id: p?.map_id ?? null, map_name: p?.map_name ?? null, in_combat: local.status === "active",
+    kills: 0, kills_per_hour: null, kills_estimated: false, deaths, exp_lost, gaps: 0,
+    item_value, consume_cost, mesos_spent: 0, net, net_per_hour, net_per_hour_1m: null, cash_per_hour: null, pending_prices: 0,
+    rate_history: local.rate_history.map((point) => ({ ...point, net: net_per_hour ?? 0 })),
+    loot, recent: loot.filter((row) => row.item_id), consumables, drops: [], mobs: [], segments: [], buffs: [],
+    hp_lost: 0, hp_drops: 0, attack_count: 0, attacks: [], casts: [],
+    vitals: local.vitals ? { ...local.vitals, danger: 0 } : null,
+  };
+}
+
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
-export function ScreenTracker({ csrf: token }: { csrf: string }) {
+/** Three short steps, shown once and again from 「怎么用」. */
+function Guide({ close }: { close(): void }) {
+  const words = useWords();
+  const [step, setStep] = useState(0);
+  const steps = [
+    [words("共享游戏窗口", "Share the game window"), words("在弹出框的「窗口」页选冒险岛。画面只在这台电脑上读取，不上传。", "Pick MapleStory on the Window tab. The picture is read on this computer and never uploaded.")],
+    [words("打开小组件", "Open the widget"), words("置顶小窗显示经验、收益和血量，拖动边缘调整大小。", "An always-on-top window with EXP, profit and HP; drag its edges to resize.")],
+    [words("打怪自动记录", "Grind, it records itself"), words("经验、金币、拾取和药水自动记下，结束后保存。没登录也能用，登录后这一场存进账号。", "EXP, mesos, pickups and potions are recorded and saved at the end. Works signed out; sign in to keep the run.")],
+  ];
+  const last = step === steps.length - 1;
+  return (
+    <div className="grind-guide" role="dialog" aria-label={steps[step][0]} data-screen-guide>
+      <button className="x" aria-label={words("关闭", "Close")} onClick={close}>×</button>
+      <b>{steps[step][0]}</b>
+      <p>{steps[step][1]}</p>
+      <footer>
+        <span>{step + 1} / {steps.length}</span>
+        {step > 0 && <button className="btn" onClick={() => setStep(step - 1)}>{words("上一步", "Back")}</button>}
+        <button className="btn primary" onClick={() => (last ? close() : setStep(step + 1))} data-screen-guide-next>{last ? words("知道了", "Got it") : words("下一步", "Next")}</button>
+      </footer>
+    </div>
+  );
+}
+
+export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string; signedIn: boolean }) {
   const words = useWords(), { language } = usePreferences(), en = language === "en";
+  const [settings] = useAccountGrindSettings();
   queries = useQueryClient();
   csrf = token;
+  signedIn = account;
   const s = useSyncExternalStore(subscribe, () => state, () => state);
+  const [guide, setGuide] = useState(() => { try { return !localStorage.getItem(GUIDED); } catch { return false; } });
+  useEffect(() => { if (account) void savePending(); }, [account]);
   if (!ScreenCapture.supported()) return null;
-  const live = run ? summary(run, Date.now() / 1000) : null;
-  const status = s.readable === false ? words("找不到状态栏", "No status bar") : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
+  const closeGuide = () => { setGuide(false); try { localStorage.setItem(GUIDED, "1"); } catch { /* private mode */ } };
+  const now = Date.now() / 1000;
+  const live = run ? summary(run, now) : null;
+  const held = !!run?.held;
+  const status = held ? words("已暂停", "Paused") : s.readable === false ? words("找不到状态栏", "No status bar") : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
+  const card = s.widget && !s.widget.closed && live && live.level != null ? overlayRun(live, priced, run?.deaths, run?.exp_lost) : null;
+  const overlayLive: Live = { alive_at: now, stale: false, runs: card ? [card] : [], finished: [], recording: true, calibration: [], characters: [] };
+  const done = s.finished;
   return (
     <div className={"grind-screen" + (s.on ? " on" : "")} data-grind-screen>
-      <b>{words("网页读屏", "Screen reader")}</b>
-      {s.on && live?.map_titles[0] && <span className="map" data-screen-map>{live.map_titles[0].name}</span>}
-      {!s.on && <span className="hint">{words("共享游戏窗口，浏览器读经验条记录这一场，画面不上传。", "Share the game window; the browser reads the EXP bar. The picture is not uploaded.")}</span>}
+      {!s.on && (
+        <div className="grind-screen-step">
+          <small>{words("第一步", "Step 1")}</small>
+          <b>{words("共享冒险岛窗口", "Share the MapleStory window")}</b>
+          <span className="hint">{words("浏览器读经验条、金币、拾取和药水，画面不上传。", "The browser reads EXP, mesos, pickups and potions; nothing is uploaded.")}</span>
+        </div>
+      )}
+      {s.on && <b>{words("网页读屏", "Screen reader")}</b>}
+      {s.on && priced?.map_name && <span className="map" data-screen-map>{priced.map_name}</span>}
       {s.on && live && (
         <span className="stats" data-screen-stats>
-          <i className={s.readable === false ? "warn" : undefined}>{status}</i>
+          <i className={s.readable === false || held ? "warn" : undefined}>{status}</i>
           {live.level != null && <span>Lv {live.level} <small>{live.exp_percent?.toFixed(2)}%</small></span>}
           <span><small>{words("经验", "EXP")}</small> {big(live.exp_per_hour, en)}<small>/{words("时", "h")}</small></span>
           <span><small>{words("时长", "Length")}</small> {span(live.active_seconds, en)}</span>
@@ -125,11 +275,31 @@ export function ScreenTracker({ csrf: token }: { csrf: string }) {
           {live.vitals && <span><small>HP</small> {live.vitals.hp}/{live.vitals.max_hp}</span>}
         </span>
       )}
-      {s.on
-        ? <button className="btn" onClick={() => void stop()} data-screen-stop>{words("结束", "Stop")}</button>
-        : <button className="btn primary" disabled={s.busy} onClick={() => void start()} data-screen-start>{words("共享游戏窗口", "Share game window")}</button>}
+      <span className="actions">
+        {s.on ? (
+          <>
+            <button className="btn" onClick={() => void widget()} data-screen-widget>{words("小组件", "Widget")}</button>
+            <button className="btn" onClick={toggle} data-screen-pause>{held ? words("继续", "Resume") : words("暂停", "Pause")}</button>
+            <button className="btn" onClick={() => void stop()} data-screen-stop>{words("结束", "Stop")}</button>
+          </>
+        ) : (
+          <>
+            <button className="btn" onClick={() => setGuide(true)} data-screen-help>{words("怎么用", "How it works")}</button>
+            <button className="btn primary" disabled={s.busy} onClick={() => void start()} data-screen-start>{words("共享游戏窗口", "Share game window")}</button>
+          </>
+        )}
+      </span>
+      {guide && !s.on && <Guide close={closeGuide} />}
+      {done && !s.on && (
+        <p className="grind-screen-done" data-screen-done>
+          <span>{words("这一场", "This run")} {span(done.active_seconds ?? 0, en)} · {words("经验", "EXP")} {big(done.exp_per_hour ?? null, en)}/{words("时", "h")} · {words("净收益", "Net")} {signed(done.net ?? null, en)}</span>
+          {!account && <SiteLink className="btn primary" href="/account">{words("登录保存这一场", "Sign in to keep it")}</SiteLink>}
+        </p>
+      )}
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
+      {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} command={(action) => (action === "end" ? void stop() : toggle())} />}
     </div>
   );
 }
