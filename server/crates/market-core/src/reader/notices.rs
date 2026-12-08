@@ -279,7 +279,8 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     let (w, h) = (g.w as i64, g.h as i64);
     let at = |x: i64, y: i64| if x >= 0 && y >= 0 && x < w && y < h { g.at(x as usize, y as usize) } else { 0.0 };
     // The text of a line on baseline `base`: right-aligned, so from the rightmost bright column
-    // leftwards while the gaps stay word-sized (the game scene further left is not text).
+    // leftwards while the gaps stay word-sized (the game scene further left is not text); "x1  earned"
+    // has two spaces after the 1.
     let span = |base: i64| -> Option<(i64, f32)> {
         let lit = |x: i64| (base - above..=base + below).any(|y| at(x, y) > 120.0);
         let right = (0..w).rev().find(|&x| lit(x))?;
@@ -288,7 +289,7 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
             return None;
         }
         let (mut x, mut left, mut gap) = (right, right, 0);
-        while x > 0 && gap <= 6 {
+        while x > 0 && gap <= 10 {
             x -= 1;
             if lit(x) {
                 left = x;
@@ -333,7 +334,9 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
         if here < 6 || under * 2 > here {
             continue;
         }
-        if let Some(n) = read(base).filter(|n| n.unknown == 0) {
+        // A line partly hidden (the mouse pointer over it) is kept with "?" for what did not
+        // read: the tracker counts it once it reads whole.
+        if let Some(n) = read(base).filter(|n| n.unknown == 0 || partial_ok(&n.text)) {
             read_at.push((base, n));
         }
     }
@@ -360,33 +363,189 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     lines
 }
 
+/// Enough of a partly hidden line read to tell it apart from others.
+fn partial_ok(text: &str) -> bool {
+    text.chars().filter(|c| *c != '?' && *c != ' ').count() >= 8
+}
+
+/// A line that read only in part: "?" where glyphs did not read.
+fn is_partial(text: &str) -> bool {
+    text != "?" && text.contains('?')
+}
+
+/// Whether `full` could be the partly read `part`: its pieces in order, the first at the
+/// start and the last at the end.
+fn fits_partial(part: &str, full: &str) -> bool {
+    let pieces: Vec<&str> = part.split('?').map(str::trim).collect();
+    let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
+    if !full.starts_with(first) || !full.ends_with(last) || full.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &full[first.len()..full.len() - last.len()];
+    for piece in &pieces[1..pieces.len() - 1] {
+        match rest.find(piece) {
+            Some(at) => rest = &rest[at + piece.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Two reads of what may be the same line: equal, either unread ("?"), or one read in part.
+fn same_line(a: &str, b: &str) -> bool {
+    a == "?" || b == "?" || a == b || (is_partial(a) && fits_partial(a, b)) || (is_partial(b) && fits_partial(b, a))
+}
+
+// Counts of frames; the page reads 10 a second.
+/// Frames with an empty message box after which the next lines are all new (the old ones
+/// faded): a message repeated after that is a new one, not the old one still showing.
+const CLEAR_AFTER: u32 = 20;
+/// Frames a new line may stay partly hidden before the page asks to move the mouse.
+const BLOCKED_AFTER: u32 = 30;
+/// A line not seen before above the known ones (hidden by the pointer until now) is new unless
+/// the same text was counted this many frames ago or less (it was counted, then hidden).
+const RECENT: u64 = 150;
+
+/// Whether a line on screen was counted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Seen {
+    Counted,
+    /// Appeared at the bottom: counts once it reads whole.
+    New,
+    /// Showed up above the known lines (from behind the pointer) or the box read wrong: counts
+    /// once it reads whole, unless that text was counted lately.
+    Unsure,
+}
+
 /// Messages seen since the last frame. A new message appears at the bottom and pushes the
-/// others up, so the new ones are the bottom lines before the longest run that repeats the
-/// last frame's lines from the bottom.
+/// others up: this frame's lines are matched in order to the last frame's (`align`), and the
+/// ones below the lowest match are new. Each line on screen remembers whether it was counted:
+/// one that did not read whole when it appeared (the pointer over it, a glyph that did not
+/// read) is counted on the first frame it reads whole.
 #[derive(Default)]
 pub struct NoticeTracker {
-    last: Vec<String>,
+    last: Vec<(String, Seen)>,
+    started: bool,
+    empty: u32,
+    hidden: u32,
+    frame: u64,
+    /// Texts counted and on which frame.
+    recent: Vec<(String, u64)>,
 }
 
 impl NoticeTracker {
     pub fn push(&mut self, lines: &[Notice]) -> Vec<String> {
         let now: Vec<String> = lines.iter().map(|n| n.text.clone()).collect();
-        let fresh = new_lines(&self.last, &now);
-        if !now.is_empty() {
-            self.last = now.clone();
+        self.frame += 1;
+        let frame = self.frame;
+        self.recent.retain(|(_, at)| frame - at <= RECENT);
+        if now.is_empty() {
+            self.empty += 1;
+            if self.empty >= CLEAR_AFTER {
+                self.last.clear();
+                self.hidden = 0;
+            }
+            return Vec::new();
         }
-        now[..fresh].iter().filter(|t| *t != "?").cloned().collect()
+        self.empty = 0;
+        if !self.started {
+            // The first frame: what is on screen came before the run started.
+            self.started = true;
+            self.recent = now.iter().filter(|t| *t != "?").map(|t| (t.clone(), frame)).collect();
+            self.last = now.into_iter().map(|t| (t, Seen::Counted)).collect();
+            return Vec::new();
+        }
+        let texts: Vec<String> = self.last.iter().map(|(t, _)| t.clone()).collect();
+        let matched = align(&texts, &now);
+        // Below the lowest line matched to the last frame: new messages. A line with no match
+        // further up (hidden by the pointer until now, or a misread) is new unless the same text
+        // was counted lately; so is every line when nothing matched (the box read wrong).
+        let lowest = matched.iter().position(Option::is_some).unwrap_or(if texts.is_empty() { now.len() } else { 0 });
+        let mut next: Vec<(String, Seen)> = now
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let seen = match matched[i] {
+                    Some(j) => self.last[j].1,
+                    None if i < lowest => Seen::New,
+                    None => Seen::Unsure,
+                };
+                (t, seen)
+            })
+            .collect();
+        let mut out = Vec::new();
+        // Oldest first.
+        for (text, seen) in next.iter_mut().rev() {
+            if *seen == Seen::Counted || text == "?" || is_partial(text) {
+                continue;
+            }
+            if *seen == Seen::New || !self.recent.iter().any(|(r, _)| r == text) {
+                out.push(text.clone());
+                self.recent.push((text.clone(), frame));
+            }
+            *seen = Seen::Counted;
+        }
+        let waiting = next.iter().any(|(t, c)| *c != Seen::Counted && is_partial(t));
+        self.hidden = if waiting { self.hidden + 1 } else { 0 };
+        self.last = next;
+        out
+    }
+
+    /// A new message has stayed partly hidden for a while: likely the mouse pointer over it.
+    pub fn blocked(&self) -> bool {
+        self.hidden >= BLOCKED_AFTER
     }
 }
 
+/// Which line of `last` each line of `now` is (both newest first): the order kept, as many
+/// read lines matched as can be; an unread line ("?") matches too but counts less.
+fn align(last: &[String], now: &[String]) -> Vec<Option<usize>> {
+    let (n, m) = (now.len(), last.len());
+    let weight = |i: usize, j: usize| -> u32 {
+        let (a, b) = (&now[i], &last[j]);
+        if a == "?" || b == "?" {
+            1
+        } else if same_line(a, b) {
+            3
+        } else {
+            0
+        }
+    };
+    // best[i][j]: the most weight matching now[i..] with last[j..].
+    let mut best = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let w = weight(i, j);
+            let take = if w > 0 { w + best[i + 1][j + 1] } else { 0 };
+            best[i][j] = take.max(best[i + 1][j]).max(best[i][j + 1]);
+        }
+    }
+    // On a tie the lower line is the new one (two pickups of the same amount: the new one
+    // shows at the bottom, the old one moves up).
+    let mut out = vec![None; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        let w = weight(i, j);
+        if best[i][j] == best[i + 1][j] {
+            i += 1;
+        } else if w > 0 && best[i][j] == w + best[i + 1][j + 1] {
+            out[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// How many of `now`'s bottom lines are new against `last` (both newest first). A line that
-/// did not read ("?") matches anything.
+/// did not read ("?") matches anything; one read in part matches what it could be.
 pub fn new_lines(last: &[String], now: &[String]) -> usize {
     if last.is_empty() {
-        // The first frame: what is on screen came before the run started.
         return 0;
     }
-    let same = |a: &String, b: &String| a == "?" || b == "?" || a == b;
+    let same = |a: &String, b: &String| same_line(a, b);
     (0..now.len())
         .find(|&k| {
             let rest = &now[k..];
@@ -434,5 +593,67 @@ mod tests {
         // A line that did not read this time does not make the old ones look new.
         assert_eq!(new_lines(&v(&["a", "b", "c"]), &v(&["a", "?", "c"])), 0);
         assert_eq!(new_lines(&v(&["a", "b"]), &v(&["n", "?", "b"])), 1);
+        // A line read in part matches what it could be.
+        assert_eq!(new_lines(&v(&["You have gained mesos (+113)"]), &v(&["You have gained m?sos (+113)"])), 0);
+    }
+
+    fn notes(lines: &[&str]) -> Vec<Notice> {
+        lines.iter().map(|t| Notice { text: t.to_string(), unknown: t.matches('?').count() }).collect()
+    }
+
+    #[test]
+    fn a_hidden_line_counts_once_it_reads() {
+        let mut t = NoticeTracker::default();
+        assert!(t.push(&notes(&["Rib x1 earned. (Etc)"])).is_empty());
+        // The pointer over the new line: it waits.
+        assert!(t.push(&notes(&["You have gained m?? (+113)", "Rib x1 earned. (Etc)"])).is_empty());
+        for _ in 0..BLOCKED_AFTER {
+            assert!(t.push(&notes(&["You have gained m?? (+113)", "Rib x1 earned. (Etc)"])).is_empty());
+        }
+        assert!(t.blocked());
+        // Pushed up by the next message, it reads whole: both count, once.
+        let got = t.push(&notes(&["Pelvic Bone x1 earned. (Etc)", "You have gained mesos (+113)", "Rib x1 earned. (Etc)"]));
+        assert_eq!(got, vec!["You have gained mesos (+113)".to_string(), "Pelvic Bone x1 earned. (Etc)".to_string()]);
+        assert!(!t.blocked());
+        assert!(t.push(&notes(&["Pelvic Bone x1 earned. (Etc)", "You have gained mesos (+113)", "Rib x1 earned. (Etc)"])).is_empty());
+    }
+
+    #[test]
+    fn an_older_line_seen_for_the_first_time_counts_once() {
+        let mut t = NoticeTracker::default();
+        assert!(t.push(&notes(&["a"])).is_empty());
+        assert_eq!(t.push(&notes(&["b", "a"])), vec!["b".to_string()]);
+        // The pointer moves off a line above the others: never counted, so it counts now.
+        assert_eq!(t.push(&notes(&["b", "a", "You have gained mesos (+134)"])), vec!["You have gained mesos (+134)".to_string()]);
+        // Hidden again and back: counted already.
+        assert!(t.push(&notes(&["b", "a"])).is_empty());
+        assert!(t.push(&notes(&["b", "a", "You have gained mesos (+134)"])).is_empty());
+    }
+
+    #[test]
+    fn a_stray_line_does_not_make_the_old_ones_new() {
+        let mut t = NoticeTracker::default();
+        let base = ["Bonus EXP for PARTY (+15)", "You received EXP (+50)", "You have gained mesos (+141)", "Rib x1 earned. (Etc)"];
+        assert!(t.push(&notes(&base)).is_empty());
+        // A "?" line read between two lines, and a "?" after a line's end (the pointer).
+        assert!(t.push(&notes(&["Bonus EXP for P? (+15)", "?", "You have gained m?os (+141)", "Rib x1 earned. (Etc) ?"])).is_empty());
+        assert!(t.push(&notes(&base)).is_empty());
+        // Two pickups of the same amount, one after the other, are two.
+        let got = t.push(&notes(&["You have gained mesos (+130)", "You have gained mesos (+130)", "Bonus EXP for PARTY (+15)", "You received EXP (+50)"]));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn a_repeat_after_the_box_emptied_is_new() {
+        let mut t = NoticeTracker::default();
+        assert!(t.push(&notes(&["x"])).is_empty());
+        assert_eq!(t.push(&notes(&["You have gained mesos (+50)", "x"])), vec!["You have gained mesos (+50)".to_string()]);
+        // A frame or two without lines (a misread) changes nothing.
+        assert!(t.push(&[]).is_empty());
+        assert!(t.push(&notes(&["You have gained mesos (+50)", "x"])).is_empty());
+        for _ in 0..CLEAR_AFTER {
+            t.push(&[]);
+        }
+        assert_eq!(t.push(&notes(&["You have gained mesos (+50)"])), vec!["You have gained mesos (+50)".to_string()]);
     }
 }

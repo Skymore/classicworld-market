@@ -51,18 +51,22 @@ pub struct GrindStep {
     /// On frames the minimap's title was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map_title: Option<MapTitle>,
+    /// A new message has stayed partly hidden (the mouse pointer over the message box).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     pub templates: &'static str,
 }
 
 impl GrindSession {
     pub fn push(&mut self, frame: &Rgba, ts_ms: f64) -> GrindStep {
         let status = read_status(frame, &mut self.status);
-        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, templates: status_version() };
+        let mut step = GrindStep { status: None, quickslot: None, events: Vec::new(), map_title: None, blocked: false, templates: status_version() };
         let Some(status) = status else {
             return step;
         };
         let label = status.label;
         let fresh = self.notices.push(&read_notices(frame, label));
+        step.blocked = self.notices.blocked();
         step.events = fresh
             .iter()
             .filter_map(|t| parse(t))

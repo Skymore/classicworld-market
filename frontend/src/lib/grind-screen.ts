@@ -281,10 +281,13 @@ export function summary(run: ScreenRun, now: number) {
 
 export type ScreenSummary = ReturnType<typeof summary>;
 
-/** Frames sent to the worker this often (the status bar changes a few times a second at most). */
-export const FRAME_MS = 500;
+/** Frames read this often: a message shows for a few seconds and may read whole on only some
+ * frames (the pointer, other lines arriving); a 4.4 ms read leaves room for 10 a second. */
+export const FRAME_MS = 100;
 
-export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null };
+export type Step = { reading: Reading | null; quickslot?: Slot[]; events: GameEvent[]; map_title?: MapTitle | null;
+  /** A new message has stayed partly hidden: likely the mouse pointer over the message box. */
+  blocked?: boolean };
 
 export type CaptureEvents = {
   onStep: (step: Step, ms: number) => void;
@@ -315,7 +318,7 @@ export class ScreenCapture {
     // displaySurface "window" opens the picker on its Window tab (Chrome, Edge); the browser
     // still decides, and the player can pick a screen. This tab is left out of the choices.
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 5, max: 10 }, displaySurface: "window" } as MediaTrackConstraints,
+      video: { frameRate: { ideal: 10, max: 15 }, displaySurface: "window" } as MediaTrackConstraints,
       audio: false,
       selfBrowserSurface: "exclude",
       surfaceSwitching: "include",
@@ -323,14 +326,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const video = document.createElement("video");
-    video.muted = true;
-    video.playsInline = true;
-    video.srcObject = stream;
-    await video.play().catch(() => {});
-    this.video = video;
-    this.canvas = document.createElement("canvas");
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-status-3", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261207-notices-2", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
@@ -345,12 +341,33 @@ export class ScreenCapture {
           quickslot: m.step?.quickslot,
           events: m.step?.events || [],
           map_title: m.step?.map_title ?? null,
+          blocked: !!m.step?.blocked,
         }, m.ms);
       }
     };
     this.worker = worker;
+    // The worker reads the track's frames itself (Chrome, Edge): a page timer in a background
+    // tab runs once a second or less, and the messages it would miss only show for a few seconds.
+    const Processor = (globalThis as unknown as { MediaStreamTrackProcessor?: new (o: { track: MediaStreamTrack }) => { readable: ReadableStream } }).MediaStreamTrackProcessor;
+    if (Processor && track && !ScreenCapture.pageFrames) {
+      try {
+        const { readable } = new Processor({ track });
+        worker.postMessage({ type: "track", readable, every: FRAME_MS }, [readable as unknown as Transferable]);
+        return;
+      } catch { /* not transferable here: the page grabs the frames */ }
+    }
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    this.video = video;
+    this.canvas = document.createElement("canvas");
     this.timer = setInterval(() => this.grab(), FRAME_MS);
   }
+
+  /** Tests: grab frames on the page even where the worker could read the track. */
+  static pageFrames = false;
 
   private grab() {
     const video = this.video, canvas = this.canvas, worker = this.worker;

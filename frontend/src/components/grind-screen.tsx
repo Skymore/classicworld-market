@@ -27,10 +27,10 @@ const GUIDED = "grind.screen.guided";
 type Priced = Partial<Omit<RunSummary, "loot">> & { loot?: { item_id: number | null; name: string | null; quantity: number; value?: number; basis?: string | null }[] };
 type State = {
   on: boolean; busy: boolean; readable: boolean | null; error: string | null; error_kind: "save" | "reader" | "widget" | null;
-  tick: number; widget: Window | null; finished: Priced | null;
+  tick: number; widget: Window | null; finished: Priced | null; blocked: boolean;
 };
 
-let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0, widget: null, finished: null };
+let state: State = { on: false, busy: false, readable: null, error: null, error_kind: null, tick: 0, widget: null, finished: null, blocked: false };
 let capture: ScreenCapture | null = null;
 let run: ScreenRun | null = null;
 /** The site's latest pricing of the open run: item names, unit prices, the map. */
@@ -132,7 +132,7 @@ async function start() {
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
-      set({ readable: !!step.reading, tick: state.tick + 1 });
+      set({ readable: !!step.reading, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
     onError: (message) => set({ error: message, error_kind: "reader" }),
@@ -296,10 +296,11 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           {!account && <SiteLink className="btn primary" href="/account">{words("登录保存这一场", "Sign in to keep it")}</SiteLink>}
         </p>
       )}
+      {s.on && s.blocked && <p className="error" data-screen-blocked>{words("鼠标挡住了右侧的拾取消息，请把鼠标移开。", "The mouse is over the pickup messages on the right; move it away.")}</p>}
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
       {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
-      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} command={(action) => (action === "end" ? void stop() : toggle())} />}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} command={(action) => (action === "end" ? void stop() : toggle())} />}
     </div>
   );
 }

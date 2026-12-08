@@ -46,8 +46,10 @@ export async function openWidget(): Promise<Window | null> {
 }
 
 /** The card, sized to the window: drag its edges to make it larger or smaller. */
-export function GrindWidget({ win, live, settings, command }: {
+export function GrindWidget({ win, live, settings, command, notice = null }: {
   win: Window; live: Live; settings: GrindSettings; command(action: "toggle" | "end"): void;
+  /** A short warning over the card (the mouse over the message box). */
+  notice?: string | null;
 }) {
   const { language } = usePreferences();
   setTextLanguage(language as Lang);
@@ -59,5 +61,8 @@ export function GrindWidget({ win, live, settings, command }: {
     return () => win.removeEventListener("resize", fit);
   }, [win]);
   const root = win.document.getElementById(ROOT);
-  return root ? createPortal(<OverlayCard live={live} settings={settings} scale={scale} command={command} />, root) : null;
+  return root ? createPortal(<>
+    {notice && <div className="ov-prompt warn" role="alert" style={{ fontSize: `${12 * scale}px`, padding: ".4em .8em", background: "#5a2a12", color: "#ffd9a0" }}>⚠ {notice}</div>}
+    <OverlayCard live={live} settings={settings} scale={scale} command={command} />
+  </>, root) : null;
 }
