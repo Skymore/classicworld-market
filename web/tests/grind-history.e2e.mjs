@@ -103,7 +103,7 @@ try {
   const errors = [];
   const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
   page.on('pageerror', e => errors.push(e.message));
-  await page.goto(origin + '/grind?lang=zh');
+  await page.goto(origin + '/grind?tab=runs&lang=zh');
   await list(page, 'site');
   await page.locator('select[aria-label="时长"]').selectOption('20');
   await page.reload();

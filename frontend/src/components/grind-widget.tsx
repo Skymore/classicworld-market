@@ -23,7 +23,7 @@ export async function openWidget(): Promise<Window | null> {
     : window.open("", ROOT, "popup,width=300,height=420");
   if (!win) return null;
   const doc = win.document;
-  doc.title = "一根蕉 · 刷图";
+  doc.title = "一根蕉·蕉记";
   doc.head.replaceChildren();
   doc.body.replaceChildren();
   // The card's own pictures (brand.svg) are relative to the client's folder: here, the site's images.
@@ -67,7 +67,7 @@ export function GrindWidget({ win, live, settings, command, notice = null, buffs
   const root = win.document.getElementById(ROOT);
   return root ? createPortal(<>
     {notice && <div className="ov-prompt warn" role="alert" style={{ fontSize: `${12 * scale}px`, padding: ".4em .8em", background: "#5a2a12", color: "#ffd9a0" }}>⚠ {notice}</div>}
-    {buffs.length > 0 && <div className="grind-widget-buffs" style={{ fontSize: `${12 * scale}px` }}><BuffStrip buffs={buffs} big /></div>}
-    <OverlayCard live={live} settings={settings} scale={scale} command={command} />
+    <OverlayCard live={live} settings={settings} scale={scale} command={command} title={language === "en" ? "Banana · Jiaoji" : "一根蕉·蕉记"}
+      buffs={buffs.length > 0 ? <section className="ov-sec grind-widget-buffs"><BuffStrip buffs={buffs} big /></section> : undefined} />
   </>, root) : null;
 }

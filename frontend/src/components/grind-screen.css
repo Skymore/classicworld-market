@@ -36,4 +36,5 @@
 .grind-buffs.big .grind-buff{width:3.6em}
 .grind-buffs.big .grind-buff img{width:2.4em;height:2.4em}
 .grind-buffs.big .grind-buff small{font-size:.85em}
-.grind-widget-buffs{padding:.45em .8em .2em;background:rgba(24,22,19,.92);color:#f4efe4}
+.grind-widget-buffs{color:#f4efe4}
+.grind-widget-buffs .grind-buffs{display:flex}

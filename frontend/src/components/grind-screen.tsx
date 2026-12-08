@@ -241,15 +241,20 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
 /** The buffs on now: picture, a bar of the cast left, the time left; red under the warning line. */
+/** Whether this page is reading the game window now (its live run is already on screen). */
+export function useScreenRecording() {
+  return useSyncExternalStore(subscribe, () => state.on, () => state.on);
+}
+
 export function BuffStrip({ buffs, big = false }: { buffs: BuffView[]; big?: boolean }) {
   if (!buffs.length) return null;
   return (
     <span className={"grind-buffs" + (big ? " big" : "")} data-screen-buffs>
       {buffs.map((b) => (
-        <span key={b.id} className={"grind-buff" + (b.warn ? " warn" : "")} title={b.share != null ? `${Math.round(b.share * 100)}%` : undefined}>
+        <span key={b.id} className={"grind-buff" + (b.warn ? " warn" : "")} >
           {b.icon ? <img src={b.icon} alt="" /> : <i />}
           <span className="bar"><i style={{ width: `${Math.round((b.share ?? 1) * 100)}%` }} /></span>
-          <small>{buffClock(b.left)}{big && b.share != null && <> · {Math.round(b.share * 100)}%</>}</small>
+          <small>{buffClock(b.left)}</small>
         </span>
       ))}
     </span>
@@ -310,7 +315,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           <span className="hint">{words("浏览器读经验条、金币、拾取和药水，画面不上传。", "The browser reads EXP, mesos, pickups and potions; nothing is uploaded.")}</span>
         </div>
       )}
-      {s.on && <b>{words("网页读屏", "Screen reader")}</b>}
+      {s.on && <b>{words("一根蕉·蕉记", "Banana · Jiaoji")}</b>}
       {s.on && priced?.map_name && <span className="map" data-screen-map>{priced.map_name}</span>}
       {s.on && live && (
         <span className="stats" data-screen-stats>

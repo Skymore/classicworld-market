@@ -11,7 +11,7 @@ import { RunDetail, Spark, big, clock, signed, span, when, type Comparison, type
 import { GrindHistory } from "../components/grind-history";
 import { listedRun } from "../components/grind-periods";
 import { GrindShare } from "../components/grind-share";
-import { ScreenTracker } from "../components/grind-screen";
+import { ScreenTracker, useScreenRecording } from "../components/grind-screen";
 import { embeddedHost } from "../lib/embed";
 import { copyCard, drawCard, saveCard } from "../lib/grind-card";
 import { LiveView as ClientLive } from "../../desktop/grind-live";
@@ -73,6 +73,7 @@ function Hub() {
   const everyone = tab === "all";
   const signedIn = !!useAccount().data?.signed_in;
   const settings = tab === "settings" && signedIn;
+  const runs = tab === "runs";
   // In the collector (its own 刷图 tabs are the navigation) only the page itself.
   if (embeddedHost) return <section className="stall">{board ? <Leaderboard /> : everyone ? <EveryoneRuns /> : <MyRuns />}</section>;
   return (
@@ -82,13 +83,14 @@ function Hub() {
         <div className="stall-bar grind-site-bar">
           <h1>{words("刷图", "Grind")}</h1>
           <nav>
-            <button aria-pressed={!board && !everyone && !settings} onClick={() => navigate("/grind")}>{words("我的记录", "My runs")}</button>
+            <button aria-pressed={!board && !everyone && !settings && !runs} onClick={() => navigate("/grind")}>{words("蕉记", "Jiaoji")}</button>
+            <button aria-pressed={runs} onClick={() => navigate("/grind?tab=runs")}>{words("我的记录", "My runs")}</button>
             <button aria-pressed={board} onClick={() => navigate("/grind?tab=board")}>{words("地图效率榜", "Map leaderboard")}</button>
             <button aria-pressed={everyone} onClick={() => navigate("/grind?tab=all")}>{words("全部用户", "Everyone")}</button>
             {signedIn && <button aria-pressed={settings} onClick={() => navigate("/grind?tab=settings")}>{words("设置", "Settings")}</button>}
           </nav>
         </div>
-        {board ? <Leaderboard /> : everyone ? <EveryoneRuns /> : settings ? <SiteSettings /> : <MyRuns />}
+        {board ? <Leaderboard /> : everyone ? <EveryoneRuns /> : settings ? <SiteSettings /> : runs ? <MyRuns /> : <Record />}
       </section>
     </>
   );
@@ -126,7 +128,7 @@ function LiveStrip({ runs }: { runs: OpenRun[] }) {
       {runs.map((run) => (
         <SiteLink key={run.id} className="grind-live-card" href={`/grind/live/${run.id}`}>
           <LiveBadge run={run} />
-          <span className="who"><b>{run.map_name || (screenRun(run) ? words("网页读屏", "Screen reader") : "—")}</b> <small>{[run.character?.name, run.job_name].filter(Boolean).join(" · ")} {run.level != null ? `Lv ${run.level}` : ""}</small></span>
+          <span className="who"><b>{run.map_name || (screenRun(run) ? words("蕉记", "Jiaoji") : "—")}</b> <small>{[run.character?.name, run.job_name].filter(Boolean).join(" · ")} {run.level != null ? `Lv ${run.level}` : ""}</small></span>
           <span><small>{words("时长", "Length")}</small> {span(run.active_seconds, en)}</span>
           <span><small>{words("经验", "EXP")}</small> {big(run.exp_per_hour, en)}<small>/{words("时", "h")}</small></span>
           <span className={run.net_per_hour ? "money" : undefined}><small>{words("收益", "Profit")}</small> {signed(run.net_per_hour, en)}<small>/{words("时", "h")}</small></span>
@@ -222,7 +224,7 @@ function LiveEnded({ watch = false }: { watch?: boolean }) {
   const words = useWords();
   return <div className="grind-empty"><p>{words("这一场已经结束，或者客户端已离线。", "This run has ended or the client went offline.")}
     {!watch && words("结束的记录会出现在「我的记录」里。", " Finished runs appear under My runs.")}</p>
-    {!watch && <SiteLink className="btn" href="/grind">{words("我的记录", "My runs")}</SiteLink>}</div>;
+    {!watch && <SiteLink className="btn" href="/grind?tab=runs">{words("我的记录", "My runs")}</SiteLink>}</div>;
 }
 
 function MyRuns() {
@@ -234,10 +236,46 @@ function MyRuns() {
   const open = live.data?.runs || [];
   const runs = query.data?.runs || [];
   if (account.isLoading) return <Loading />;
-  if (!signedIn)
+  if (!signedIn) return <Intro />;
+  if (query.isLoading) return <Loading />;
+  if (query.isError) return <ErrorState retry={() => void query.refetch()} />;
+  if (!runs.length)
     return (
       <>
-      {!embeddedHost && <ScreenTracker csrf="" signedIn={false} />}
+      <LiveStrip runs={open} />
+      {!open.length && <div className="grind-empty">
+        <p>{words("还没有同步的记录。在「蕉记」共享游戏窗口，或在客户端「账号」里登录这个账号，刷完的每一场都会出现在这里。", "No runs yet. Share the game window under Jiaoji, or sign in to this account in the client's Account tab, and every finished run appears here.")}</p>
+        <SiteLink className="btn primary" href={DOWNLOAD}>{words("下载客户端", "Download the client")}</SiteLink>
+      </div>}
+      </>
+    );
+  return (
+    <>
+    <LiveStrip runs={open} />
+    <GrindHistory runs={runs} t={words} english={en} idOf={(run) => String(run.row)} shared={(run) => !!run.share_code}
+      row={(run, className, children) => <SiteLink className={className} href={`/grind/run/${run.row}`}>{children}</SiteLink>} />
+    </>
+  );
+}
+
+/** The default tab: read the shared game window here, the account's open runs under it. */
+function Record() {
+  const account = useAccount();
+  const signedIn = !!account.data?.signed_in;
+  const live = useLive(signedIn);
+  const recording = useScreenRecording();
+  if (account.isLoading) return <Loading />;
+  return (
+    <>
+    <ScreenTracker csrf={account.data?.csrf || ""} signedIn={signedIn} />
+    {signedIn ? <LiveStrip runs={(live.data?.runs || []).filter((run) => !(recording && screenRun(run)))} /> : <Intro />}
+    </>
+  );
+}
+
+function Intro() {
+  const words = useWords();
+  return (
       <div className="grind-intro">
         <div className="grind-intro-text">
           <h2>{words("每一次刷图，自动记下来", "Every grind, recorded for you")}</h2>
@@ -252,29 +290,6 @@ function MyRuns() {
           <img className="over" src="/web/img/client/overlay.webp" width={260} height={288} alt="" decoding="async" />
         </div>
       </div>
-      </>
-    );
-  const tracker = embeddedHost ? null : <ScreenTracker csrf={account.data?.csrf || ""} signedIn />;
-  if (query.isLoading) return <Loading />;
-  if (query.isError) return <ErrorState retry={() => void query.refetch()} />;
-  if (!runs.length)
-    return (
-      <>
-      {tracker}
-      <LiveStrip runs={open} />
-      {!open.length && <div className="grind-empty">
-        <p>{words("还没有同步的记录。在客户端「账号」里登录这个账号，刷完的每一场都会出现在这里。", "No runs yet. Sign in to this account in the client's Account tab and every finished run appears here.")}</p>
-        <SiteLink className="btn primary" href={DOWNLOAD}>{words("下载客户端", "Download the client")}</SiteLink>
-      </div>}
-      </>
-    );
-  return (
-    <>
-    {tracker}
-    <LiveStrip runs={open} />
-    <GrindHistory runs={runs} t={words} english={en} idOf={(run) => String(run.row)} shared={(run) => !!run.share_code}
-      row={(run, className, children) => <SiteLink className={className} href={`/grind/run/${run.row}`}>{children}</SiteLink>} />
-    </>
   );
 }
 

@@ -138,14 +138,18 @@ try {
   assert.equal(pushed.exp, Math.round(0.0075 * 2693603), 'the gain between the two readings');
   assert.deepEqual(pushed.vitals, { hp: 1505, max_hp: 2124, mp: 915, max_mp: 1718 }, "the latest frame's HP and MP");
   assert.equal(await page.evaluate(() => window.__shared), 1);
-  // The open run is on the list as a live card, linking to its live page.
+  // Under 我的记录 the open run is a live card; on 蕉记 the panel above already shows it.
   await page.clock.runFor(10_000);
-  const card = page.locator('.grind-live-card');
-  await card.waitFor();
-  assert.match(await card.innerText(), /网页读屏/);
-  assert.match(await card.innerText(), /Lv 75/);
+  assert.equal(await page.locator('.grind-live-card').count(), 0, 'not shown twice while recording');
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-on.png') });
   assert.match(await panel.innerText(), /第2军营/, "the site's map");
+  await page.getByRole('button', { name: '我的记录' }).click();
+  const card = page.locator('.grind-live-card');
+  await card.waitFor();
+  assert.match(await card.innerText(), /蕉记/);
+  assert.match(await card.innerText(), /Lv 75/);
+  await page.getByRole('button', { name: '蕉记', exact: true }).click();
+  await panel.waitFor();
 
   // 小组件: the client's overlay card in its own window, with pause and end.
   const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator('[data-screen-widget]').click()]);
