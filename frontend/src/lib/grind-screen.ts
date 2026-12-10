@@ -334,7 +334,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261208-find-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261210-buffs-1", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.buffer) this.spare = m.buffer;
@@ -348,7 +348,9 @@ export class ScreenCapture {
         this.busy = false;
         const s = m.step?.status;
         this.last = { size: m.size ?? null, ms: Math.round(m.ms ?? 0), miss: m.step?.miss ?? null, status: s ?? null,
-          blocked: !!m.step?.blocked, templates: m.step?.templates ?? null };
+          blocked: !!m.step?.blocked, templates: m.step?.templates ?? null,
+          // The tray as read, without the pictures.
+          buffs: (m.step?.buffs ?? []).map(({ icon: _, ...b }: { icon?: string }) => b) };
         this.events.onStep({
           reading: s ? { level: s.level ?? null, exp_percent: s.exp_percent, hp: s.hp ?? null, mp: s.mp ?? null } : null,
           miss: m.step?.miss ?? null,

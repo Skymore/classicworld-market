@@ -7,7 +7,7 @@
 //      {type: "snapshot"}  (the last frame read, as PNG: only when the player presses 上传画面)
 // Out: {type: "ready"} | {type: "step", step, ms, size, buffer} | {type: "error", message, buffer?}
 //      | {type: "snapshot", blob}
-const READER_VERSION = '20261208-find-1';
+const READER_VERSION = '20261210-buffs-1';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))

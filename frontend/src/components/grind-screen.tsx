@@ -165,7 +165,7 @@ async function start() {
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
-      board.push(step.buffs, now);
+      board.push(step.reading ? step.buffs ?? [] : null, now);
       set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),

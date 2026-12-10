@@ -1,18 +1,20 @@
 // 网页读屏's buffs (frontend/src/lib/grind-buffs.ts): minutes and seconds read from the tray to
-// seconds left, the cast's length and its share, and one warning per cast.
+// seconds left, the cast's length and its share, one warning per cast, pictures kept by id, and
+// the same cast across a while out of the tray.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BuffBoard, buffClock } from '../../frontend/src/lib/grind-buffs.ts';
 
 const noIcon = () => null;
+const board3 = () => new BuffBoard(() => 3, noIcon);
 /** Frames 0.1 s apart from `from` to `to`, each showing `read` for buff 1 (and any others). */
 const feed = (board, from, to, read, others = []) => {
-  for (let t = from; t < to - 1e-9; t += 0.1) board.push([{ id: 1, ...read }, ...others], t, noIcon);
+  for (let t = from; t < to - 1e-9; t += 0.1) board.push([{ id: 1, ...read }, ...others], t);
 };
 
 test('a cast seen from its start: exact once the minutes tick', () => {
-  const board = new BuffBoard(() => 3);
-  board.push([{ id: 9, minutes: 1 }], 0, noIcon); // on before the run: a first frame
+  const board = board3();
+  board.push([{ id: 9, minutes: 1 }], 0); // on before the run: a first frame
   feed(board, 0.1, 10, { minutes: 4 }); // cast at 0.1 s: shows 4 (240-299 s left)
   let [b] = board.list().filter((x) => x.id === 1);
   assert.ok(b.left >= 240 && b.left < 300);
@@ -25,10 +27,10 @@ test('a cast seen from its start: exact once the minutes tick', () => {
 });
 
 test('one misread frame changes nothing; a cast again starts over', () => {
-  const board = new BuffBoard(() => 3);
-  board.push([], 0, noIcon);
+  const board = board3();
+  board.push([], 0);
   feed(board, 0.1, 5, { seconds: 30 });
-  board.push([{ id: 1, minutes: 9 }], 5, noIcon); // a misread
+  board.push([{ id: 1, minutes: 9 }], 5); // a misread
   feed(board, 5.1, 6, { seconds: 25 });
   let [b] = board.list();
   assert.ok(b.left <= 25, String(b.left));
@@ -40,14 +42,45 @@ test('one misread frame changes nothing; a cast again starts over', () => {
 
 test('a buff under the warning line warns once per cast, and is gone when it leaves', () => {
   const warned = [];
-  const board = new BuffBoard(() => 3);
+  const board = board3();
   board.onWarn = (b) => warned.push(b.id);
-  board.push([], 0, noIcon);
+  board.push([], 0);
   for (let s = 10; s >= 1; s--) feed(board, 11 - s, 12 - s, { seconds: s });
   assert.deepEqual(warned, [1]);
   assert.equal(board.list()[0].warn, true);
-  board.push([], 15, noIcon);
+  board.push([], 15);
   assert.equal(board.list().length, 0);
+});
+
+test('the seconds not read under a minute: it counts on down and still warns', () => {
+  const warned = [];
+  const board = board3();
+  board.onWarn = (b) => warned.push(b.id);
+  board.push([], 0);
+  feed(board, 0.1, 10, { minutes: 2 });
+  feed(board, 10, 70, { minutes: 1 }); // ticks to 1 at 10 s: 120 s left then
+  feed(board, 70, 128, {}); // the yellow seconds not read
+  const [b] = board.list();
+  assert.ok(Math.abs(b.left - (120 - (127.9 - 10.1))) < 0.5, String(b.left));
+  assert.deepEqual(warned, [1]);
+});
+
+test('out of the tray for a while and back: the same cast and its picture', () => {
+  const board = new BuffBoard(() => 3, (b64) => 'data:' + b64);
+  board.push([], 0);
+  board.push([{ id: 1, minutes: 4, icon: 'A' }], 0.1);
+  feed(board, 0.2, 10, { minutes: 4 });
+  feed(board, 10, 30, { minutes: 3 }); // tick: exact from here
+  const total = board.list()[0].total;
+  for (let t = 30; t < 33; t += 0.1) board.push(null, t); // the tray not read: no change
+  assert.equal(board.list().length, 1);
+  for (let t = 33; t < 40; t += 0.1) board.push([], t); // a loading screen
+  assert.equal(board.list().length, 0);
+  feed(board, 40, 41, { minutes: 3 }); // back, without its picture
+  const [b] = board.list();
+  assert.equal(b.icon, 'data:A');
+  assert.equal(b.total, total, 'not a new cast');
+  assert.ok(Math.abs(b.left - (240 - (40.9 - 10.1))) < 0.5, String(b.left));
 });
 
 test('time left reads like the game', () => {

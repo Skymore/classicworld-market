@@ -4,7 +4,10 @@
 // - minutes m show while m*60 <= left < (m+1)*60; when they tick down to m the buff has exactly
 //   (m+1)*60 left, so from then on the seconds are known, not guessed;
 // - a buff that shows up during the run, or comes back with more time than it had (cast again),
-//   starts a cast: its length is what it had then, made exact at its first minute tick.
+//   starts a cast: its length is what it had then, made exact at its first minute tick;
+// - one that leaves the tray for a while (a map's loading screen, the tray misread) and comes
+//   back with no more time than it had is the same cast, counting on;
+// - frames where the tray was not read at all (no status bar) change nothing.
 // A reading counts once it is read twice in a row (a frame that misreads changes nothing).
 
 export type BuffRead = { id: number; minutes?: number; seconds?: number; icon?: string };
@@ -22,17 +25,21 @@ export type BuffView = {
   warn: boolean;
 };
 
-/** Gone from the tray this long: ended. */
+/** Out of the tray this long: not shown. */
 const GONE_S = 2;
+/** Kept this long out of the tray, to go on with the same cast if it comes back (the reader
+ * keeps a picture's id for 30 s). */
+const KEEP_S = 35;
 /** More than this many seconds above what it had: cast again. */
 const RECAST_S = 20;
+/** Minutes not read again for this long: the tray shows seconds now (unread), or nothing. */
+const STALE_S = 1;
 
 type State = {
   id: number;
-  icon: string | null;
   seen: number;
-  /** The last reading in seconds-left form, its kind, and when it was first read. */
-  value: { kind: "m" | "s"; n: number; at: number } | null;
+  /** The last reading in seconds-left form, its kind, when it was first read and last read. */
+  value: { kind: "m" | "s"; n: number; at: number; last: number } | null;
   pending: { kind: "m" | "s"; n: number } | null;
   /** A minute tick: the minutes it ticked to and when. */
   tick: { m: number; at: number } | null;
@@ -58,35 +65,48 @@ function rgbaUrl(base64: string): string | null {
 
 export class BuffBoard {
   private buffs = new Map<number, State>();
+  /** Pictures by id, kept as long as the board: the reader sends one when an id is new or back. */
+  private icons = new Map<number, string>();
   private started: number | null = null;
+  private now = 0;
   /** Called once per cast when a buff falls under the warning line. */
   onWarn: ((buff: BuffView) => void) | null = null;
 
   private warnSeconds: () => number;
-  constructor(warnSeconds: () => number) {
+  private icon: (b64: string) => string | null;
+  constructor(warnSeconds: () => number, icon: (b64: string) => string | null = rgbaUrl) {
     this.warnSeconds = warnSeconds;
+    this.icon = icon;
   }
 
-  /** One frame's tray at wall time `now` (seconds). */
-  push(reads: BuffRead[] | undefined, now: number, icon: (b64: string) => string | null = rgbaUrl) {
+  /** One frame's tray at wall time `now` (seconds); null when the tray was not read. */
+  push(reads: BuffRead[] | null | undefined, now: number) {
+    this.now = now;
+    if (reads === null) {
+      // Not read: those on stay on (counting down) until they would have run out.
+      for (const b of this.buffs.values()) if (now - b.seen <= GONE_S && (!b.value || b.left > 0)) b.seen = now;
+    }
     const first = this.started === null;
     this.started ??= now;
     for (const r of reads || []) {
       let b = this.buffs.get(r.id);
       if (!b) {
-        b = { id: r.id, icon: null, seen: now, value: null, pending: null, tick: null, cast: first ? null : now, total: null, left: 0, warned: false };
+        b = { id: r.id, seen: now, value: null, pending: null, tick: null, cast: first ? null : now, total: null, left: 0, warned: false };
         this.buffs.set(r.id, b);
       }
-      if (r.icon && !b.icon) b.icon = icon(r.icon);
+      if (r.icon && !this.icons.has(r.id)) {
+        const url = this.icon(r.icon);
+        if (url) this.icons.set(r.id, url);
+      }
       b.seen = now;
       const read = r.seconds != null ? { kind: "s" as const, n: r.seconds } : r.minutes != null ? { kind: "m" as const, n: r.minutes } : null;
       if (!read) continue;
       const same = (a: { kind: string; n: number } | null) => !!a && a.kind === read.kind && a.n === read.n;
-      if (same(b.value)) { b.pending = null; continue; }
+      if (same(b.value)) { b.value!.last = now; b.pending = null; continue; }
       if (!same(b.pending)) { b.pending = read; continue; }
       b.pending = null;
       const before = b.value;
-      b.value = { ...read, at: now };
+      b.value = { ...read, at: now, last: now };
       if (read.kind === "m" && before?.kind === "m" && before.n === read.n + 1) b.tick = { m: read.n, at: now };
       const left = this.estimate(b, now);
       // Back with more time than it had: cast again.
@@ -94,18 +114,18 @@ export class BuffBoard {
         b.cast = now;
         b.total = null;
         b.warned = false;
-        b.tick = read.kind === "m" ? null : b.tick;
       }
       b.left = left;
       if (b.cast !== null && b.total === null) b.total = left;
     }
     for (const [id, b] of this.buffs) {
-      if (now - b.seen > GONE_S) { this.buffs.delete(id); continue; }
+      if (now - b.seen > KEEP_S) { this.buffs.delete(id); continue; }
       if (!b.value) continue;
       b.left = this.estimate(b, now);
       // The length, exact once a minute tick shows when it had a whole number of minutes left.
       if (b.cast !== null && b.tick && b.tick.at >= b.cast) b.total = (b.tick.m + 1) * 60 + (b.tick.at - b.cast);
       else if (b.cast === null) b.total = Math.max(b.total ?? 0, b.left);
+      if (now - b.seen > GONE_S) continue;
       const view = this.view(b);
       if (view.warn && !b.warned) {
         b.warned = true;
@@ -118,23 +138,25 @@ export class BuffBoard {
     const v = b.value!;
     if (v.kind === "s") return Math.max(0, v.n - (now - v.at));
     const lo = v.n * 60, hi = lo + 60;
-    if (b.tick && b.tick.m === v.n) return Math.max(lo, hi - (now - b.tick.at));
-    // No tick seen at this minute: from the middle of the minute.
-    return Math.max(lo, lo + 30 - (now - v.at));
+    // From its tick at this minute, or else from the middle of the minute.
+    const left = b.tick && b.tick.m === v.n && b.tick.at >= v.at ? hi - (now - b.tick.at) : lo + 30 - (now - v.at);
+    // Still showing these minutes: at least that many. No longer read (the seconds under a
+    // minute were not read, or it is out of the tray): it counts on down.
+    return now - v.last > STALE_S ? Math.max(0, left) : Math.max(lo, left);
   }
 
   private view(b: State): BuffView {
     const total = b.total && b.total > 0 ? b.total : null;
     return {
-      id: b.id, icon: b.icon, left: b.left, total,
+      id: b.id, icon: this.icons.get(b.id) ?? null, left: b.left, total,
       share: total ? Math.min(1, Math.max(0, b.left / total)) : null,
       warn: !!b.value && b.left <= this.warnSeconds(),
     };
   }
 
-  /** The buffs on now, in the order first seen. */
+  /** The buffs in the tray now, in the order first seen. */
   list(): BuffView[] {
-    return [...this.buffs.values()].filter((b) => b.value).map((b) => this.view(b));
+    return [...this.buffs.values()].filter((b) => b.value && this.now - b.seen <= GONE_S).map((b) => this.view(b));
   }
 }
 
