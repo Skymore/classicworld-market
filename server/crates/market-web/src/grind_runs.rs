@@ -1137,10 +1137,18 @@ async fn admin(state: &AppState, headers: &HeaderMap) -> Result<i64, Response> {
     }
 }
 
-/// (runs, updated at, collector, owner's nickname) of a live row.
-type LiveRow = (Value, f64, i64, Option<String>);
-/// (run id, summary, collector, owner's nickname).
-type OwnedRun = (i64, Value, i64, Option<String>);
+/// (runs, updated at, collector, owner's nickname, owner's sign-in) of a live row.
+type LiveRow = (Value, f64, i64, Option<String>, Option<String>);
+/// (run id, summary, collector, owner's nickname, owner's sign-in).
+type OwnedRun = (i64, Value, i64, Option<String>, Option<String>);
+
+/// How the owner signs in (user name, else Google address), for admins: a temporary
+/// nickname says nothing about who it is, and the screen reader has no character name.
+const OWNER_SIGN_IN: &str = "COALESCE((SELECT username FROM account_passwords WHERE account_id = a.id), a.email)";
+
+fn owner_json(collector: i64, nickname: &Option<String>, sign_in: &Option<String>) -> Value {
+    json!({"collector": collector, "nickname": nickname, "account": sign_in})
+}
 
 /// Without names, for everyone who is not an admin: the character, the account, party
 /// members in the damage table (本人 / 队友 1, 2…), who found a drop, the share code.
@@ -1230,33 +1238,32 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
 }
 
 async fn overview(state: &AppState, full: bool) -> Response {
-    let live: Result<Vec<LiveRow>, _> = sqlx::query_as(
-        "SELECT l.runs, extract(epoch FROM l.updated_at)::float8, l.collector_id, a.nickname
+    let live: Result<Vec<LiveRow>, _> = sqlx::query_as(&format!(
+        "SELECT l.runs, extract(epoch FROM l.updated_at)::float8, l.collector_id, a.nickname, {OWNER_SIGN_IN}
          FROM grind_live l JOIN collectors c ON c.id = l.collector_id LEFT JOIN accounts a ON a.id = c.account_id
-         WHERE l.updated_at > now() - make_interval(secs => $1) ORDER BY l.updated_at DESC",
-    )
+         WHERE l.updated_at > now() - make_interval(secs => $1) ORDER BY l.updated_at DESC"
+    ))
     .bind(LIVE_SECONDS)
     .fetch_all(&state.db)
     .await;
-    let runs: Result<Vec<OwnedRun>, _> = sqlx::query_as(
+    let runs: Result<Vec<OwnedRun>, _> = sqlx::query_as(&format!(
         "SELECT r.id, r.summary - 'rate_history' - 'loot' - 'consumables' - 'segments' - 'attacks' - 'casts' - 'mobs' - 'drops' - 'finds'
-                - 'recent' - 'buffs' - 'combat' - 'damage', r.collector_id, a.nickname
+                - 'recent' - 'buffs' - 'combat' - 'damage', r.collector_id, a.nickname, {OWNER_SIGN_IN}
          FROM grind_runs r JOIN collectors c ON c.id = r.collector_id LEFT JOIN accounts a ON a.id = c.account_id
-         ORDER BY r.started_at DESC LIMIT 300",
-    )
+         ORDER BY r.started_at DESC LIMIT 300"
+    ))
     .fetch_all(&state.db)
     .await;
     let (live, runs) = match (live, runs) {
         (Ok(l), Ok(r)) => (l, r),
         (Err(e), _) | (_, Err(e)) => return internal(e),
     };
-    let owner = |collector: i64, nickname: &Option<String>| json!({"collector": collector, "nickname": nickname});
     let mut open = Vec::new();
-    for (list, at, collector, nickname) in &live {
+    for (list, at, collector, nickname, sign_in) in &live {
         for mut run in list.as_array().cloned().unwrap_or_default() {
             if let Some(object) = run.as_object_mut() {
                 object.insert("live_at".into(), json!(at));
-                object.insert("owner".into(), owner(*collector, nickname));
+                object.insert("owner".into(), owner_json(*collector, nickname, sign_in));
             }
             if !full {
                 anonymize(&mut run);
@@ -1266,10 +1273,10 @@ async fn overview(state: &AppState, full: bool) -> Response {
     }
     let finished: Vec<Value> = runs
         .into_iter()
-        .map(|(id, mut run, collector, nickname)| {
+        .map(|(id, mut run, collector, nickname, sign_in)| {
             if let Some(object) = run.as_object_mut() {
                 object.insert("row".into(), json!(id));
-                object.insert("owner".into(), owner(collector, &nickname));
+                object.insert("owner".into(), owner_json(collector, &nickname, &sign_in));
             }
             if !full {
                 anonymize(&mut run);
@@ -1300,15 +1307,15 @@ async fn one_run(state: &AppState, id: &str, full: bool) -> Response {
     let Ok(id) = id.parse::<i64>() else {
         return error(StatusCode::NOT_FOUND, "Not found");
     };
-    let row: Result<Option<(Value, i64, Option<String>)>, _> = sqlx::query_as(
-        "SELECT r.summary, r.collector_id, a.nickname FROM grind_runs r JOIN collectors c ON c.id = r.collector_id
-         LEFT JOIN accounts a ON a.id = c.account_id WHERE r.id=$1",
-    )
+    let row: Result<Option<(Value, i64, Option<String>, Option<String>)>, _> = sqlx::query_as(&format!(
+        "SELECT r.summary, r.collector_id, a.nickname, {OWNER_SIGN_IN} FROM grind_runs r JOIN collectors c ON c.id = r.collector_id
+         LEFT JOIN accounts a ON a.id = c.account_id WHERE r.id=$1"
+    ))
     .bind(id)
     .fetch_optional(&state.db)
     .await;
     match row {
-        Ok(Some((mut run, collector, nickname))) => {
+        Ok(Some((mut run, collector, nickname, sign_in))) => {
             let _ = name_maps(&state.db, std::slice::from_mut(&mut run)).await;
             let compare = comparison(&state.db, &run, unix_now()).await.ok().flatten();
             if !full {
@@ -1318,7 +1325,7 @@ async fn one_run(state: &AppState, id: &str, full: bool) -> Response {
             }
             Json(
                 json!({"row": id, "run": run, "comparison": compare, "names": true,
-                        "owner": {"collector": collector, "nickname": nickname}}),
+                        "owner": owner_json(collector, &nickname, &sign_in)}),
             )
             .into_response()
         }

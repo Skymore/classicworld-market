@@ -304,9 +304,11 @@ function Intro() {
   );
 }
 
-type Owner = { collector: number; nickname: string | null };
+/** account: how the owner signs in (user name or Google address). */
+type Owner = { collector: number; nickname: string | null; account?: string | null };
 type AdminData = { live: (OpenRun & { owner?: Owner })[]; runs: (ListRun & { owner?: Owner })[]; names?: boolean };
-const ownerLabel = (owner?: Owner) => owner ? `${owner.nickname || "—"} · #${owner.collector}` : "";
+const ownerLabel = (owner?: Owner) =>
+  owner ? [owner.nickname || "—", owner.account, `#${owner.collector}`].filter(Boolean).join(" · ") : "";
 
 function useEveryone(refresh = false) {
   return useQuery<AdminData>({ queryKey: ["grind-everyone"], queryFn: () => getJson("/api/v1/grind/everyone"),

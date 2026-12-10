@@ -84,7 +84,7 @@ class Update1124Test(unittest.TestCase):
             self.assertEqual(game_opcodes.client_index(new, 3), old, new)
         at = game_opcodes.UPDATE_AT_1124
         self.assertEqual([game_opcodes.version(t) for t in (game_opcodes.UPDATE_AT - 1, at - 1, at + 1)], [0, 1, 3])
-        self.assertEqual(game_opcodes.normalize(message(0x5F2, b'k')), message(0x5F5, b'k'))   # live: the latest
+        self.assertEqual(game_opcodes.normalize(message(0x5F2, b'k'), 3), message(0x5F5, b'k'))
 
     def test_recordings_renumbered_with_the_11_18_map_after_11_24_are_redone(self):
         from grind_frames import recorded_index
@@ -118,6 +118,34 @@ class Update1124Test(unittest.TestCase):
         for old in (0x3C9, 0x3D4, 0x44D, 0x5F5):
             self.assertEqual(server_payload(dict(late, h=message(old).hex()))[:2], struct.pack('<H', old), hex(old))
         self.assertEqual(server_payload(dict(early, h=message(0x5F5).hex()))[:2], struct.pack('<H', 0x5F5))   # same elsewhere
+
+class Update1209Test(unittest.TestCase):
+    def test_the_12_09_games_numbers_read_as_before(self):
+        # Read off recordings from both sides of the 2026-12-09 update (collectors 30-32).
+        for new, old in ((0x1A3, 0x1A9), (0x1A0, 0x1A6), (0x7E, 0x7E), (0x7F, 0x7F), (0x8B, 0x8B), (0x72, 0x72),
+                         (0xA6, 0xA7), (0xAC, 0xAE), (0x3BC, 0x3C9), (0x3C7, 0x3D4), (0x3C8, 0x3D5), (0x440, 0x44D),
+                         (0x464, 0x471), (0x467, 0x472), (0x5E8, 0x5F5), (0x2A0, 0x2A8), (0x227, 0x22D)):
+            self.assertEqual(game_opcodes.renumber(new, 4), old, hex(new))
+        self.assertEqual(game_opcodes.normalize(message(0x5E8, b'k')), message(0x5F5, b'k'))   # live: the latest
+        # Not seen since the update: the stalls stay unknown rather than guessed.
+        for new in range(0x56A, 0x572):
+            self.assertEqual(game_opcodes.renumber(new, 4) & 0xF000, game_opcodes.UNKNOWN, hex(new))
+        for new, old in ((20, 20), (26, 26), (27, 27), (28, 28), (70, 73), (115, 119), (205, 212), (310, 321)):
+            self.assertEqual(game_opcodes.client_index(new, 4), old, new)
+        at = game_opcodes.UPDATE_AT_1209
+        self.assertEqual([game_opcodes.version(t) for t in (at - 1, at + 1)], [3, 4])
+
+    def test_recordings_of_the_12_09_game_by_older_collectors_are_redone(self):
+        from grind_frames import recorded_index
+        at = game_opcodes.UPDATE_AT_1209
+        # v0.8.25 read the new snapshot 0x1A3 with the 11-24 map (as unknown) and wrote n=3.
+        stale = dict(t=at + 60, s='a', n=3, h=message(game_opcodes.renumber(0x1A3, 3)).hex())
+        self.assertEqual(server_payload(stale)[:2], struct.pack('<H', 0x1A9))
+        self.assertEqual(server_payload(dict(stale, h=message(0x1A9).hex(), t=at - 60))[:2], struct.pack('<H', 0x1A9))
+        pet = dict(t=at + 60, s='a', c=1, n=3, i=game_opcodes.client_index(310, 3), h='00')
+        self.assertEqual(recorded_index(pet), 321)
+        self.assertEqual(recorded_index(dict(pet, n=4, i=321)), 321)
+
 
 if __name__ == '__main__':
     unittest.main()

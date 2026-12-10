@@ -64,6 +64,34 @@ CLIENT_BLOCKS_1124 = (
     (831, 867, -2),       # 830s on: one more
 )
 
+# The 2026-12-09 update, read off recordings from both sides (collectors 30-32; the 11-24
+# game's number -> the 12-09 game's): 0x000-0x098 unchanged, the party 0xA7 -> 0xA6 (-1 from
+# there), entering a map 0x1A5 -> 0x1A3 (-2 from 0x190), 0x27F -> 0x27A (-5), mobs
+# 0x3C4/0x3CF/0x448 -> 0x3BC/0x3C7/0x440 and a drop 0x46C -> 0x464, leaving the ground
+# 0x46F -> 0x467 (-8), the key table 0x5F2 -> 0x5E8 (-10). Not seen after the update, so not
+# mapped: 0x099-0x0A6, the stalls (0x574-0x578, between -8 and -10), the 830s of the mapping
+# table. Runs from then on had no map, level or character (the snapshot went unread).
+BLOCKS_1209 = (
+    (0x000, 0x098, 0),
+    (0x0A7, 0x0A9, -1),   # the party 0xA7
+    (0x0AD, 0x0CB, -2),
+    (0x18C, 0x18C, -5),
+    (0x194, 0x22F, -6),   # entering a map 0x1A6/0x1A9 -> 0x1A0/0x1A3
+    (0x279, 0x2BC, -8),
+    (0x3C9, 0x44D, -13),  # mobs: appear 0x3BC, leave 0x3C7, hit 0x440
+    (0x471, 0x471, -13),  # an item dropping 0x464
+    (0x472, 0x472, -11),  # leaving the ground 0x467
+    (0x5CB, 0x62E, -13),  # the key table 0x5F5 -> 0x5E8
+)
+CLIENT_BLOCKS_1209 = (
+    (0, 32, 0),           # moving 20, attacks 26-28
+    (73, 77, -3),         # potions by hand 73 -> 70
+    (118, 142, -4),       # skills 119 -> 115
+    (154, 191, -5),
+    (207, 224, -7),       # key settings 212 -> 205
+    (296, 531, -11),      # a pet's potion 321 -> 310
+)
+
 # The updates went live between these (local time, our recordings).
 # 2026-11-18: the last snapshot with the old number at 05:03:53, the first new at 20:07:57.
 # 2026-11-24: the last old recording at 07:00:35, the first new one at 12:28:51.
@@ -72,6 +100,9 @@ UPDATE_AT_1124 = 1795536000.0   # 2026-11-24 08:00 local (PST), in the maintenan
 # v0.8.5 (the corrected 11-24 map, still written as n=2) went out just before this
 # (2026-11-25 02:58 local; this machine installed it at 02:59:45).
 FIXED_AT_1124 = 1795601880.0
+# 2026-12-09: the last old recording at 06:49, the first new one at 11:44 (runs from 11:04 on
+# had no map).
+UPDATE_AT_1209 = 1796832000.0   # 2026-12-09 08:00 local (PST), in the maintenance
 
 
 def _maps(blocks):
@@ -84,6 +115,7 @@ VERSIONS = (
     (UPDATE_AT, _maps(BLOCKS_1118), _maps(CLIENT_BLOCKS_1118)),
     (UPDATE_AT_1124, _maps(BLOCKS_1124_V081), _maps(CLIENT_BLOCKS_1124)),   # as v0.8.1-v0.8.4 wrote
     (UPDATE_AT_1124, _maps(BLOCKS_1124), _maps(CLIENT_BLOCKS_1124)),
+    (UPDATE_AT_1209, _maps(BLOCKS_1209), _maps(CLIENT_BLOCKS_1209)),
 )
 LATEST = len(VERSIONS)
 # The latest game's maps (older callers and tests read these).

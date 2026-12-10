@@ -49,7 +49,8 @@ class ReplayTracker(Tracker):
 # r14: the timeline's consumable cost (积分 subtracts it); r15: 南瓜派 at a fixed 750;
 # r16: the timeline's other (non-basic) drops, for 积分's optional term; r17: a change of
 # grinding map splits the record (apply_results), the wait before the end is idle time.
-REPLAY_VERSION = 'r18-2026-11-29'
+# r19: the 2026-12-09 game's numbers (game_opcodes), runs since had no map or character.
+REPLAY_VERSION = 'r19-2026-12-10'
 
 
 def file_start(path):
