@@ -45,9 +45,6 @@ class OverlayPointerTest(unittest.TestCase):
         self.assertEqual([r['id'] for r in self.pointer.regions], ['ok'])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class OverlayMouseTest(unittest.TestCase):
     def test_a_press_and_release_on_a_button_queues_its_click(self):
@@ -64,3 +61,130 @@ class OverlayMouseTest(unittest.TestCase):
             self.assertTrue(mouse.on_mouse(WM_LBUTTONUP, 1050, 715))
             self.assertFalse(mouse.on_mouse(WM_LBUTTONDOWN, 10, 10))       # outside: the game's
         self.assertEqual(mouse.jobs.get_nowait(), ('click', 'pause'))
+
+    def test_the_page_buttons_are_passed_on_to_the_hook_process(self):
+        from grind_overlay_mouse import OverlayMouse
+
+        class Service:
+            overlay_hwnd, overlay = 7, object()
+            def settings(self): return dict(overlay=dict(mouse_through=False))
+        mouse = OverlayMouse(Service())
+        sent = []
+        mouse.conn = type('Conn', (), {'send': lambda self, m: sent.append(m)})()
+        mouse.pointer.set_regions(REGIONS + ['junk'])
+        self.assertEqual(sent, [dict(regions=REGIONS)])
+        self.assertEqual(mouse.state(), dict(hwnd=7, through=False))
+        Service.overlay = None                                          # closed: no window to hook for
+        self.assertEqual(mouse.state(), dict(hwnd=None, through=False))
+
+    def test_clicks_from_the_hook_process_are_run_and_its_end_falls_back_to_a_hook_here(self):
+        from unittest.mock import patch
+        from grind_overlay_mouse import OverlayMouse
+
+        class Conn:
+            def __init__(self): self.left = [['click', 'end'], ['moved'], ['junk'], 'x']
+            def recv(self):
+                if not self.left:
+                    raise EOFError
+                return self.left.pop(0)
+        mouse = OverlayMouse(object())
+        mouse.conn = Conn()
+        with patch.object(mouse, 'start_local') as local:
+            mouse.listen()
+        self.assertEqual([mouse.jobs.get_nowait(), mouse.jobs.get_nowait()], [('click', 'end'), ('moved',)])
+        self.assertTrue(mouse.jobs.empty())
+        local.assert_called_once()
+        mouse.stopping.set()                                            # ended on purpose: no fallback
+        mouse.conn = Conn(); mouse.conn.left = []
+        with patch.object(mouse, 'start_local') as local:
+            mouse.listen()
+        local.assert_not_called()
+
+
+class HookProcessTest(unittest.TestCase):
+    """The hook process (hook_main): told where the overlay is, it hooks only near it."""
+
+    def core(self):
+        from unittest.mock import patch
+        from grind_overlay_mouse import HookProcessCore
+        sent = []
+        core = HookProcessCore(sent.append)
+        core.update(dict(regions=REGIONS))
+        core.update(dict(hwnd=5, through=False))
+        found = patch('grind_overlay_mouse.window_of', side_effect=lambda hwnd: (hwnd, RECT, 1.0) if hwnd else None)
+        found.start()
+        self.addCleanup(found.stop)
+        return core, sent
+
+    def test_the_process_hooks_the_whole_time_the_overlay_takes_clicks(self):
+        # Installed only near the overlay, a quick move onto a button and click inside one
+        # poll would reach the game (review of !7): the process keeps it while the overlay is shown.
+        core, _ = self.core()
+        self.assertTrue(core.wanted((1100, 500)))                       # on it
+        self.assertTrue(core.wanted((400, 500)))                        # elsewhere too
+        self.assertTrue(core.wanted(None))
+        core.update(dict(hwnd=5, through=True))                         # clicks go through: never
+        self.assertFalse(core.wanted((1100, 500)))
+        core.on_mouse(WM_LBUTTONDOWN, 1050, 715)                        # (not taken: goes to the game)
+        self.assertFalse(core.wanted((1100, 500)))
+        core.update(dict(hwnd=None))                                    # overlay closed: never
+        self.assertFalse(core.wanted((1100, 500)))
+
+    def test_the_fallback_in_the_collector_hooks_only_near_the_overlay_or_a_held_press(self):
+        from unittest.mock import patch
+        from grind_overlay_mouse import OverlayMouse
+
+        class Service:
+            overlay_hwnd, overlay = 5, object()
+            def settings(self): return dict(overlay=dict(mouse_through=False))
+        mouse = OverlayMouse(Service())
+        mouse.pointer.set_regions(REGIONS)
+        with patch('grind_overlay_mouse.window_of', return_value=(5, RECT, 1.0)):
+            self.assertTrue(mouse.wanted((1100, 500)))                  # on it
+            self.assertTrue(mouse.wanted((1000 - 40, 300 - 40)))        # within ARM_MARGIN
+            self.assertFalse(mouse.wanted((400, 500)))                  # playing elsewhere: no hook
+            self.assertFalse(mouse.wanted(None))
+            mouse.on_mouse(WM_LBUTTONDOWN, 1050, 715)
+            self.assertTrue(mouse.wanted((400, 500)))                   # a press held: keep it
+            mouse.on_mouse(WM_LBUTTONUP, 400, 500)
+            self.assertFalse(mouse.wanted((400, 500)))
+
+    def test_the_process_ends_when_the_pipe_closes_even_before_its_hook_loop_is_ready(self):
+        import threading
+        from grind_overlay_mouse import HookProcessCore, listen_for_end, quit_thread
+
+        class Conn:
+            def __init__(self, left): self.left = left
+            def recv(self):
+                if not self.left:
+                    raise EOFError                                      # the collector ended
+                return self.left.pop(0)
+        core = HookProcessCore(lambda m: None)
+        ended = []
+        listen_for_end(Conn([dict(hwnd=9, through=False), dict(regions=REGIONS)]), core, end=ended.append)
+        self.assertEqual((core.hwnd, core.pointer.regions, ended), (9, REGIONS, [core]))
+        listen_for_end(Conn([None, dict(hwnd=1)]), core, end=ended.append)   # told to stop: the rest unread
+        self.assertEqual((core.hwnd, len(ended)), (9, 2))
+
+        # The quit waits for the loop's message queue, then retries a failed post.
+        posts, exits = [], []
+        def post(thread, message, w, l):
+            posts.append((thread, message))
+            return len(posts) >= 3
+        threading.Timer(0.05, lambda: (setattr(core, 'thread_id', 77), core.ready.set())).start()
+        self.assertTrue(quit_thread(core, post=post, exit=exits.append))
+        self.assertEqual((posts, exits), ([(77, 0x12)] * 3, []))
+        # Never taken: the process exits rather than linger.
+        self.assertFalse(quit_thread(core, post=lambda *a: 0, exit=exits.append, tries=2))
+        self.assertEqual(exits, [0])
+
+    def test_a_click_is_sent_back_to_the_collector(self):
+        core, sent = self.core()
+        self.assertTrue(core.on_mouse(WM_LBUTTONDOWN, 1050, 715))
+        self.assertTrue(core.on_mouse(WM_LBUTTONUP, 1050, 715))
+        self.assertFalse(core.on_mouse(WM_LBUTTONDOWN, 10, 10))
+        self.assertEqual(sent, [['click', 'pause']])
+
+
+if __name__ == '__main__':
+    unittest.main()
