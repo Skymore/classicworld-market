@@ -174,3 +174,36 @@ test('passive audio only on activation during combat, never on refresh or expiry
   push(65, []);
   assert.deepEqual(calls, ['+7']);
 });
+
+import catalogue from '../../frontend/src/lib/buff-signatures.ts';
+
+// Reconstruct just the sampled pixels from the shipped item sprites.
+function bottle(source) {
+  const samples = Buffer.from(catalogue.find(row => row.source === source).pixels, 'base64');
+  const image = Buffer.alloc(30 * 30 * 4);
+  let i = 0;
+  for (let y = 1; y < 30; y += 2) for (let x = 1; x < 30; x += 2) {
+    if (x < 13 && y >= 15) continue;
+    samples.copy(image, 4 * (30 * y + x), i, i + 4);
+    i += 4;
+  }
+  return image.toString('base64');
+}
+
+test('reused tray ids follow the new potion in both directions, including its clock and image', () => {
+  for (const [old, next] of [[-2002004, -2002000], [-2002000, -2002004]]) {
+    const board = new BuffBoard(() => 3, icon => icon);
+    const show = (at, source, minutes) => {
+      board.push([{ id: 7, minutes, icon: bottle(source) }], at);
+      board.push([{ id: 7, minutes }], at + 0.1);
+      return board.list()[0];
+    };
+    assert.equal(show(0, old, 1).identity.source, old);
+    board.push([], 2);
+    const current = show(9, next, 9);
+    assert.equal(current.identity.source, next);
+    assert.equal(current.icon, bottle(next));
+    assert.ok(current.left > 599);
+    assert.equal(board.list().length, 1);
+  }
+});

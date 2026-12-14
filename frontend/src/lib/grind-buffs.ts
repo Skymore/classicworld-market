@@ -104,15 +104,26 @@ export class BuffBoard {
     if (reads !== null) this.started ??= now;
     for (const r of reads || []) {
       let b = this.buffs.get(r.id);
-      const identity = r.icon && !b?.identity
+      const identity = r.icon
         ? identifyBuff(r.icon, r.seconds != null, [...this.buffs.values()].flatMap(v => v.identity ? [v.identity.source] : []))
         : undefined;
+      // The tracker compares icon borders and may recycle an id for a
+      // different bottle after a gap. A fresh picture supersedes cached
+      // identity, countdown and artwork together.
+      if (b?.identity && r.icon && (
+          (identity && identity.source !== b.identity.source && !identity.ambiguous) ||
+          (!identity && b.identity.source < 0 && now - b.seen > GONE_S))) {
+        this.buffs.delete(r.id);
+        this.icons.delete(r.id);
+        b = undefined;
+      }
       // A tracker id can change across a loading screen or a blinking icon.
       if (!b && identity) {
         const prior = [...this.buffs.values()].find(v => v.identity?.source === identity.source
           && !reads?.some(x => x.id === v.id));
         if (prior) {
           this.buffs.delete(prior.id);
+          this.icons.delete(prior.id);
           b = prior;
           b.id = r.id;
           this.buffs.set(r.id, b);

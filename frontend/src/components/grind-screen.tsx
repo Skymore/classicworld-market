@@ -13,7 +13,7 @@ import { useAccountGrindSettings } from "../lib/grind-settings";
 import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, screenFighting, summary, type Miss, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
 import { BuffAlerts } from "../../desktop/buff-alerts";
 import { say, chime, sayLowHp, setVoiceBase } from "../../desktop/overlay-card";
-import { language as currentLanguage } from "../../desktop/i18n";
+import { language as currentLanguage, setTextLanguage, type Lang } from "../../desktop/i18n";
 import type { Buff, GrindSettings, Live, LootRow, RunSummary } from "../../desktop/grind";
 import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
 import "./grind-screen.css";
@@ -377,6 +377,8 @@ function Guide({ close }: { close(): void }) {
 
 export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string; signedIn: boolean }) {
   const words = useWords(), { language } = usePreferences(), en = language === "en";
+  // Audio starts at capture time, before the widget or settings may mount.
+  setTextLanguage(language as Lang);
   const [settings, saveSettings] = useAccountGrindSettings();
   widgetSettings = settings;
   idleSeconds = settings.idle_seconds ?? 90;

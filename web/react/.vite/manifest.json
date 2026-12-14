@@ -183,8 +183,8 @@
       "_shared-DnU3joYG.js"
     ]
   },
-  "_main-DEixh7cB.js": {
-    "file": "chunks/main-DEixh7cB.js",
+  "_main-BOYlOIfS.js": {
+    "file": "chunks/main-BOYlOIfS.js",
     "name": "main",
     "imports": [
       "_shared-DnU3joYG.js",
@@ -456,7 +456,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-DEixh7cB.js"
+      "_main-BOYlOIfS.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -614,7 +614,7 @@
     ]
   },
   "src/pages/grind.tsx": {
-    "file": "chunks/grind-KU2PyFew.js",
+    "file": "chunks/grind-KMo-584r.js",
     "name": "grind",
     "src": "src/pages/grind.tsx",
     "isDynamicEntry": true,
@@ -783,7 +783,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-DEixh7cB.js"
+      "_main-BOYlOIfS.js"
     ]
   }
 }
