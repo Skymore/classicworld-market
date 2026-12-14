@@ -69,12 +69,15 @@ try {
           assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
         }
         assert.deepEqual(errors, []);
-        // A shared URL updates the saved preference on SSR and survives a link navigation.
+        // A shared theme is tab-scoped, including across SSR, navigation and reload.
+        const saved = await page.evaluate(() => localStorage.getItem('uiTheme'));
         const next = theme === 'dark' ? 'light' : 'dark';
         await page.goto(origin + '/search?kind=item&theme=' + next);
         await page.locator('#site-react-shell').waitFor({ state: 'attached' });
         await page.waitForFunction(() => document.documentElement.dataset.ready === '1');
-        assert.equal(await page.evaluate(() => localStorage.getItem('uiTheme')), next);
+        assert.equal(await page.evaluate(() => localStorage.getItem('uiTheme')), saved);
+        assert.equal(await page.evaluate(() => sessionStorage.getItem('cwm.view.theme')), next);
+        assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), next);
         await page.locator('a[href="/account"]:visible').first().click();
         await page.waitForURL('**/account');
         await page.waitForFunction(() => document.documentElement.dataset.ready === '1');

@@ -7,7 +7,7 @@ import vm from 'node:vm';
 // (`uiTheme`, `uiLang`) wins; `?theme=` / `?lang=` hold for the tab
 // (sessionStorage); older saved `theme` / `lang` values are ignored.
 const boot = await readFile(new URL('../js/lib/boot.js', import.meta.url), 'utf8');
-function start({ saved, legacy, query = '', system = 'light', blocked = false, accountTheme, session, languages = ['zh-CN'], savedLang, hour = 12, ssrLang } = {}) {
+function start({ pathname = '/', hints = [], saveData = false, saved, legacy, query = '', system = 'light', blocked = false, accountTheme, session, languages = ['zh-CN'], savedLang, hour = 12, ssrLang } = {}) {
   const values = new Map(saved === undefined ? [] : [['uiTheme', saved]]);
   if (legacy !== undefined) values.set('theme', legacy);
   if (savedLang !== undefined) values.set('uiLang', savedLang);
@@ -23,9 +23,9 @@ function start({ saved, legacy, query = '', system = 'light', blocked = false, a
   });
   class FixedDate extends Date { getHours() { return hour; } }
   vm.runInNewContext(boot, {
-    document: { documentElement: html, querySelector: () => ({ setAttribute() {} }), addEventListener() {} }, location: { search: query },
+    document: { documentElement: html, head: { appendChild(link) { hints.push(link); } }, createElement: () => ({}), querySelector: () => ({ setAttribute() {} }), addEventListener() {} }, location: { pathname, search: query },
     URLSearchParams, localStorage: storage(values), sessionStorage: storage(tab), innerWidth: 375, Date: FixedDate,
-    navigator: { languages },
+    navigator: { languages, connection: { saveData } },
     matchMedia: query => ({ matches: system === 'none' ? false : query.includes(system) }),
   });
   return { theme: html.dataset.theme, lang: html.dataset.lang, htmlLang: html.lang, saved: values.get('uiTheme'), tab: Object.fromEntries(tab) };
@@ -109,5 +109,23 @@ test('every static shell initializes its theme before stylesheets', async () => 
     const html = await readFile(new URL('../' + name, import.meta.url), 'utf8');
     const script = html.search(/<script src="\/web\/js\/lib\/boot\.js(?:\?[^"]*)?"><\/script>/);
     assert(script >= 0 && script < html.indexOf('<link rel="stylesheet"'), name);
+  }
+});
+
+
+test('only the guest recording page hints the intro images at low priority', () => {
+  for (const pathname of ['/grind', '/grind/']) {
+    const hints = [];
+    start({ pathname, hints });
+    assert.deepEqual(hints.map(h => [h.rel, h.as, h.fetchPriority, h.href]), [
+      ['preload', 'image', 'low', '/web/img/client/grind.webp'],
+      ['preload', 'image', 'low', '/web/img/client/overlay.webp'],
+    ]);
+  }
+  for (const other of [{ pathname: '/' }, { pathname: '/grind/run/3' }, { query: '?tab=runs' },
+    { query: '?embed=1&own=1' }, { accountTheme: 'dark' }, { saveData: true }]) {
+    const hints = [];
+    start({ pathname: '/grind', hints, ...other });
+    assert.deepEqual(hints, []);
   }
 });

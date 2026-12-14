@@ -62,6 +62,20 @@
   var query = new URLSearchParams(location.search);
   var read = function (key) { try { return localStorage.getItem(key); } catch (e) { return null; } };
   var active = read('cwm.preferences.account.v1');
+  // Guest recording view: these illustrations are otherwise discovered
+  // only after React and the account request. Never compete with modules.
+  if ((location.pathname === '/grind' || location.pathname === '/grind/') &&
+      !active && !query.has('tab') && !query.has('embed') &&
+      !(typeof navigator !== 'undefined' && navigator.connection && navigator.connection.saveData)) {
+    ['grind', 'overlay'].forEach(function (name) {
+      var image = document.createElement('link');
+      image.rel = 'preload';
+      image.as = 'image';
+      image.fetchPriority = 'low';
+      image.href = '/web/img/client/' + name + '.webp';
+      document.head.appendChild(image);
+    });
+  }
   var preferences = null;
   if (active && /^[A-Za-z0-9_-]{1,128}$/.test(active)) {
     try { preferences = JSON.parse(read('cwm.user-data.v1.' + active) || '{}').values || {}; } catch (e) { preferences = {}; }

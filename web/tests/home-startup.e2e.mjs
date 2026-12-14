@@ -111,7 +111,8 @@ try {
   assert.equal(await input.inputValue(), '药水');
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
   assert.equal(await page.evaluate(() => localStorage.getItem('uiTheme')), 'light', 'guest theme stays separate');
-  assert.equal(requests.filter(url => url === '/api/v1/account').length, 1, 'startup identity is reused by the account query');
+  assert.deepEqual(requests.filter(url => url.split('?')[0] === '/api/v1/account'),
+    ['/api/v1/account?stats=0'], 'startup reuses one lightweight identity request without loading contribution statistics');
   await watchRequest;
   assert(requests.some(url => url.includes('/api/v1/watchlist/listings') && url.includes('4010001')));
   assert(!requests.some(url => url.includes('/api/v1/watchlist/listings') && url.includes('2000002')));
