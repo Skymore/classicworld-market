@@ -315,21 +315,85 @@ pub(crate) async fn personal_stats(
     collector: Option<i64>,
 ) -> sqlx::Result<Value> {
     let mut tx = db.begin().await?;
+    // Keep account membership and shop data in the same snapshot across
+    // the summary read and the optional recount.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET LOCAL work_mem='32MB'")
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL statement_timeout='5s'")
         .execute(&mut *tx)
         .await?;
-    let (shops, quotes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*),coalesce(sum(quotes),0)::bigint
-         FROM contribution_shop_counts(
-           ARRAY(SELECT id FROM collectors WHERE account_id=$1 OR id=$2),0,now())",
-    )
-    .bind(account)
-    .bind(collector)
-    .fetch_one(&mut *tx)
-    .await?;
+    let totals: Option<(i64, i64)> = match (account, collector) {
+        (Some(id), None) => {
+            // Account summaries already merge devices. Only read history for
+            // shops whose summary does not cover this transaction's time.
+            let (mut shops, mut quotes, stale): (i64, i64, Option<Vec<i64>>) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE current AND quotes>0),
+                        coalesce(sum(quotes) FILTER (WHERE current),0)::bigint,
+                        array_agg(shop_id) FILTER (WHERE NOT current)
+                 FROM (
+                     SELECT shop_id,quotes,
+                            valid_from<=now() AND (valid_until IS NULL OR valid_until>now()) AS current
+                     FROM contribution_account_shops WHERE account_id=$1 AND NOT active_only
+                 ) shops",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(ids) = stale {
+                // Keep the device/shop index probe inside the lateral join.
+                let (extra_shops, extra_quotes): (i64, i64) = sqlx::query_as(
+                    "WITH devices AS MATERIALIZED (
+                         SELECT id FROM collectors WHERE account_id=$1
+                     )
+                     SELECT count(*) FILTER (WHERE n>0), coalesce(sum(n),0)::bigint
+                     FROM unnest($2::bigint[]) AS stale(shop)
+                     CROSS JOIN LATERAL (
+                         SELECT count(DISTINCT (r.slot,r.item_id,r.variant_id,r.price,r.bundle,r.stock)) AS n
+                         FROM devices d CROSS JOIN LATERAL (
+                             SELECT slot,item_id,variant_id,price,bundle,stock
+                             FROM contribution_states
+                             WHERE collector_id=d.id AND shop_id=stale.shop AND first_seen<=now()
+                             OFFSET 0
+                         ) r
+                     ) counts",
+                )
+                .bind(id)
+                .bind(ids)
+                .fetch_one(&mut *tx)
+                .await?;
+                shops += extra_shops;
+                quotes += extra_quotes;
+            }
+            Some((shops, quotes))
+        }
+        // A device has one row per shop. Expiry is normally handled by the
+        // clock pass. Fall back to the time-aware counts if it's behind.
+        (None, Some(id)) => sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE all_quotes>0), coalesce(sum(all_quotes),0)::bigint
+             FROM contribution_shop_rollups WHERE collector_id=$1
+             HAVING count(*) FILTER (WHERE valid_from>now() OR valid_until<=now())=0",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?,
+        _ => None,
+    };
+    let (shops, quotes): (i64, i64) = match totals {
+        Some(counts) => counts,
+        None => sqlx::query_as(
+            "SELECT count(*),coalesce(sum(quotes),0)::bigint
+             FROM contribution_shop_counts(
+               ARRAY(SELECT id FROM collectors WHERE account_id=$1 OR id=$2),0,now())",
+        )
+        .bind(account)
+        .bind(collector)
+        .fetch_one(&mut *tx)
+        .await?,
+    };
     tx.commit().await?;
     Ok(json!({"shops":shops,"quotes":quotes}))
 }

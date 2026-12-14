@@ -151,6 +151,46 @@ async fn account_totals_deduplicate_on_write_and_do_not_read_device_history() {
 }
 
 #[tokio::test]
+async fn personal_totals_preserve_device_scope_and_recompute_invalid_summaries() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let state = AppState::new(db.pool.clone(), Settings::default());
+    let a = auth::register(&db.pool, "personal-a").await.unwrap();
+    let b = auth::register(&db.pool, "personal-b").await.unwrap();
+    let when = unix_now() - 60.0;
+    upload(&state, &a.token, "a", 101, when).await;
+    upload(&state, &b.token, "b", 101, when).await;
+    upload(&state, &b.token, "other", 102, when).await;
+    let owner: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts(public_id,google_sub) VALUES('totals-owner','totals-google') RETURNING id",
+    ).fetch_one(&db.pool).await.unwrap();
+    sqlx::query("UPDATE collectors SET account_id=$1")
+        .bind(owner).execute(&db.pool).await.unwrap();
+    let session = auth::new_credentials();
+    contributors::new_session(&db.pool, owner, &session.token).await.unwrap();
+    let cookie = [("cookie", format!("cwm_account={}", session.token))];
+    let headers = [("authorization", format!("Bearer {}", a.token))];
+    for invalid in [false, true] {
+        if invalid {
+            sqlx::query("UPDATE contribution_shop_rollups SET all_quotes=999, valid_until=now()")
+                .execute(&db.pool).await.unwrap();
+            sqlx::query("UPDATE contribution_account_shops SET quotes=999,
+                         valid_from=now()+interval '1 hour' WHERE NOT active_only
+                         AND shop_id=(SELECT min(shop_id) FROM contribution_account_shops)")
+                .execute(&db.pool).await.unwrap();
+        }
+        // Use a fresh cache for both passes.
+        let fresh = AppState::new(db.pool.clone(), Settings::default());
+        let device = request(&fresh, "GET", "/api/v1/collector/profile", Value::Null, &headers).await;
+        let account = request(&fresh, "GET", "/api/v1/account", Value::Null, &cookie).await;
+        assert_eq!(device.2["stats"], json!({"shops":1,"quotes":1}));
+        assert_eq!(account.2["stats"], json!({"shops":2,"quotes":2}));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn expired_rollup_reads_only_its_shop_states() {
     let Some(db) = TestDb::new().await else {
         return;
