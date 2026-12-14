@@ -276,3 +276,37 @@ async fn collector_arriving_last_uses_set_prices_and_prefers_the_nearest_externa
     assert!((delta - 10.).abs() < 0.001);
     db.close().await;
 }
+
+#[tokio::test]
+async fn equal_distance_prefers_the_first_source_key_independently_for_each_item() {
+    let Some(db) = setup().await else { return };
+    let at = unix_now().floor() - 100.;
+    let c = db.collector("native").await;
+    // Insert the larger key first. Both observations are at the same
+    // time and price, with a shared seller and two different item units.
+    for item in [4010001, 2070000] {
+        for tag in ["z", "a"] {
+            external(&db, &[at], 1000., "RoleName", item, &format!("{tag}{item}")).await;
+        }
+    }
+    let mut visit = native(at, true, 1, 4010001, 1000, 1);
+    visit["items"].as_array_mut().unwrap().push(json!({
+        "item_id": 2070000, "slot": 2, "price": 1000, "bundle": 500, "stock": 0
+    }));
+    send(&db, &c, &visit, false).await;
+    let links: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT m.item_id,s.source_key FROM cross_source_sale_matches m
+         JOIN sales s ON s.id=m.external_sale_id ORDER BY m.item_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        links,
+        vec![
+            (2070000, "basil:02070000:a2070000:0".into()),
+            (4010001, "basil:04010001:a4010001:0".into()),
+        ]
+    );
+    db.close().await;
+}

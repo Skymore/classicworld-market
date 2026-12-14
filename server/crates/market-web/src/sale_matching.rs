@@ -90,10 +90,13 @@ pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<(
         replace(conn, items, Vec::new()).await?;
         return reconcile_cozy(conn, items, cozy_pairs).await;
     }
-    // source_key rank keeps the database collation for tie-breaks (NULLS LAST).
+    // Each candidate shares its item with both sales. Sales from different
+    // items can never compete for one link, so only the within-item source
+    // key order matters. This preserves database collation and NULLS LAST
+    // while allowing an incremental sort on the item-ordered index.
     let external: Vec<(i64, i32, String, f64, String, i64, i64, bool)> = sqlx::query_as(
         "SELECT id,item_id,source_seller,source_price,COALESCE(source_unit,market_price_unit(item_id)),
-                (extract(epoch FROM detected_at)*1000000)::bigint,dense_rank() OVER (ORDER BY source_key),
+                (extract(epoch FROM detected_at)*1000000)::bigint,dense_rank() OVER (PARTITION BY item_id ORDER BY source_key),
                 source_unit IS NOT NULL
          FROM sales WHERE source='mesowatch' AND item_id=ANY($1)
            AND NULLIF(btrim(source_seller),'') IS NOT NULL
