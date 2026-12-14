@@ -75,10 +75,11 @@ def validate(data, now=None):
         raise ValueError('Too many items')
     slots=set()
     for row in data['items']:
-        slot=integer(row['slot'],1,200)
         iid=integer(row['item_id'],1000000,5999999)
         category=integer(row.get('category',iid//1000000),1,6)
         if category!=6 and category!=iid//1000000:raise ValueError('Category mismatch')
+        # The cash inventory can exceed 255. Encoded slots reserve three digits.
+        slot=integer(row['slot'],1,999 if category==6 else 200)
         slots.add((category,slot))
         item=dict(slot=slot,category=category,item_id=iid,price=integer(row['price'],0,10**12),
                   bundle=integer(row['bundle'],1,10**6),stock=integer(row['stock'],0,10**6))

@@ -116,6 +116,9 @@ VERSIONS = (
     (UPDATE_AT_1124, _maps(BLOCKS_1124_V081), _maps(CLIENT_BLOCKS_1124)),   # as v0.8.1-v0.8.4 wrote
     (UPDATE_AT_1124, _maps(BLOCKS_1124), _maps(CLIENT_BLOCKS_1124)),
     (UPDATE_AT_1209, _maps(BLOCKS_1209), _maps(CLIENT_BLOCKS_1209)),
+    # n=4 stored the stalls as UNKNOWN | wire. Keep that inverse map for
+    # replay. Hundreds of Dec 14 opens contain the following list verbatim.
+    (UPDATE_AT_1209, _maps(BLOCKS_1209 + ((0x57A, 0x57B, -13),)), _maps(CLIENT_BLOCKS_1209)),
 )
 LATEST = len(VERSIONS)
 # The latest game's maps (older callers and tests read these).

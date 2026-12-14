@@ -17,7 +17,7 @@ def rows(data):
         category,slot,stock,bundle,price=struct.unpack_from('<HHIIQ',data,pos)
         marker,kind=data[pos+20:pos+22]
         item_id=int.from_bytes(data[pos+22:pos+26],'little')
-        if (1<=category<=6 and 1<=slot<=200 and stock<=1000000 and 1<=bundle<=1000000
+        if (1<=category<=6 and 1<=slot<=(999 if category==6 else 200) and stock<=1000000 and 1<=bundle<=1000000
             and 0<=price<=1000000000000 and marker==1 and kind in (1,2,3)
             and 1<=item_id//1000000<=5 and (category==6 or item_id//1000000==category)
             and (kind==1)==(item_id//1000000==1)):

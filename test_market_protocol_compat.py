@@ -27,6 +27,28 @@ class ProtocolCompatibility(unittest.TestCase):
                 raw=Path(temp)/data['raw_source']
                 self.assertEqual(json.loads(raw.read_text().splitlines()[0])['body_hex'],opened.hex())
 
+    def test_december_wire_numbers_multiline_title_and_expanded_cash_tab(self):
+        import game_opcodes
+        from shared_protocol import from_snapshot
+        with tempfile.TemporaryDirectory() as temp:
+            app=SimpleNamespace(folder=Path(temp),market_only=False,event=lambda *a,**kw:None)
+            session=Session(app,None,None,None,None,'test',8913)
+            opened,listed=self.messages(0x56d)
+            for frame in (opened,listed):
+                frame=frame.replace(b'Compatibility shop',b'Compatibilit\r\nshop')
+                frame=frame.replace(struct.pack('<HHI',4,1,12),struct.pack('<HHI',6,290,12))
+                session.observe(game_opcodes.normalize(frame))
+            files=list(Path(temp).glob('shop_*.json'))
+            self.assertEqual(len(files),1)
+            data=json.loads(files[0].read_text())
+            payload=from_snapshot(data)
+            self.assertEqual(payload['items'][0]['slot'],290)
+            self.assertEqual(payload['title'],'Compatibilit shop')
+            data['items'][0]['slot']=1000
+            with self.assertRaises(ValueError):from_snapshot(data)
+            data['items'][0].update(category=4,slot=201)
+            with self.assertRaises(ValueError):from_snapshot(data)
+
     def test_mixed_pairs_and_malformed_lists_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             app=SimpleNamespace(folder=Path(temp),market_only=True,event=lambda *a,**kw:None)

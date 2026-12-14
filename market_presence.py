@@ -106,6 +106,25 @@ def departure_payload(data):
                               room=integer(location['room'], 1, 22)))
 
 
+def entry_identity(body):
+    """Persistent ID and name following the 32- or 64-bit entity handle."""
+    offset = 10 if body[6:10] == bytes(4) else 6
+    if len(body) < offset + 18:
+        return None
+    character_id = int.from_bytes(body[offset:offset+4], 'little')
+    # The first two bytes of this previously empty field can now be
+    # populated. Paired shop opens and departures confirm the ID before it.
+    if body[offset+4:offset+8] != bytes(4):
+        if (body[:2] != b'\x2d\x02' or body[offset+6:offset+8] != bytes(2)
+                or body[offset+8:offset+12] == bytes(4)):
+            return None
+    size = int.from_bytes(body[offset+12:offset+14], 'little')
+    name = body[offset+14:offset+14+size]
+    if character_id and 1 <= size <= 24 and len(name) == size and re.fullmatch(rb'[A-Za-z0-9_]+', name):
+        return character_id, name.decode('ascii')
+    return None
+
+
 class PlayerPresence:
     def __init__(self):
         self.players = {}
@@ -113,18 +132,10 @@ class PlayerPresence:
     def observe(self, body, now):
         op = int.from_bytes(body[:2], 'little')
         if op in (0x22A, 0x22D):
-            # Observed 32/64-bit entity-handle layouts share the same persistent
-            # character ID/name structure. Never use the transient handle as ID.
-            for offset in (6, 10):
-                if len(body) < offset + 18 or (offset == 10 and body[6:10] != bytes(4)):
-                    continue
-                character_id = int.from_bytes(body[offset:offset+4], 'little')
-                size = int.from_bytes(body[offset+12:offset+14], 'little')
-                name = body[offset+14:offset+14+size]
-                if (body[offset+4:offset+8] == bytes(4) and character_id
-                        and 1 <= size <= 24 and len(name) == size and re.fullmatch(rb'[A-Za-z0-9_]+', name)):
-                    self.players[character_id] = (name.decode('ascii'), now)
-                    break
+            identity = entry_identity(body)
+            if identity:
+                character_id, name = identity
+                self.players[character_id] = (name, now)
         elif op in (0x22B, 0x22E) and len(body) == 6:
             character_id = int.from_bytes(body[2:6], 'little')
             previous = self.players.pop(character_id, None)

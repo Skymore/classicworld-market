@@ -278,6 +278,14 @@ class Session:
                 self.pending_raw_path.write_text(json.dumps(dict(time=time.time(), session=self.id,
                     host=self.host, port=self.port, opcode=op, body_hex=plain.hex()))+'\n', encoding='utf-8')
             title = length_string(plain, 18) if len(plain) > 19 and plain[2] == 2 else None
+            if not title and len(plain) >= 20 and plain[2] == 2:
+                # Some signs span two lines. Keep the original for owner and
+                # stall validation, then flatten line breaks for the website.
+                size = int.from_bytes(plain[18:20], 'little')
+                raw = plain[20:20+size]
+                if (0 < size <= 120 and len(raw) == size and raw.strip()
+                        and all(32 <= b <= 126 or b in (10, 13) for b in raw)):
+                    title = raw.decode('ascii')
             if title:
                 self.pending_open = (plain, title, int.from_bytes(plain[14:18], 'little'))
                 self.shop_open = True
@@ -306,7 +314,7 @@ class Session:
                 return
             test = self.pending_test
             from_python = bool(test and test['shop_id'] == shop_id and time.time()-test['sent_at'] < 10)
-            result = dict(session=self.id, time=time.time(), title=title, shop_id=shop_id,
+            result = dict(session=self.id, time=time.time(), title=' '.join(title.splitlines()), shop_id=shop_id,
                           host=self.host, port=self.port, market_location=self.market_location,
                           raw_source=self.pending_raw_path.name if self.pending_raw_path else None,
                           triggered_by_python=from_python, items=items,

@@ -133,7 +133,22 @@ class Update1209Test(unittest.TestCase):
         for new, old in ((20, 20), (26, 26), (27, 27), (28, 28), (70, 73), (115, 119), (205, 212), (310, 321)):
             self.assertEqual(game_opcodes.client_index(new, 4), old, new)
         at = game_opcodes.UPDATE_AT_1209
-        self.assertEqual([game_opcodes.version(t) for t in (at - 1, at + 1)], [3, 4])
+        self.assertEqual([game_opcodes.version(t) for t in (at - 1, at + 1)], [3, 5])
+
+    def test_shop_pair_replayed_from_raw_and_pre_fix_recordings(self):
+        at = game_opcodes.UPDATE_AT_1209 + 20
+        for wire, old in ((0x56D, 0x57A), (0x56E, 0x57B)):
+            data = message(wire, b'store')
+            expected = message(old, b'store')
+            self.assertEqual(game_opcodes.normalize(data), expected)
+            self.assertEqual(game_opcodes.original(expected, 5), data)
+            for version in (None, 3, 4, 5):
+                record = dict(t=at, h=data.hex())
+                if version:
+                    record.update(n=version, h=game_opcodes.normalize(data, version).hex())
+                self.assertEqual(server_payload(record), expected)
+        for wire in (0x56C, 0x56F):
+            self.assertEqual(game_opcodes.renumber(wire), game_opcodes.UNKNOWN | wire)
 
     def test_recordings_of_the_12_09_game_by_older_collectors_are_redone(self):
         from grind_frames import recorded_index

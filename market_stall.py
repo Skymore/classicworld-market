@@ -54,16 +54,9 @@ def balloon(body, start=0):
 
 def entry_character(body):
     """The persistent character ID of a player-entry record (see market_presence)."""
-    for offset in (6, 10):
-        if len(body) < offset + 18 or (offset == 10 and body[6:10] != bytes(4)):
-            continue
-        character_id = int.from_bytes(body[offset:offset+4], 'little')
-        size = int.from_bytes(body[offset+12:offset+14], 'little')
-        name = body[offset+14:offset+14+size]
-        if (body[offset+4:offset+8] == bytes(4) and character_id and 1 <= size <= 24
-                and len(name) == size and re.fullmatch(rb'[A-Za-z0-9_]+', name)):
-            return character_id
-    return None
+    from market_presence import entry_identity
+    identity = entry_identity(body)
+    return identity[0] if identity else None
 
 
 def _equips(body, offset):

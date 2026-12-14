@@ -254,7 +254,7 @@ impl Variant {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadRow {
-    pub slot: u8,
+    pub slot: u16,
     pub category: u8,
     pub item_id: u32,
     pub price: u64,
@@ -610,7 +610,6 @@ pub fn validate(data: &Value, now: f64) -> Result<Upload, ProtocolError> {
 
 fn validate_row(row: &Value) -> Result<UploadRow, ProtocolError> {
     let row = row.as_object().ok_or(ProtocolError::WrongType("items[]"))?;
-    let slot = integer(require(row, "slot", "slot")?, "slot", 1, 200)?;
     let item_id = integer(
         require(row, "item_id", "item_id")?,
         "item_id",
@@ -622,6 +621,10 @@ fn validate_row(row: &Value) -> Result<UploadRow, ProtocolError> {
         None => kind,
         Some(v) => integer(v, "category", 1, 6)?,
     };
+    // Expanded cash inventory slots exceed u8. Keep the category * 1000
+    // encoding unambiguous, and the existing cap for regular inventories.
+    let max_slot = if category == 6 { 999 } else { 200 };
+    let slot = integer(require(row, "slot", "slot")?, "slot", 1, max_slot)?;
     if category != 6 && category != kind {
         return Err(ProtocolError::CategoryMismatch);
     }
@@ -639,7 +642,7 @@ fn validate_row(row: &Value) -> Result<UploadRow, ProtocolError> {
         None
     };
     Ok(UploadRow {
-        slot: slot as u8,
+        slot: slot as u16,
         category: category as u8,
         item_id: item_id as u32,
         price: price as u64,
@@ -813,6 +816,21 @@ mod tests {
     fn with(mut value: Value, f: impl FnOnce(&mut Value)) -> Value {
         f(&mut value);
         value
+    }
+
+    #[test]
+    fn cash_inventory_uses_all_three_slot_digits_without_truncation() {
+        let mut v = base();
+        v["items"][0]["category"] = json!(6);
+        v["items"][0]["slot"] = json!(290);
+        let row = &validate(&v, NOW).unwrap().items[0];
+        assert_eq!(row.base_slot(), 6290);
+        assert_eq!(row.to_json()["slot"], 290);
+        v["items"][0]["slot"] = json!(1000);
+        assert!(validate(&v, NOW).is_err());
+        v["items"][0]["category"] = json!(4);
+        v["items"][0]["slot"] = json!(201);
+        assert!(validate(&v, NOW).is_err());
     }
 
     #[test]

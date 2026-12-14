@@ -8,6 +8,18 @@ def enter(character=123, name=b'ExampleHost', op=0x22d):
 
 
 class PresenceTest(unittest.TestCase):
+    def test_entries_with_populated_metadata_keep_the_same_owner(self):
+        from market_stall import entry_character
+        for layout in ('I', 'Q'):
+            def body(meta):
+                return struct.pack('<H'+layout+'IIIH', 0x22d, 900001, 123, meta, 48, 4) + b'Loon' + bytes(80)
+            p = PlayerPresence()
+            p.observe(body(350), 10)
+            self.assertEqual(entry_character(body(350)), 123)
+            self.assertEqual(p.observe(struct.pack('<HI', 0x22e, 123), 11)['name'], 'Loon')
+            self.assertIsNone(entry_character(body(0x10000)))
+            self.assertIsNone(entry_character(body(350)[:21]))
+
     def test_extended_entity_handle_layout_uses_persistent_identity(self):
         body = struct.pack('<HQIIIH', 0x22d, 900001, 123, 0, 48, 4) + b'Loon' + bytes(100)
         p = PlayerPresence(); p.observe(body, 10)
