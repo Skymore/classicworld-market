@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { installGameWindow } from './grind-window.mjs';
+import { testWorkerFrames } from './grind-worker-frames.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
@@ -28,6 +29,7 @@ try {
   });
   await installGameWindow(page);
   await page.goto('http://127.0.0.1:' + port);
+  await testWorkerFrames(page);
   await page.click('#folder');
   await page.click('#start');
   await page.waitForFunction(() => document.querySelector('#stats').textContent.includes('59.89%'), null, { timeout: 10000 });

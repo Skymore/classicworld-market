@@ -1,0 +1,1 @@
+import{Lt as e}from"./shared-HF01v9Z-.js";import{t}from"./entity-ref-CS6M2eQK.js";var n=e();function r({id:e,variant:r,className:i,children:a}){return(0,n.jsx)(t,{kind:`item`,id:e,variant:r,className:`item-link`+(i?` `+i:``),children:a})}export{r as t};

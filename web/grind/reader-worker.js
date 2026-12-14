@@ -7,29 +7,54 @@
 //      {type: "snapshot"}  (the last frame read, as PNG: only when the player presses 上传画面)
 // Out: {type: "ready"} | {type: "step", step, ms, size, buffer} | {type: "error", message, buffer?}
 //      | {type: "snapshot", blob}
-const READER_VERSION = '20261214-frame-clock';
+// Share this sampler with the Node replay. Keeping it here avoids a
+// second module request on startup, including in the local recorder.
+// Deadlines follow the capture clock, independent of how long OCR takes.
+// Accept the closest half-period early so a little jitter at 10 fps does
+// not turn a 100 ms interval into a dropped frame and a 200 ms gap.
+export function frameSampler(every) {
+  let next, last;
+  return (ts) => {
+    if (last === undefined || ts < last || ts >= next + every) {
+      // First frame, clock reset (new share source), or a long pause.
+      // Rebase instead of trying to catch up with a burst of frames.
+      next = ts;
+    } else if (ts < next - every / 2 || ts - last < every / 2) {
+      return false;
+    }
+    last = ts;
+    next += every;
+    return true;
+  };
+}
+
+const READER_VERSION = '20261214-frame-clock'; // WASM bytes unchanged
 let wasm = null;
 
-const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))
-  .then((r) => {
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return r.arrayBuffer();
-  })
-  .then((bytes) => WebAssembly.instantiate(bytes, {}))
-  .then(({ instance }) => {
-    wasm = instance.exports;
-    postMessage({ type: 'ready' });
-  })
-  .catch((e) => postMessage({ type: 'error', message: 'reader: ' + String((e && e.message) || e) }));
+async function initialize() {
+  const r = await fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url));
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const { instance } = WebAssembly.instantiateStreaming && r.headers.get('content-type') === 'application/wasm'
+    ? await WebAssembly.instantiateStreaming(r, {})
+    : await WebAssembly.instantiate(await r.arrayBuffer(), {});
+  wasm = instance.exports;
+  postMessage({ type: 'ready' });
+}
+
+const decoder = new TextDecoder();
+function push({ width, height, ts }) {
+  const len = wasm.push(width, height, ts);
+  const out = new Uint8Array(wasm.memory.buffer, wasm.result(), len);
+  return JSON.parse(decoder.decode(out));
+}
 
 function read(m) {
   const bytes = new Uint8Array(m.buffer);
   if (recording) record(m, bytes);
   const ptr = wasm.frame_buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
-  const len = wasm.push(m.width, m.height, m.ts);
-  const out = new Uint8Array(wasm.memory.buffer, wasm.result(), len);
-  return JSON.parse(new TextDecoder().decode(out));
+  lastFrame = { width: m.width, height: m.height, ptr };
+  return push(m);
 }
 
 // Only the exact RGBA samples passed to WASM, including unreadable frames.
@@ -77,9 +102,60 @@ async function record({ width, height, ts }, bytes, extra = false) {
 }
 
 let canvas = null;
+// On RGB screen captures the browser can copy packed pixels straight to
+// the reader. Keep canvas conversion for YUV, scaling, rotation and color
+// management. Lossless recordings always encode from the canvas they read.
+function packed(frame) {
+  const space = frame.colorSpace;
+  return !recording && typeof frame.copyTo === 'function' &&
+    (frame.format === 'RGBA' || frame.format === 'BGRA' || frame.format === 'RGBX' || frame.format === 'BGRX') &&
+    frame.visibleRect?.width === frame.displayWidth && frame.visibleRect.height === frame.displayHeight &&
+    !frame.rotation && !frame.flip && space?.matrix === 'rgb' && space.fullRange &&
+    space.primaries === 'bt709' && space.transfer === 'iec61966-2-1';
+}
+
+let lastFrame = null;
+let copying = null;
+async function direct(frame, m) {
+  const size = m.width * m.height * 4;
+  const ptr = wasm.frame_buffer(size);
+  lastFrame = null;
+  if (ptr % 4) return false;
+  const dest = new Uint8Array(wasm.memory.buffer, ptr, size);
+  try {
+    await frame.copyTo(dest);
+  } catch {
+    return false;
+  }
+  if (frame.format[0] === 'B') {
+    const pixels = new Uint32Array(dest.buffer, ptr, size / 4);
+    // Exchange red and blue, leaving green and alpha in place.
+    for (let i = 0; i < pixels.length; ++i) {
+      const p = pixels[i];
+      pixels[i] = (p & 0xff00ff00) | ((p & 255) << 16) | ((p >>> 16) & 255);
+    }
+  }
+  lastFrame = { ...m, ptr, opaque: frame.format.endsWith('X') };
+  return true;
+}
+
+async function snapshot() {
+  if (copying) await copying;
+  // Only the latest sample lives in WASM. The recording canvas can already
+  // contain an extra, unsampled frame by the time the player requests a PNG.
+  if (!lastFrame) return null;
+  const { width, height, ptr, opaque } = lastFrame;
+  const bytes = new Uint8ClampedArray(wasm.memory.buffer, ptr, width * height * 4);
+  if (opaque) for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255;
+  const source = new OffscreenCanvas(width, height);
+  source.getContext('2d').putImageData(new ImageData(bytes, width, height), 0, 0);
+  return source.convertToBlob({ type: 'image/png' });
+}
+
 /** Reads the track's frames as they come; one every `every` ms goes to the reader. */
 async function pump(readable, every) {
-  const [{ frameSampler }] = await Promise.all([import('./frame-clock.js?v=20261214'), ready]);
+  await ready;
+  if (!wasm) return readable.cancel();
   const sample = frameSampler(every);
   const reader = readable.getReader();
   for (;;) {
@@ -87,27 +163,36 @@ async function pump(readable, every) {
     if (done) break;
     const ts = frame.timestamp / 1000;
     const extra = !sample(ts);
-    if ((extra && !recording) || !wasm) { frame.close(); continue; }
+    if (extra && !recording) { frame.close(); continue; }
     const width = frame.displayWidth, height = frame.displayHeight;
-    if (!canvas || canvas.width !== width || canvas.height !== height) canvas = new OffscreenCanvas(width, height);
-    const g = canvas.getContext('2d', { willReadFrequently: true });
-    g.drawImage(frame, 0, 0);
-    frame.close();
-    if (extra) {
-      record({ width, height, ts: performance.now() }, null, true);
-      continue;
-    }
     const t0 = performance.now();
+    const m = { width, height, ts: t0 };
     try {
-      const step = read({ buffer: g.getImageData(0, 0, width, height).data.buffer, width, height, ts: performance.now() });
+      let step;
+      if (packed(frame)) copying = direct(frame, m);
+      if (copying && await copying) {
+        step = push(m);
+      } else {
+        if (!canvas || canvas.width !== width || canvas.height !== height) canvas = new OffscreenCanvas(width, height);
+        const g = canvas.getContext('2d', { willReadFrequently: true });
+        g.drawImage(frame, 0, 0);
+        if (extra) {
+          record(m, null, true);
+          continue;
+        }
+        step = read({ ...m, buffer: g.getImageData(0, 0, width, height).data.buffer });
+      }
       postMessage({ type: 'step', step, ms: performance.now() - t0, size: [width, height] });
     } catch (e) {
       postMessage({ type: 'error', message: String((e && e.message) || e) });
+    } finally {
+      copying = null;
+      frame.close();
     }
   }
 }
 
-onmessage = (ev) => {
+function message(ev) {
   const m = ev.data || {};
   if (m.type === 'record') {
     recording = { dir: m.dir, pending: 0, next: 0, saved: 0, bytes: 0, failed: false };
@@ -122,8 +207,7 @@ onmessage = (ev) => {
     return;
   }
   if (m.type === 'snapshot') {
-    const shot = canvas ? canvas.convertToBlob({ type: 'image/png' }) : Promise.resolve(null);
-    shot.then((blob) => postMessage({ type: 'snapshot', blob }), () => postMessage({ type: 'snapshot', blob: null }));
+    snapshot().then((blob) => postMessage({ type: 'snapshot', blob }), () => postMessage({ type: 'snapshot', blob: null }));
     return;
   }
   if (m.type === 'reset') {
@@ -142,6 +226,8 @@ onmessage = (ev) => {
   } catch (e) {
     postMessage({ type: 'error', message: String((e && e.message) || e), buffer: m.buffer }, [m.buffer]);
   }
-};
+}
 
-export { ready };
+export const ready = typeof WorkerGlobalScope === 'undefined' ? null : initialize().catch((e) =>
+  postMessage({ type: 'error', message: 'reader: ' + String(e?.message || e) }));
+if (ready) self.onmessage = message;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { frameSampler } from '../grind/frame-clock.js';
+import { frameSampler } from '../grind/reader-worker.js';
 
 test('a slightly early game frame stays in its own sampling period', () => {
   const samples = Array.from({length: 1000}, (_, i) => i * 100 + 4 * Math.sin(i));

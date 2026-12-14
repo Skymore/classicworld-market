@@ -18,6 +18,9 @@ const same=(a,b)=>JSON.stringify(a??null)===JSON.stringify(b??null);
 const recordKey=r=>`${r.kind}:${r.key}`;
 let owner=null,profile=null,context=null,epoch=0,identityBusy=null,busy=false,timer=null,poll=null,status='guest',persistent=true;
 let listeners=new Set();
+// Until a write is acknowledged, reverting to the last server value is
+// still an edit. The outstanding request may be about to replace it.
+const posting=new Set();
 // One account event stream per page (SWEEP.md §2). `data` refreshes the synced
 // records here; other topics go to subscribers, which refetch their own API.
 const topicListeners=new Map();
@@ -84,7 +87,7 @@ function queue(){
   const record=base.get(key)||context.pending[key];
   if(record&&record.kind!=='watch'&&!(record.kind==='pref'&&preference(record.key)))continue;
   const previous=base.get(key),next=desired.get(key)||{kind:previous?.kind||context.pending[key].kind,key:previous?.key||context.pending[key].key,value:null};
-  if(same(previous?.value,next.value))delete context.pending[key];
+  if(!posting.has(key)&&same(previous?.value,next.value))delete context.pending[key];
   else context.pending[key]={...next,version:context.pending[key]?.version??previous?.version??0};
  }
  const pending=Object.keys(context.pending).length;
@@ -130,6 +133,7 @@ function reconcile(records,accepted=[],save=true){
  }
  for(const [key,pending] of Object.entries(context.pending)){
   const remote=incoming.get(key);
+  if(posting.has(key)&&(remote?.version??0)===pending.version)continue;
   if(same(remote?.value,pending.value)){delete context.pending[key];continue;}
   if((remote?.version??0)!==pending.version){context.conflicts[key]=pending;delete context.pending[key];}
  }
@@ -144,12 +148,15 @@ export async function flush(){
  // Delete first when replacing a full list, and keep batches below the API cap.
  const operations=Object.values(context.pending).sort((a,b)=>Number(b.value==null)-Number(a.value==null)).slice(0,120);
  busy=true;
+ for(const op of operations)posting.add(recordKey(op));
  try{
   const result=await request('/api/v1/account/data',operations.length?{operations}:null,csrf);
   if(mine!==epoch||owner!==account)return;
+  posting.clear();
   reconcile(result.records||[],operations);
  }catch(e){
   if(mine!==epoch)return;
+  posting.clear();
   // Inside a running identity refresh, awaiting another one would wait on itself.
   if(e.status===401||e.status===403){status='login_required';notify();if(!identityBusy)await refreshIdentity();return;}
   if(e.status===409&&e.message==='sync_conflict'){
@@ -164,7 +171,7 @@ export async function adoptAccount(next,{broadcast=false}={}){
  // modules or the network load. This is a public ID, never a credential.
  try{if(account)write(ACTIVE_PREFERENCES,account);else native().removeItem(ACTIVE_PREFERENCES);}catch{}
  if(account===owner){if(account)await flush();return;}
- epoch++;busy=false;clearTimeout(timer);owner=account;context=null;syncEvents();
+ epoch++;busy=false;posting.clear();clearTimeout(timer);owner=account;context=null;syncEvents();
  if(owner){
   const stored=parse(read(PREFIX+owner),{});
   context={records:Array.isArray(stored.records)?stored.records:[],values:stored.values||{},pending:stored.pending||{},conflicts:stored.conflicts||{}};
@@ -209,7 +216,7 @@ if(browser){
  window.addEventListener('online',()=>refreshIdentity());
  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refreshIdentity();});
  window.addEventListener('storage',e=>{
-  if(e.key===SIGNAL){epoch++;owner=null;context=null;clearTimeout(timer);closeEvents();changed();if(identityBusy)identityBusy.finally(()=>refreshIdentity());else refreshIdentity();}
+  if(e.key===SIGNAL){epoch++;busy=false;posting.clear();owner=null;context=null;clearTimeout(timer);closeEvents();changed();if(identityBusy)identityBusy.finally(()=>refreshIdentity());else refreshIdentity();}
   else if(owner&&e.key===PREFIX+owner&&e.newValue){
    // Merge unsent operations from both tabs before rebuilding the view. Reading
    // the current value avoids replaying an older queued storage event.

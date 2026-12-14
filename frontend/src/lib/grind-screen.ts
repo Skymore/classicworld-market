@@ -387,7 +387,6 @@ export class ScreenCapture {
   }
   private canvas: HTMLCanvasElement | null = null;
   private events: CaptureEvents;
-  private spare: ArrayBuffer | null = null;
   /** The last frame's reader state, sent with a debug frame. */
   private last: Record<string, unknown> | null = null;
   private shot: ((blob: Blob | null) => void) | null = null;
@@ -416,7 +415,7 @@ export class ScreenCapture {
     if (this.stream !== stream || track?.readyState === "ended") {
       throw new DOMException("Screen sharing ended", "NotAllowedError");
     }
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-frame-clock", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-direct-frame", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {
@@ -426,7 +425,6 @@ export class ScreenCapture {
         return;
       }
       if (worker !== this.worker) return;
-      if (m.buffer) this.spare = m.buffer;
       if (m.type === "snapshot") {
         this.shot?.(m.blob ?? null);
         this.shot = null;
@@ -450,6 +448,11 @@ export class ScreenCapture {
           buffs: m.step?.buffs,
         }, m.ms);
       }
+    };
+    worker.onerror = (event) => {
+      if (worker !== this.worker) return;
+      this.busy = false;
+      this.events.onError(event.message || "Reader worker failed");
     };
     this.worker = worker;
     // The worker reads the track's frames itself (Chrome, Edge): a page timer in a background
@@ -508,10 +511,9 @@ export class ScreenCapture {
     const context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) return;
     context.drawImage(video, 0, 0, w, h);
-    const data = context.getImageData(0, 0, w, h).data;
-    const buffer = this.spare && this.spare.byteLength === data.byteLength ? this.spare : new ArrayBuffer(data.byteLength);
-    this.spare = null;
-    new Uint8Array(buffer).set(data);
+    // getImageData returns a fresh, tightly packed buffer. Transfer it
+    // directly instead of copying another full-resolution image every tick.
+    const buffer = context.getImageData(0, 0, w, h).data.buffer;
     this.busy = true;
     worker.postMessage({ type: "frame", buffer, width: w, height: h, ts: performance.now() }, [buffer]);
   }

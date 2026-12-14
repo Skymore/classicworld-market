@@ -30,9 +30,17 @@ const json = (res, data) => { res.setHeader('Content-Type', 'application/json');
 const type = (file) => file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.wasm') ? 'application/wasm'
   : file.endsWith('.svg') ? 'image/svg+xml' : 'text/html';
 const body = (req) => new Promise((resolve) => { let s = ''; req.on('data', (c) => { s += c; }); req.on('end', () => resolve(JSON.parse(s || '{}'))); });
+const preferences = new Map();
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://fixture');
   if (url.pathname === '/api/v1/account') return json(res, signedIn ? { signed_in: true, public_id: 'me', csrf: 'token', nickname: '测试', stats: {} } : { signed_in: false });
+  if (url.pathname === '/api/v1/account/data') {
+    if (req.method === 'POST') {
+      for (const op of (await body(req)).operations)
+        preferences.set(op.kind + ':' + op.key, { ...op, version: op.version + 1 });
+    }
+    return json(res, { records: [...preferences.values()] });
+  }
   if (url.pathname === '/api/v1/grind/screen/price') {
     const { run } = await body(req);
     prices.push(run);
@@ -82,6 +90,8 @@ try {
   });
   await page.clock.install();
   await installGameWindow(page);
+  if (process.env.GRIND_PAGE_FRAMES)
+    await page.addInitScript(() => { delete window.MediaStreamTrackProcessor; });
   await page.goto(origin + '/grind?lang=zh');
   const panel = page.locator('[data-grind-screen]');
   await panel.waitFor();

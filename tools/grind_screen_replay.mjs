@@ -1,7 +1,7 @@
 // Node 24+. Input: RGBA frames from grind_screen_parity.py, in capture order.
 import { createHash } from 'node:crypto';
 import { readFileSync, readSync } from 'node:fs';
-import { frameSampler } from '../web/grind/frame-clock.js';
+import { frameSampler } from '../web/grind/reader-worker.js';
 import { FRAME_MS, startRun, addReading, addEvents, addQuickslot, addMapTitle, summary } from '../frontend/src/lib/grind-screen.ts';
 
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL('../web/grind/reader.wasm', import.meta.url)))).exports;
