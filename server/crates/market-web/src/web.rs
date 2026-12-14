@@ -94,7 +94,16 @@ pub fn routes_with_releases(web_dir: &Path, releases: &Path) -> Router<AppState>
     let index = web_dir.join("index.html");
     let mut shell = Router::new();
     for route in PAGE_ROUTES {
-        let file = ServeFile::new(&index);
+        // The HTML is identical except for the initial module/style hints.
+        // Local fixtures and deployments without variants use the main shell.
+        let entry = match *route {
+            "/" | "/prices" | "/sales" | "/v2" => index.clone(),
+            "/grind" | "/watch" | "/account" => {
+                web_dir.join(format!("react/entry-{}.html", &route[1..]))
+            }
+            _ => web_dir.join("react/entry-default.html"),
+        };
+        let file = ServeFile::new(if entry.is_file() { &entry } else { &index });
         shell = shell.route_service(route, file.clone());
         if *route != "/" {
             shell = shell.route_service(&format!("{route}/{{*rest}}"), file);

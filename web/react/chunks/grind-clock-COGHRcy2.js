@@ -1,0 +1,1 @@
+var e=e=>e>=60?`${Math.floor(e/60)}:${String(Math.floor(e%60)).padStart(2,`0`)}`:`${Math.ceil(e)}s`;export{e as t};

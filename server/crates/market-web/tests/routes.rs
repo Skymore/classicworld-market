@@ -62,6 +62,9 @@ async fn web_shell_and_assets() {
     for path in [
         "/",
         "/prices",
+        "/grind",
+        "/grind/live/test",
+        "/account",
         "/agent",
         "/traffic",
         "/prices/4010001",
@@ -82,6 +85,12 @@ async fn web_shell_and_assets() {
             .contains("script-src 'self'"));
         let body = res.into_body().collect().await.unwrap().to_bytes();
         assert!(body.starts_with(b"<!doctype html>"), "{path}");
+        let html = std::str::from_utf8(&body).unwrap();
+        let prices = matches!(path, "/" | "/prices" | "/prices/4010001" | "/sales" | "/v2");
+        assert_eq!(html.contains("/chunks/prices-"), prices, "{path}");
+        assert_eq!(html.contains("/chunks/grind-"), path.starts_with("/grind"), "{path}");
+        assert!(!html.contains("/chunks/grind-buffs-"), "{path}");
+        assert!(html.contains("/chunks/main-"), "{path}");
     }
     let res = get("/web/js/app.js").await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);

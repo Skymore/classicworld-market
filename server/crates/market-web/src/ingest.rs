@@ -222,7 +222,7 @@ async fn ingest_one(
     if upload.stall.is_some() {
         changes
             .items
-            .extend(retire_replaced_stalls(tx, Some(shop)).await?);
+            .extend(retire_replaced_stalls(tx, StallScope::New(shop)).await?);
     }
     // Read the stored time back so last_seen_at has the database precision.
     let seen: f64 = sqlx::query_scalar(
@@ -479,21 +479,14 @@ async fn bind_owner(
     Ok(())
 }
 
-/// Stalls standing together are always at least 120px apart, so a newer
-/// stall of another owner at (nearly) the same spot proves the older shop
-/// closed, even when no departure or room roster was read. Recorded as a
-/// departure (`stall_replaced`, at the newer stall's time) so the usual
-/// expiry retires its goods. Not when the older owner has a newer stall
-/// reading anywhere: they moved, and their shop lives on there.
-pub(crate) async fn retire_replaced_stalls(
-    conn: &mut PgConnection,
-    shop: Option<i64>,
-) -> sqlx::Result<BTreeSet<i32>> {
-    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "INSERT INTO player_departures(collector_id,event_id,world,channel,room,character_id,name,seen_at,observed_at,evidence_kind)
-         SELECT (SELECT ob.collector_id FROM observations ob WHERE ob.shop_id=n.id ORDER BY ob.observed_at DESC LIMIT 1),
-                md5('stall:'||n.id::text||':'||o.id::text),o.world,o.channel,o.room,o.owner_character_id,o.owner_name,
-                n.stall_seen_at,n.stall_seen_at,'stall_replaced'
+enum StallScope<'a> {
+    New(i64),
+    Older(&'a [i64]),
+}
+
+// The unlocked startup scan is a hint. Reapply exactly the same conditions
+// under the writer lock, including any new stall or owner observations.
+const REPLACED_STALLS: &str = "
          FROM shops n JOIN shops o ON o.world=n.world AND o.channel=n.channel AND o.room=n.room AND o.id<>n.id
          WHERE n.world='ClassicWorld' AND n.stall_seen_at IS NOT NULL AND o.stall_seen_at IS NOT NULL
            AND o.stall_seen_at < n.stall_seen_at
@@ -502,10 +495,28 @@ pub(crate) async fn retire_replaced_stalls(
            AND abs(o.stall_x-n.stall_x) < 100 AND abs(o.stall_y-n.stall_y) < 10
            AND EXISTS (SELECT 1 FROM listings l WHERE l.shop_id=o.id)
            AND NOT EXISTS (SELECT 1 FROM shops f WHERE f.world=o.world AND f.owner_character_id=o.owner_character_id
-                           AND f.stall_seen_at > o.stall_seen_at)",
+                           AND f.stall_seen_at > o.stall_seen_at)";
+
+/// Stalls standing together are always at least 120px apart, so a newer
+/// stall of another owner at (nearly) the same spot proves the older shop
+/// closed, even when no departure or room roster was read. Recorded as a
+/// departure (`stall_replaced`, at the newer stall's time) so the usual
+/// expiry retires its goods. Not when the older owner has a newer stall
+/// reading anywhere: they moved, and their shop lives on there.
+async fn retire_replaced_stalls(
+    conn: &mut PgConnection,
+    scope: StallScope<'_>,
+) -> sqlx::Result<BTreeSet<i32>> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO player_departures(collector_id,event_id,world,channel,room,character_id,name,seen_at,observed_at,evidence_kind)
+         SELECT (SELECT ob.collector_id FROM observations ob WHERE ob.shop_id=n.id ORDER BY ob.observed_at DESC LIMIT 1),
+                md5('stall:'||n.id::text||':'||o.id::text),o.world,o.channel,o.room,o.owner_character_id,o.owner_name,
+                n.stall_seen_at,n.stall_seen_at,'stall_replaced'",
     );
-    if let Some(shop) = shop {
-        query.push(" AND n.id=").push_bind(shop);
+    query.push(REPLACED_STALLS);
+    match scope {
+        StallScope::New(id) => { query.push(" AND n.id=").push_bind(id); }
+        StallScope::Older(ids) => { query.push(" AND o.id=ANY(").push_bind(ids).push(")"); }
     }
     query.push(" ON CONFLICT DO NOTHING RETURNING character_id");
     let owners: BTreeSet<i64> = query
@@ -524,9 +535,17 @@ pub(crate) async fn retire_replaced_stalls(
 /// Startup pass over every stall: retire shops covered by a newer stall
 /// before this rule existed (idempotent; uploads keep it current after).
 pub async fn retire_all_replaced_stalls(db: &PgPool, now: f64) -> sqlx::Result<usize> {
+    // Nearly always empty. Scanning every room while holding the market
+    // lock delayed uploads and scheduled imports for over a minute on cold start.
+    let candidates: Vec<i64> = sqlx::query_scalar(&format!("SELECT DISTINCT o.id {REPLACED_STALLS}"))
+        .fetch_all(db)
+        .await?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
     let mut tx = db.begin().await?;
     lock_writes(&mut tx).await?;
-    let items: Vec<i32> = retire_replaced_stalls(&mut tx, None)
+    let items: Vec<i32> = retire_replaced_stalls(&mut tx, StallScope::Older(&candidates))
         .await?
         .into_iter()
         .collect();

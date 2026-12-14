@@ -232,3 +232,33 @@ async fn stall_follows_the_newest_reading_and_the_shop_view_lists_the_family() {
         .is_none());
     db.close().await;
 }
+
+#[tokio::test]
+async fn startup_stall_scan_skips_writer_lock_and_rechecks_newer_positions() {
+    use market_web::ingest::retire_all_replaced_stalls;
+    let Some(db) = TestDb::new().await else { return };
+    let c = db.collector("stalls").await;
+    let now = unix_now();
+    let mut old = visit("old-spot", 3011, now - 60., true);
+    old["stall"] = json!({"x":400,"y":-416,"permit":5140002,"parser":"cw_stall_v1"});
+    send(&db, &c, &old, false).await.unwrap();
+    let mut new = visit("new-spot", 3012, now - 10., true);
+    new["owner"] = json!({"character_id":84955,"name":"NewHost","parser":"cw_shop_owner_v1"});
+    new["stall"] = json!({"x":650,"y":-416,"permit":5140002,"parser":"cw_stall_v1"});
+    send(&db, &c, &new, false).await.unwrap();
+    let mut lock = db.pool.begin().await.unwrap();
+    market_web::stats::lock_writes(&mut lock).await.unwrap();
+    let run = || retire_all_replaced_stalls(&db.pool, now);
+    let count = tokio::time::timeout(std::time::Duration::from_secs(3), run())
+        .await.expect("no candidates must not require the writer lock").unwrap();
+    assert_eq!(count, 0);
+    lock.rollback().await.unwrap();
+
+    // Emulate historical evidence from before retirement was implemented.
+    sqlx::query("UPDATE shops SET stall_x=400 WHERE shop_id=3012")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(run().await.unwrap(), 1);
+    assert_eq!(live(&db).await, vec![(3012, 500)]);
+    assert_eq!(run().await.unwrap(), 0);
+    db.close().await;
+}

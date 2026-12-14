@@ -11,7 +11,7 @@ test("entry, preload, styles and boot URLs share the generated version", async (
   const version = (await readFile(path.join(root, "web/react/asset-version.txt"), "utf8")).trim();
   assert.match(version, /^[0-9a-f]{16}$/);
   assert.equal(assetVersion(root), version);
-  for (const name of ["index.html", "download.html", "collect/index.html"]) {
+  for (const name of ["index.html", "download.html", "collect/index.html", "react/entry-default.html", "react/entry-grind.html", "react/entry-account.html", "react/entry-watch.html"]) {
     const html = await readFile(path.join(root, "web", name), "utf8");
     const urls = [...html.matchAll(/(?:href|src)="(\/web\/(?:react\/(?:app|shell)\.js|react\/style\.css|css\/[\w-]+\.css|js\/lib\/boot\.js)[^"]*)"/g)].map(match => match[1]);
     assert(urls.length > 0, name);

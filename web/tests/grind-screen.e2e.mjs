@@ -79,6 +79,10 @@ try {
   const errors = [];
   const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
   page.on('pageerror', (e) => errors.push(e.message));
+  let signatureRequests = 0;
+  page.on('request', r => {
+    if (new URL(r.url()).pathname.includes('/chunks/grind-buffs-')) signatureRequests++;
+  });
   await page.clock.install();
   await page.addInitScript(({ bars }) => {
     window.showDirectoryPicker = () => navigator.storage.getDirectory();
@@ -122,7 +126,21 @@ try {
   if (process.env.GRIND_SHOTS) await page.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-guide.png') });
   for (let i = 0; i < 3; i++) await page.locator('[data-screen-guide-next]').click();
   assert.equal(await guide.count(), 0);
-  await page.locator('[data-screen-start]').click();
+  const startButton = page.locator('[data-screen-start]');
+  assert.equal(signatureRequests, 0, 'viewing history does not load the buff catalogue');
+  await page.evaluate(() => {
+    const pick = navigator.mediaDevices.getDisplayMedia;
+    navigator.mediaDevices.getDisplayMedia = () => new Promise((resolve, reject) => {
+      window.cancelPicker = () => {
+        navigator.mediaDevices.getDisplayMedia = pick;
+        reject(new DOMException('Cancelled', 'NotAllowedError'));
+      };
+    });
+  });
+  await startButton.click();
+  assert.equal(await startButton.isDisabled(), true, 'only one chooser may be active');
+  await page.evaluate(() => window.cancelPicker());
+  await startButton.click();
   const stats = page.locator('[data-screen-stats]');
   // Frames go to the worker every 0.5 s of the page's (installed) clock.
   const until = async (pattern, what) => {
@@ -176,6 +194,7 @@ try {
   assert.equal(pushed.exp, Math.round(0.0075 * 2693603), 'the gain between the two readings');
   assert.deepEqual(pushed.vitals, { hp: 1505, max_hp: 2124, mp: 915, max_mp: 1718 }, "the latest frame's HP and MP");
   assert.equal(await page.evaluate(() => window.__shared), 1);
+  assert.equal(signatureRequests, 1, 'reopening the chooser uses the same catalogue');
   // Under 我的记录 the open run is a live card; on 蕉记 the panel above already shows it.
   await page.clock.runFor(10_000);
   assert.equal(await page.locator('.grind-live-card').count(), 0, 'not shown twice while recording');

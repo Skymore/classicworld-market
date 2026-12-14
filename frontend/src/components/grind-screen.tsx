@@ -15,7 +15,8 @@ import { BuffAlerts } from "../../desktop/buff-alerts";
 import { say, chime, sayLowHp, setVoiceBase } from "../../desktop/overlay-card";
 import { language as currentLanguage, setTextLanguage, type Lang } from "../../desktop/i18n";
 import type { Buff, GrindSettings, Live, LootRow, RunSummary } from "../../desktop/grind";
-import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
+import type { BuffBoard, BuffView } from "../lib/grind-buffs";
+import { buffClock } from "../lib/grind-clock";
 import "./grind-screen.css";
 
 /** The open run is pushed (or priced) this often (the live view refreshes every 10 s). */
@@ -48,7 +49,7 @@ let queries: QueryClient | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
 /** The account's 「BUFF 提前提醒」 seconds and sound switch, as the page last rendered them. */
 let warnSeconds = 3, buffSound = true;
-let board = new BuffBoard(() => warnSeconds);
+let board: BuffBoard | null = null;
 
 let alerts = new BuffAlerts();
 let hpSound = true, lowHp = false, worstHit = 0;
@@ -116,6 +117,7 @@ async function stop() {
   finishFrames();
   capture?.stop();
   capture = null;
+  board = null;
   run = null;
   if (timer) clearInterval(timer);
   timer = null;
@@ -160,10 +162,11 @@ async function savePending() {
 }
 
 async function start() {
-  set({ error: null, error_kind: null, finished: null });
+  if (capture || state.busy) return;
+  set({ busy: true, error: null, error_kind: null, finished: null });
   const next = new ScreenCapture({
     onStep: (step) => {
-      if (!run) return;
+      if (!run || !board || capture !== next) return;
       const now = Date.now() / 1000;
       run.idleSeconds = idleSeconds;
       if (priced?.map_id != null && hitMap !== priced.map_id) {
@@ -198,19 +201,26 @@ async function start() {
       }
       set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
     },
-    onEnded: () => void stop(),
+    onEnded: () => { if (capture === next) void stop(); },
     onRecorded: (count, failed) => set({ frames: failed ? "failed" : count }),
     onError: (message) => set({ error: message, error_kind: "reader" }),
   });
   try {
-    await next.start();
+    // Fetch the signatures alongside the chooser, without awaiting anything
+    // before getDisplayMedia or dropping the first buff icons from the worker.
+    const buffs = import("../lib/grind-buffs");
+    void buffs.catch(() => {}); // the chooser can remain open or be cancelled
+    await next.start(buffs);
+    const { BuffBoard } = await buffs;
+    board = new BuffBoard(() => warnSeconds);
   } catch (e) {
+    next.stop();
+    set({ busy: false });
     // NotAllowedError: the picker was cancelled.
     if ((e as Error)?.name !== "NotAllowedError") set({ error: String((e as Error)?.message || e), error_kind: "reader" });
     return;
   }
   capture = next;
-  board = new BuffBoard(() => warnSeconds);
   alerts = new BuffAlerts();
   worstHit = 0;
   lowHp = false;
@@ -220,16 +230,20 @@ async function start() {
   board.onWarn = () => say(0, currentLanguage() === "zh" ? "Buff 即将结束" : "Buff ending");
   run = startRun(Date.now() / 1000);
   priced = null;
+  let request = 0;
   timer = setInterval(() => {
     if (run && run.level != null) {
-      push(summary(run, Date.now() / 1000))
-        .then((reply) => { if (reply && run) priced = reply; })
+      const current = run, seq = ++request;
+      push(summary(current, Date.now() / 1000))
+        .then((reply) => {
+          if (reply && run === current && seq === request) priced = reply;
+        })
         .catch(() => { /* the next push retries */ });
     }
     set({ tick: state.tick + 1 });
   }, PUSH_MS);
   addEventListener("beforeunload", leave);
-  set({ on: true, readable: null, miss: null, upload: null });
+  set({ on: true, busy: false, blocked: false, readable: null, miss: null, upload: null });
 }
 
 /** 上传画面: the frame shared now and the reader's state, kept on the site for debugging. */
@@ -322,7 +336,7 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
     kills: 0, kills_per_hour: null, kills_estimated: false, deaths, exp_lost, gaps: 0,
     item_value, consume_cost, mesos_spent: 0, net, net_per_hour, net_per_hour_1m: null, cash_per_hour: null, pending_prices: 0,
     rate_history: local.rate_history.map((point) => ({ ...point, net: net_per_hour ?? 0 })),
-    loot, recent: loot.filter((row) => row.item_id), consumables, drops: [], mobs: [], segments: [], buffs: board.list().map(asBuff),
+    loot, recent: loot.filter((row) => row.item_id), consumables, drops: [], mobs: [], segments: [], buffs: board?.list().map(asBuff) ?? [],
     hp_lost: 0, hp_drops: 0, attack_count: 0, attacks: [], casts: [],
     vitals: local.vitals ? { ...local.vitals, danger: danger(local.vitals.max_hp) } : null,
   };
@@ -420,7 +434,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
           <span><small>{words("时长", "Length")}</small> {span(live.active_seconds, en)}</span>
           {live.mesos > 0 && <span><small>{words("金币", "Mesos")}</small> +{big(live.mesos, en)}</span>}
           {live.vitals && <span><small>HP</small> {live.vitals.hp}/{live.vitals.max_hp}</span>}
-          <BuffStrip buffs={board.list()} />
+          <BuffStrip buffs={board?.list() ?? []} />
         </span>
       )}
       <span className="actions">

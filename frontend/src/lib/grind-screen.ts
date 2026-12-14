@@ -400,7 +400,7 @@ export class ScreenCapture {
     return typeof navigator !== "undefined" && !!navigator.mediaDevices?.getDisplayMedia && typeof Worker !== "undefined";
   }
 
-  async start() {
+  async start(ready?: Promise<unknown>) {
     // displaySurface "window" opens the picker on its Window tab (Chrome, Edge); the browser
     // still decides, and the player can pick a screen. This tab is left out of the choices.
     const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -412,7 +412,11 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-reader-perf", { type: "module" });
+    if (ready) await ready;
+    if (this.stream !== stream || track?.readyState === "ended") {
+      throw new DOMException("Screen sharing ended", "NotAllowedError");
+    }
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-reader-fade", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {
@@ -463,6 +467,10 @@ export class ScreenCapture {
     video.playsInline = true;
     video.srcObject = stream;
     await video.play().catch(() => {});
+    if (this.stream !== stream) {
+      video.srcObject = null;
+      throw new DOMException("Screen sharing ended", "NotAllowedError");
+    }
     this.video = video;
     this.canvas = document.createElement("canvas");
     this.timer = setInterval(() => this.grab(), FRAME_MS);

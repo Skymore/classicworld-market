@@ -641,20 +641,20 @@ fn bearings(c: char) -> (i64, i64) {
 
 /// Glyphs of `text` laid out as the game draws them: (glyph, left column), the last glyph's
 /// last column at `end`.
-fn layout<'a>(f: &'a Font, text: &str, end: i64) -> Option<Vec<(&'a [String], i64)>> {
-    let mut out: Vec<(&[String], i64)> = Vec::new();
+fn layout(f: &Font, text: &str, end: i64) -> Option<Vec<(usize, i64)>> {
+    let mut out = Vec::new();
     let (mut x, mut prev, mut space) = (0i64, None::<char>, false);
     for c in text.chars() {
         if c == ' ' {
             space = true;
             continue;
         }
-        let rows = f.glyphs.iter().find(|(g, _)| g.chars().eq(std::iter::once(c)))?.1.as_slice();
+        let glyph = f.glyphs.iter().position(|(g, _)| g.chars().eq(std::iter::once(c)))?;
         if let Some(p) = prev {
             x += bearings(p).1 + bearings(c).0 + if space { 5 } else { 2 };
         }
-        out.push((rows, x));
-        x += rows[0].len() as i64;
+        out.push((glyph, x));
+        x += f.glyphs[glyph].1[0].len() as i64;
         prev = Some(c);
         space = false;
     }
@@ -679,10 +679,8 @@ fn message_shapes() -> &'static MessageShapes {
     SHAPES.get_or_init(|| {
         let masks = glyph_masks();
         let shape = |word: &str| -> Shape {
-            layout(font(), word, 0).expect("known game font").into_iter().map(|(g, x)| {
-                let k = font().glyphs.iter().position(|(_, rows)| std::ptr::eq(rows.as_slice(), g)).unwrap();
-                (&masks[k], x)
-            }).collect()
+            layout(font(), word, 0).expect("known game font").into_iter()
+                .map(|(k, x)| (&masks[k], x)).collect()
         };
         MessageShapes {
             digits: masks.iter().filter_map(|m| {
@@ -892,7 +890,7 @@ fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64
                 let err = glyph.cost(actual);
                 if err <= 3 && glyph.casts >= 6 && err * 4 <= glyph.casts {
                     let sp = Some((span.map_or(x, |s| s.0), x + gw as i64));
-                    offer(i + gw, err * 6 + WILD_GLYPH, format!("{text}{ch}"), sp);
+                    offer(i + gw, cost + err * 6 + WILD_GLYPH, format!("{text}{ch}"), sp);
                 }
             }
             let (mut sure, mut maybe, mut ok) = (0usize, 0usize, true);
@@ -1483,6 +1481,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn faded_glyphs_accumulate_errors_across_the_whole_word() {
+        // With one missing shadow pixel in N, resetting the cost at each
+        // relaxed match lets "rl" beat the single damaged letter.
+        let shadow = |ch| glyph_masks().iter().find(|g| g.text == ch).unwrap().shadow.as_slice();
+        let mut cols = [shadow("0"), shadow("N")].concat();
+        let damaged = &mut cols[shadow("0").len() + 4];
+        assert_ne!(*damaged, 0);
+        *damaged &= *damaged - 1;
+        let pixel = |x: i64, y: i64| cols[x as usize] & (1 << y) != 0;
+        let end = cols.len() as i64;
+        let found = wild_split(font(), &pixel, &pixel, 0, end, 0, true).unwrap();
+        assert_eq!(found.0, "0N");
+    }
+
+    #[test]
+    fn masked_glyph_errors_match_the_pixel_definition() {
+        for (g, (_, rows)) in glyph_masks().iter().zip(&font().glyphs) {
+            for seed in 0..16 {
+                let width = rows[0].len();
+                let seen = |x: i64, y: i64| (x * 31 + y * 73 + seed * 29) % 11 < 5;
+                let actual = columns(0, width as i64, 0, rows.len(), &seen);
+                let ink = |x, y| rows.get(y).and_then(|r: &String| r.as_bytes().get(x)) == Some(&b'#');
+                let mut expected = 0;
+                for x in 0..width {
+                    for y in 0..rows.len() {
+                        let lit = seen(x as i64, y as i64);
+                        if (lit && !ink(x, y)) || (!lit && ink(x, y) && !ink(x + 1, y + 1)) {
+                            expected += 1;
+                        }
+                    }
+                }
+                assert_eq!(g.cost(&actual), expected, "{}", g.text);
+            }
+        }
+    }
+
+    #[test]
     fn phase_search_matches_scalar_sampling_including_ties_and_clipping() {
         for s in [0.75, 1.25, 1.875, 2.0, 2.8] {
             for contrast in [24, 256] {
@@ -1544,7 +1579,7 @@ mod tests {
             tray.push(&frame.view(), label, 0.);
             for base in [140, 126] {
                 for (glyph, x) in layout(font(), msg, LINE_END).unwrap() {
-                    for (j,row) in glyph.iter().enumerate() {
+                    for (j,row) in font().glyphs[glyph].1.iter().enumerate() {
                         for (i,c) in row.bytes().enumerate() {
                             if c == b'#' {
                                 let u = 1084 + x as usize + i;
@@ -1578,7 +1613,7 @@ mod tests {
         };
         let mut tray = Tray::default();
         for (glyph, x) in layout(font(), "You have gained mesos (+9876)", LINE_END).unwrap() {
-            for (j, row) in glyph.iter().enumerate() {
+            for (j, row) in font().glyphs[glyph].1.iter().enumerate() {
                 for (i, c) in row.bytes().enumerate() {
                     let u = x as usize + i;
                     if u < 249 && c == b'#' {

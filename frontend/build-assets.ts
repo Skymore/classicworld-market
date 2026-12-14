@@ -47,7 +47,7 @@ export function versionAssets(
   version: string,
   siteStyles: string[] = [],
 ): Plugin {
-  let homePreloads: RoutePreloads = { modules: [], styles: [] };
+  const entries = new Map<string, RoutePreloads>();
   return {
     name: "version-site-entry-assets",
     apply: "build",
@@ -80,11 +80,15 @@ export function versionAssets(
         ]);
         return { modules, styles: styles.filter((file) => file !== "style.css") };
       };
-      // index.html: the home page's startup modules plus its price table.
+      // Preload only the entry and the current route's static dependencies.
+      // Let the share button load the optional buff catalogue on demand.
       const app = closure("app.js");
       app.delete("app.js");
-      homePreloads = route("src/pages/prices.tsx", new Set(["app.js"]));
-      homePreloads.modules = [...app, ...homePreloads.modules.filter((file) => !app.has(file))];
+      entries.set("default", { modules: [...app], styles: [] });
+      for (const name of ["prices", "grind", "watch", "account"]) {
+        const extra = route(`src/pages/${name}.tsx`, new Set(["app.js", ...app]));
+        entries.set(name, { modules: [...app, ...extra.modules], styles: extra.styles });
+      }
       // Server-rendered pages: the shell entry's modules, the catalogue
       // route, and the search view the catalogue loads on /search.
       const shell = closure("shell.js");
@@ -117,26 +121,21 @@ export function versionAssets(
         const html = readFileSync(file, "utf8");
         let output = versionHtml(html, version);
         if (name === "index.html") {
-          // Flatten the startup module waterfall without loading other routes.
-          const preloads =
-            "  <!-- app-preloads:start -->\n" +
-            [
-              ...homePreloads.modules.map(
-                (file) =>
-                  `  <link rel="modulepreload" href="/web/react/${file}">`,
-              ),
-              ...homePreloads.styles.map(
-                (file) =>
-                  `  <link rel="preload" as="style" href="/web/react/${file}">`,
-              ),
-            ].join("\n") +
-            "\n  <!-- app-preloads:end -->\n";
-          output = output
-            .replace(
-              /  <!-- app-preloads:start -->[\s\S]*?<!-- app-preloads:end -->\r?\n/g,
-              "",
-            )
-            .replace("</head>", preloads + "</head>");
+          const base = output.replace(
+            /  <!-- app-preloads:start -->[\s\S]*?<!-- app-preloads:end -->\r?\n/g,
+            "",
+          );
+          for (const [page, { modules, styles }] of entries) {
+            const links = [
+              "  <!-- app-preloads:start -->",
+              ...modules.map((file) => `  <link rel="modulepreload" href="/web/react/${file}">`),
+              ...styles.map((file) => `  <link rel="preload" as="style" href="/web/react/${file}">`),
+              "  <!-- app-preloads:end -->",
+            ].join("\n");
+            const entry = base.replace("</head>", links + "\n</head>");
+            if (page === "prices") output = entry;
+            else writeFileSync(join(root, "web/react", `entry-${page}.html`), entry);
+          }
         }
         if (html !== output) writeFileSync(file, output);
       }
