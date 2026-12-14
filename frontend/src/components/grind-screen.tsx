@@ -11,7 +11,10 @@ import { SiteLink } from "./shell";
 import { GrindWidget, openWidget } from "./grind-widget";
 import { useAccountGrindSettings } from "../lib/grind-settings";
 import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, screenFighting, summary, type Miss, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
-import type { Live, LootRow, RunSummary } from "../../desktop/grind";
+import { BuffAlerts } from "../../desktop/buff-alerts";
+import { say, chime, sayLowHp, setVoiceBase } from "../../desktop/overlay-card";
+import { language as currentLanguage } from "../../desktop/i18n";
+import type { Buff, GrindSettings, Live, LootRow, RunSummary } from "../../desktop/grind";
 import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
 import "./grind-screen.css";
 
@@ -47,27 +50,25 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let warnSeconds = 3, buffSound = true;
 let board = new BuffBoard(() => warnSeconds);
 
-/** A buff about to end: a two-note chime and "BUFF 快结束了" in the page's voice. */
-function warnBuff(lang: string) {
-  if (!buffSound) return;
-  try {
-    const audio = new AudioContext(), gain = audio.createGain();
-    gain.gain.value = 0.08; gain.connect(audio.destination);
-    [880, 660].forEach((hz, i) => {
-      const tone = audio.createOscillator(); tone.type = "triangle"; tone.frequency.value = hz; tone.connect(gain);
-      tone.start(audio.currentTime + i * 0.16); tone.stop(audio.currentTime + i * 0.16 + 0.14);
-    });
-    setTimeout(() => audio.close(), 700);
-  } catch { /* no audio device */ }
-  const speech = window.speechSynthesis;
-  if (!speech || speech.speaking || speech.pending) return;
-  const zh = lang !== "en";
-  const say = new SpeechSynthesisUtterance(zh ? "BUFF 快结束了" : "Buff ending");
-  say.lang = zh ? "zh-CN" : "en-US";
-  setTimeout(() => speech.speak(say), 350);
+let alerts = new BuffAlerts();
+let hpSound = true, lowHp = false, worstHit = 0;
+let widgetSettings: GrindSettings;
+let hitMap: number | null = null;
+
+function asBuff(b: BuffView): Buff {
+  const known = b.identity, source = known?.source ?? 100_000_000 + b.id;
+  return { source, name: known ? (currentLanguage() === "zh" ? known.zh : known.en) : "Buff",
+    item_id: source < 0 ? -source : null, proc: known?.proc, on: b.cast,
+    icon: known && !known.ambiguous ? undefined : b.icon ?? undefined, approximate: b.approximate,
+    total: b.total || Math.max(1, b.left), seconds: b.left };
 }
+
+function danger(max: number) {
+  const share = max * 0.4;
+  return worstHit ? Math.min(max, Math.max(worstHit, Math.min(1.5 * worstHit, share))) : share;
+}
+
 let idleSeconds = 90;
-let voiceLang = "zh";
 const listeners = new Set<() => void>();
 
 function set(next: Partial<State>) {
@@ -165,11 +166,36 @@ async function start() {
       if (!run) return;
       const now = Date.now() / 1000;
       run.idleSeconds = idleSeconds;
+      if (priced?.map_id != null && hitMap !== priced.map_id) {
+        worstHit = 0;
+        hitMap = priced.map_id;
+      }
+      const before = run.vitals;
+      const hp = step.reading?.hp;
+      if (hp && before && before.max_hp === hp[1] && now - run.last_at < 0.5 && hp[0] > 0) {
+        worstHit = Math.max(worstHit, before.hp - hp[0]);
+      }
       addReading(run, step.reading, now);
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
-      board.push(step.reading ? step.buffs ?? [] : null, now, screenFighting(run, now));
+      const enabled = buffSound && widgetSettings.overlay.fields.includes("buffs");
+      board.push(step.reading ? step.buffs ?? [] : null, now, enabled && screenFighting(run, now));
+      const speak = enabled && screenFighting(run, now);
+      if (step.reading) {
+        const views = board.list();
+        const active = views.filter(b => b.identity && (b.visible || b.identity.source > 0)).map(b => ({
+          ...asBuff(b), left: b.left, uncertain: b.approximate || !b.visible,
+          ending: b.identity!.source < 0 && b.visible && b.left <= 0,
+        }));
+        alerts.push(active, now, warnSeconds, speak, say, (source, name) =>
+          chime(views.some(v => v.identity?.source === source && v.identity.ambiguous) ? 0 : source, name));
+        if (hp) {
+          const low = hp[0] > 0 && hp[0] < danger(hp[1]);
+          if (low && !lowHp && !run.held && hpSound && buffSound) sayLowHp();
+          lowHp = low;
+        }
+      }
       set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
@@ -185,7 +211,13 @@ async function start() {
   }
   capture = next;
   board = new BuffBoard(() => warnSeconds);
-  board.onWarn = () => warnBuff(voiceLang);
+  alerts = new BuffAlerts();
+  worstHit = 0;
+  lowHp = false;
+  setVoiceBase("/web/grind/");
+  // Only unrecognized icons use a grouped fallback, never a guessed skill name.
+  board.onAttack = at => { if (run && !run.held) run.lastAttackAt = at; };
+  board.onWarn = () => say(0, currentLanguage() === "zh" ? "Buff 即将结束" : "Buff ending");
   run = startRun(Date.now() / 1000);
   priced = null;
   timer = setInterval(() => {
@@ -254,7 +286,7 @@ function toggle() {
 async function widget() {
   if (state.widget && !state.widget.closed) { state.widget.focus(); return; }
   try {
-    const win = await openWidget();
+    const win = await openWidget(widgetSettings);
     if (!win) throw new Error("blocked");
     win.addEventListener("pagehide", () => { if (state.widget === win) set({ widget: null }); }, { once: true });
     set({ widget: win, error_kind: state.error_kind === "widget" ? null : state.error_kind });
@@ -290,9 +322,9 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
     kills: 0, kills_per_hour: null, kills_estimated: false, deaths, exp_lost, gaps: 0,
     item_value, consume_cost, mesos_spent: 0, net, net_per_hour, net_per_hour_1m: null, cash_per_hour: null, pending_prices: 0,
     rate_history: local.rate_history.map((point) => ({ ...point, net: net_per_hour ?? 0 })),
-    loot, recent: loot.filter((row) => row.item_id), consumables, drops: [], mobs: [], segments: [], buffs: [],
+    loot, recent: loot.filter((row) => row.item_id), consumables, drops: [], mobs: [], segments: [], buffs: board.list().map(asBuff),
     hp_lost: 0, hp_drops: 0, attack_count: 0, attacks: [], casts: [],
-    vitals: local.vitals ? { ...local.vitals, danger: 0 } : null,
+    vitals: local.vitals ? { ...local.vitals, danger: danger(local.vitals.max_hp) } : null,
   };
 }
 
@@ -312,7 +344,7 @@ export function BuffStrip({ buffs, big = false }: { buffs: BuffView[]; big?: boo
         <span key={b.id} className={"grind-buff" + (b.warn ? " warn" : "")} >
           {b.icon ? <img src={b.icon} alt="" /> : <i />}
           <span className="bar"><i style={{ width: `${Math.round((b.share ?? 1) * 100)}%` }} /></span>
-          <small>{buffClock(b.left)}</small>
+          <small>{b.approximate ? "≈" : ""}{buffClock(b.left)}</small>
         </span>
       ))}
     </span>
@@ -345,11 +377,12 @@ function Guide({ close }: { close(): void }) {
 
 export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string; signedIn: boolean }) {
   const words = useWords(), { language } = usePreferences(), en = language === "en";
-  const [settings] = useAccountGrindSettings();
+  const [settings, saveSettings] = useAccountGrindSettings();
+  widgetSettings = settings;
   idleSeconds = settings.idle_seconds ?? 90;
   warnSeconds = Math.max(0, settings.buff_warn_seconds ?? 3);
   buffSound = settings.buff_sound !== false;
-  voiceLang = en ? "en" : "zh";
+  hpSound = settings.hp_warn !== false;
   queries = useQueryClient();
   csrf = token;
   signedIn = account;
@@ -426,7 +459,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
       {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
-      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("拾取消息被挡，请移开窗口或鼠标", "Move the widget or pointer off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void end() : toggle())} />}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("拾取消息被挡，请移开窗口或鼠标", "Move the widget or pointer off the messages") : null} toggleSound={() => saveSettings({ buff_sound: !buffSound })} command={(action) => (action === "end" ? void end() : toggle())} />}
     </div>
   );
 }

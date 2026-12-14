@@ -112,3 +112,65 @@ test('simultaneous and rediscovered icons do not queue identical voice lines', (
   feed(board, 44, 45, { seconds: 3 });
   assert.deepEqual(warned, [1, 1]);
 });
+
+import { BuffAlerts } from '../../frontend/desktop/buff-alerts.ts';
+
+test('a missing tens digit for many frames cannot trigger an early alarm', () => {
+  const board = board3();
+  const calls = [];
+  board.onWarn = b => calls.push(b.id);
+  feed(board, 0, 1, { seconds: 42 });
+  feed(board, 1, 2, { seconds: 1 });
+  assert.ok(board.list()[0].left >= 40);
+  feed(board, 2, 3, { seconds: 40 });
+  assert.deepEqual(calls, []);
+});
+
+function audioRun() {
+  const alerts = new BuffAlerts(), calls = [];
+  const push = (now, buffs, enabled = true, threshold = 3) =>
+    alerts.push(buffs, now, threshold, enabled, id => calls.push(id), id => calls.push('+' + id));
+  return { calls, push };
+}
+const skill = { source: 7, name: 'skill', left: 3, item_id: null };
+
+test('combat warnings respect settings, suppress uncertain times and cancel repeats on recast', () => {
+  const { calls, push } = audioRun();
+  push(1, [skill], false);
+  push(2, [skill], true, 0);
+  push(3, [{ ...skill, uncertain: true }]);
+  assert.deepEqual(calls, []);
+  push(4, [skill, { ...skill, source: 8 }]);
+  push(5, [{ ...skill, left: 2 }]);
+  push(7, [{ ...skill, left: 240 }]);
+  push(13, []);
+  assert.deepEqual(calls, [7, 8]);
+  push(14, []);
+  push(25, []);
+  assert.deepEqual(calls, [7, 8, 8]);
+});
+
+test('potion speech waits for removal and repeats only once', () => {
+  const { calls, push } = audioRun();
+  const item = { ...skill, source: -9, item_id: 9 };
+  push(1, [item]);
+  push(4, [{ ...item, left: 0, ending: true }]);
+  push(4.9, []);
+  assert.deepEqual(calls, []);
+  push(5, []);
+  push(15, []);
+  push(30, []);
+  assert.deepEqual(calls, [-9, -9]);
+});
+
+test('passive audio only on activation during combat, never on refresh or expiry', () => {
+  const { calls, push } = audioRun();
+  const proc = { ...skill, proc: true, on: 1 };
+  push(1, [proc]);
+  push(2, [{ ...proc, on: 2 }], false);
+  push(3, [{ ...proc, on: 2 }]);
+  push(4, [{ ...proc, on: 4 }]);
+  push(5, [{ ...proc, on: 4, left: 59 }]);
+  push(65, []);
+  assert.deepEqual(calls, ['+7']);
+});

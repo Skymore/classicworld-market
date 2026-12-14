@@ -27,7 +27,7 @@ export interface GroundDrop { t: number; object: number; item_id: number; name: 
   tier?: number }
 /** The player's own pet (grind_pets.view): fullness 0-100, out or back in the bag. */
 export interface Pet { serial: string; item_id: number; name: string | null; level: number | null; fullness: number | null; out: boolean; hungry: boolean }
-export interface Buff { source: number; name: string | null; seconds: number; total: number; item_id: number | null; pinned?: boolean; proc?: boolean; on?: number | null; ending?: boolean }
+export interface Buff { icon?: string; approximate?: boolean; source: number; name: string | null; seconds: number; total: number; item_id: number | null; pinned?: boolean; proc?: boolean; on?: number | null; ending?: boolean }
 export interface CombatRow {
   dps_5m?: number | null; kills_5m?: number; exp_received_5m?: number | null; kill_exp_5m?: number | null; exp_contribution_5m?: number | null; exp_yield_5m?: number | null;
   character_id: number; name: string | null; self: boolean; away: boolean; partial: boolean;

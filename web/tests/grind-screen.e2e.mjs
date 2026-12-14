@@ -196,6 +196,15 @@ try {
   const widget = popup.locator('.ov');
   await widget.waitFor();
   assert.match(await widget.innerText(), /一根蕉/);
+  assert.equal(await widget.locator('.ov-title-site').innerText(), 'mxd.ruit.me');
+  const sound = widget.locator('[data-press="buff_sound"]');
+  const original = await sound.getAttribute('aria-pressed');
+  await sound.click();
+  await page.clock.runFor(100);
+  assert.notEqual(await sound.getAttribute('aria-pressed'), original);
+  await sound.click();
+  await page.clock.runFor(100);
+  assert.equal(await sound.getAttribute('aria-pressed'), original);
   assert.match(await widget.innerText(), /第2军营/);
   assert.match(await widget.innerText(), /Lv\.75/);
   if (process.env.GRIND_SHOTS) await popup.screenshot({ path: path.join(process.env.GRIND_SHOTS, 'screen-widget.png') });

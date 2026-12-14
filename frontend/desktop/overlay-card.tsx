@@ -1,10 +1,11 @@
+import { AGAIN, BuffAlerts } from './buff-alerts';
 import { MesosIcon } from './mesos-icon';
 import { PartyMetrics } from './party-metrics';
 import { mobIcon, skillIcon } from './skill-icons';
 import { RateMetrics, RateStat } from './grind-metrics';
 // What the grind overlay shows, for a layout, a theme and a set of fields.
 import { useEffect, useRef, useState } from 'react';
-import { Clock3, Crosshair, Hourglass, Pause, Play, Square, Swords, TrendingUp } from 'lucide-react';
+import { Volume2, VolumeX, Clock3, Crosshair, Hourglass, Pause, Play, Square, Swords, TrendingUp } from 'lucide-react';
 import { itemIcon } from './format';
 import './overlay.css';
 import { language, tr } from './i18n';
@@ -14,9 +15,11 @@ const I = 13;
 const ico = { width: '1.1em', height: '1.1em' }; // icons scale with the overlay's font size
 
 /** Plays one clip; false when it is missing or cannot play. */
+let voiceBase = '';
+export const setVoiceBase = (base: string) => { voiceBase = base; };
 function play(src: string) {
   return new Promise<boolean>(done => {
-    const clip = new Audio(src);
+    const clip = new Audio(voiceBase + src);
     // A clip that never reports its end must not hold up every later announcement.
     const timer = setTimeout(() => done(true), 6000);
     clip.onended = () => { clearTimeout(timer); done(true); };
@@ -42,8 +45,9 @@ function speak(text: string | null | undefined) {
 let speaking = Promise.resolve();
 /** Says a buff's name from the bundled voice pack (voice/<lang>/<source>.mp3, built by
  * tools/make_voice_pack.py), one after another; Korean falls back to English clips. */
-function say(source: number, text: string | null | undefined, clip: string = String(source)) {
+export function say(source: number, text: string | null | undefined, clip: string = String(source)) {
   speaking = speaking.then(async () => {
+    if (clip === "0") return speak(text);
     const lang = language();
     if (await play(`voice/${lang}/${clip}.mp3`)) return;
     if (lang === 'ko' && await play(`voice/en/${clip}.mp3`)) return;
@@ -54,7 +58,7 @@ function say(source: number, text: string | null | undefined, clip: string = Str
 const chiming = new Set<number>();
 /** A rising three-note chime for a Final Attack that just triggered, then its name. It can
  * can turn on again right after it ended: one still playing is not stacked. */
-function chime(source: number, text: string | null | undefined) {
+export function chime(source: number, text: string | null | undefined) {
   if (chiming.has(source)) return;
   chiming.add(source);
   try {
@@ -68,7 +72,8 @@ function chime(source: number, text: string | null | undefined) {
   } catch { /* no audio device */ }
   setTimeout(async () => {
     const lang = language();
-    if (!await play(`voice/${lang}/${source}.mp3`) && !(lang === 'ko' && await play(`voice/en/${source}.mp3`))) speak(text);
+    if (!source) speak(text);
+    else if (!await play(`voice/${lang}/${source}.mp3`) && !(lang === 'ko' && await play(`voice/en/${source}.mp3`))) speak(text);
     chiming.delete(source);
   }, 300);
 }
@@ -159,7 +164,7 @@ const Slot = ({ item, tier }: { item: number; tier?: number }) => <span classNam
 
 let lowHpAt = 0;
 /** "血量低" from the voice pack (voice/<lang>/hp_low.mp3), at most every 8 s. */
-function sayLowHp() {
+export function sayLowHp() {
   if (Date.now() - lowHpAt < 8000) return;
   lowHpAt = Date.now();
   say(0, tr('血量低', 'Low HP'), 'hp_low');
@@ -180,65 +185,24 @@ function beep() {
 
 /** Buff countdowns; says a buff's name once when it crosses the warning time. A Final
  * Attack (triggered by hits) chimes when it turns on instead and stays quiet when it ends. */
-const ITEM_LATE = 1;   // grind_autobuff.ITEM_LATE: an item buff is used this long after the server ends it
-const AGAIN = 10;      // a warning is said once more this long after, if nothing was cast
-
 function Buffs({ live, settings, icons = false, tiles = false, voice = false, section = false }: {
   live: Live | null; settings: GrindSettings; icons?: boolean; tiles?: boolean;
   voice?: boolean;     // only the overlay window speaks (not the settings page's preview of it)
   section?: boolean;   // wrapped in its own card, shown only while there are buffs (the component stays mounted)
 }) {
   const [, tick] = useState(0);
-  // source -> the cast's end time, when it was last said, how many times (at most twice)
-  const warned = useRef(new Map<number, { ends: number; at: number; times: number; name: string | null }>());
-  // Item buffs seen on (or ending: nominally over, not yet ended by the server): last seen then.
-  const items = useRef(new Map<number, { ends: number; name: string | null; at?: number }>());
-  const procs = useRef<Map<number, number> | null>(null);   // Final Attack source -> turn-on time announced
+  const alerts = useRef(new BuffAlerts());
   useEffect(() => { const id = setInterval(() => tick(n => n + 1), 250); return () => clearInterval(id); }, []);
   const warn = settings.buff_warn_seconds ?? 3;
   const buffs = shownBuffs(live);
   // An item buff (龙血, 药水…) cannot be used again while it is on (the game asks to confirm),
   // so it is not flagged before it ends: said ITEM_LATE seconds after, like auto buff uses it.
   const state = (b: { left: number; proc?: boolean; item_id?: number | null; ending?: boolean }) => b.ending ? 'ending' : b.left <= 0 ? 'off' : b.left <= warn && !b.proc && !b.item_id ? 'warn' : '';
-  const left = (b: { left: number; ending?: boolean }) => b.ending ? tr('将结束', 'Ending') : b.left > 0 ? clock(b.left) : tr('过期', 'Out');
+  const left = (b: { left: number; ending?: boolean; approximate?: boolean }) => b.ending ? tr('将结束', 'Ending') : b.left > 0 ? (b.approximate ? '≈' : '') + clock(b.left) : tr('过期', 'Out');
   // Spoken only while fighting (an attack or kill in the last 10 s), like auto buff.
   const fighting = voice && settings.buff_sound && !!live?.runs?.[0]?.in_combat;
-  // A Final Attack is announced each time it turns on (the server's `on` time, which
-  // also catches a cancel and a new one between two state writes), not on every refresh.
-  const first = procs.current === null, announced = procs.current ??= new Map();
-  for (const b of buffs) {
-    if (!b.proc || b.left <= 0 || !b.on || announced.get(b.source) === b.on) continue;
-    announced.set(b.source, b.on);
-    if (!first && fighting) chime(b.source, b.name);
-  }
-  // Each warning is said twice: again AGAIN seconds later if the buff was not cast (or
-  // used) again by then. Final Attacks are never warned.
   const now = Date.now() / 1000;
-  const on = (source: number) => buffs.find(b => b.source === source && (b.left > 0 || b.ending));
-  // An item buff ends when it leaves the list: the server's cancel (or ITEM_WAIT after its nominal end).
-  for (const b of buffs) if (b.item_id && (b.left > 0 || b.ending)) items.current.set(b.source, { ends: now, name: b.name });
-  for (const [source, item] of items.current) {
-    if (on(source)) continue;   // still on, or used again
-    if (now - item.ends > ITEM_LATE + AGAIN + 30) { items.current.delete(source); continue; }
-    if (!fighting) continue;
-    if (item.at === undefined && now - item.ends >= ITEM_LATE) { item.at = now; say(source, item.name); }
-    else if (item.at !== undefined && now - item.at >= AGAIN) { items.current.delete(source); say(source, item.name); }
-  }
-  for (const b of buffs) {
-    if (b.proc || b.item_id || !fighting || warn <= 0) continue;
-    // The end time drifts by a second between state writes; one warning per cast.
-    const ends = now + b.left, said = warned.current.get(b.source);
-    if (b.left > 0 && b.left <= warn && (said === undefined || Math.abs(said.ends - ends) > 5)) {
-      warned.current.set(b.source, { ends, at: now, times: 1, name: b.name });
-      say(b.source, b.name);
-    }
-  }
-  for (const [source, said] of warned.current) {
-    const current = on(source);
-    if (current && Math.abs(now + current.left - said.ends) > 5) { warned.current.delete(source); continue; }   // cast again
-    if (said.times >= 2 || now - said.at > AGAIN + 30) continue;
-    if (fighting && now - said.at >= AGAIN) { said.times = 2; say(source, said.name); }
-  }
+  alerts.current.push(buffs, now, warn, fighting, say, chime);
   // Pets: "宠物饿了，请喂食" when one that is out falls under 20 fullness, and "宠物没出来，
   // 请召唤" when none of the player's pets is out; each said twice, the second time AGAIN
   // seconds later if nothing changed. Spoken with the buff warnings (same switch, fighting).
@@ -262,7 +226,7 @@ function Buffs({ live, settings, icons = false, tiles = false, voice = false, se
     // Two rows of five in a fixed order, so a buff keeps its place while others come and go.
     const ordered = [...buffs].sort((a, b) => a.source - b.source), more = ordered.length - 10;
     const grid = <div className="ov-buffs tiles">{ordered.slice(0, more > 0 ? 9 : 10).map(b => <span key={b.source} className={state(b)} title={b.name || ''}>
-      <img src={b.item_id ? itemIcon(b.item_id) : skillIcon(b.source)} alt="" /><b>{left(b)}</b><i style={{ width: `${Math.min(100, b.left / b.total * 100)}%` }} /></span>)}
+      <img src={b.icon || (b.item_id ? itemIcon(b.item_id) : skillIcon(b.source))} alt="" /><b>{left(b)}</b><i style={{ width: `${Math.min(100, b.left / b.total * 100)}%` }} /></span>)}
       {more > 0 && <span className="more"><b>+{more + 1}</b></span>}
       {pets.map(p => <span key={p.serial} className={'pet ' + petState(p)} title={`${p.name || ''} ${tr('饱食度', 'Fullness')} ${p.fullness ?? '—'}`}>
         <img src={itemIcon(p.item_id)} alt="" /><b>{petLeft(p)}</b><i style={{ width: `${Math.min(100, p.fullness ?? 0)}%` }} /></span>)}</div>;
@@ -270,15 +234,16 @@ function Buffs({ live, settings, icons = false, tiles = false, voice = false, se
   }
   return <div className={'ov-buffs' + (icons ? ' icons' : '')}>{buffs.slice(0, 6).map(b => <span key={b.source} className={state(b)} title={b.name || ''}>
     <i style={{ width: `${Math.min(100, b.left / b.total * 100)}%` }} />
-    <em>{b.item_id ? <img src={itemIcon(b.item_id)} alt="" /> : <img src={skillIcon(b.source)} alt="" />}{!icons && b.name}</em><b>{left(b)}</b></span>)}
+    <em><img src={b.icon || (b.item_id ? itemIcon(b.item_id) : skillIcon(b.source))} alt="" />{!icons && b.name}</em><b>{left(b)}</b></span>)}
     {pets.map(p => <span key={p.serial} className={'pet ' + petState(p)} title={p.name || ''}>
       <i style={{ width: `${Math.min(100, p.fullness ?? 0)}%` }} />
       <em><img src={itemIcon(p.item_id)} alt="" />{!icons && (p.name || tr('宠物', 'Pet'))}</em><b>{petLeft(p)}</b></span>)}</div>;
 }
 
 /** The overlay's card: the overlay window shows one, the settings page shows one per preset. */
-export function OverlayCard({ live, settings, toast = null, drop = null, scale, cardRef, grip, command, update = null, onUpdate, title, buffs }: {
+export function OverlayCard({ live, settings, toast = null, drop = null, scale, cardRef, grip, command, update = null, onUpdate, title, buffs, voice = !!grip }: {
   live: Live | null; settings: GrindSettings; toast?: LootRow | null; drop?: GroundDrop | null; scale: number;
+  voice?: boolean;  // web capture owns alerts even when its widget is closed
   cardRef?: React.Ref<HTMLDivElement>; grip?: React.ReactNode;   // the overlay window's corner grip and switches
   command?(action: 'toggle' | 'end'): void;                      // the overlay window's pause and end buttons
   update?: ClientUpdate | null; onUpdate?(): void;               // a client update, offered beside the site name
@@ -291,9 +256,9 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
   const vitals = run?.vitals, low = !!vitals && vitals.hp > 0 && vitals.hp < vitals.danger;
   const wasLow = useRef(false);
   useEffect(() => {
-    if (low && !wasLow.current && settings.hp_warn !== false && grip) sayLowHp();
+    if (low && !wasLow.current && settings.hp_warn !== false && voice) sayLowHp();
     wasLow.current = low;
-  }, [low, settings.hp_warn, grip]);
+  }, [low, settings.hp_warn, voice]);
   const style = { '--alpha': String(o.opacity), fontSize: `${12 * scale}px` } as React.CSSProperties;
   const dot = <i className={'ov-dot ' + (run?.status === 'active' ? 'on' : run ? 'pause' : 'off')} />;
   const prompt = channelPrompt(run);
@@ -305,7 +270,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
       {drop.name || `#${drop.item_id}`}{drop.value ? <b> {tr('约', '~')}{big(drop.value)}</b> : null}</div>}
     {content}{run && run.status !== 'ended' && <Controls paused={run.status !== 'active'} command={command} />}</div>;
   if (!run) return box(<><div className="ov-line">{dot}<span>{live && !live.stale ? tr('打几只怪开始记录', 'Kill a few to start') : tr('等待客户端', 'Waiting for collector')}</span></div>
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} voice={!!grip} />)}</>);
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} voice={voice} />)}</>);
   const rate = run.exp_per_hour, usedPotions = run.consumables.filter(c => c.used > 0), potion = usedPotions[0];
   const level = <><TrendingUp size={I} style={ico} /><span className="ov-bar"><i style={{ width: `${Math.min(100, run.exp_percent ?? 0)}%` }} /></span>
     <span>{percent(run.exp_percent, 1)}</span><span className="dim"><Hourglass size={I} style={ico} />{duration(run.eta_seconds)}</span></>;
@@ -335,7 +300,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
       <b className="minus">−{big(run.consume_cost)}</b></div>}
     <Ground live={live} /></section>}
     {show('profit') && rule && <section className="ov-sec"><RateStat run={run} kind="points" rule={rule} /></section>}
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} tiles section voice={!!grip} />)}
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} tiles section voice={voice} />)}
     {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><Slot item={toast.item_id} tier={toast.tier} />{toast.name} <b>{big(toast.value)}</b></div>}</>);
   if (o.layout === 'compact') return box(<><div className="ov-line">{dot}
     {show('time') && <span><Clock3 size={I} style={ico} /><b>{clock(run.active_seconds)}</b></span>}
@@ -343,7 +308,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('kills') && <span><Swords size={I} style={ico} />{big(run.kills_per_hour)}</span>}
     {show('dps') && <span title="DPS · 1m"><CrosshairIcon /><b>{big(run.dps)}</b><small>DPS</small></span>}
     {show('potions') && potionChip}
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />)}
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={voice} />)}
     {toast && <span className="ov-toast-inline"><img src={itemIcon(toast.item_id)} alt="" />{big(toast.value)}</span>}</div><div className="ov-compact-metrics">{show('exp_rate') && <RateMetrics run={run} kind="exp" />}{show('profit') && <RateMetrics run={run} kind="net" />}{show('profit') && rule && <RateMetrics run={run} kind="points" rule={rule} />}</div>{party}</>);
   if (o.layout === 'big') return box(<>
     {show('exp_rate') && <RateMetrics run={run} kind="exp" />}
@@ -351,7 +316,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('dps') && <div className="ov-row"><CrosshairIcon /><b>{big(run.dps)}</b><span className="dim">DPS · 1m</span></div>}
     {show('level') && <div className="ov-row">{level}</div>}
     <Ground live={live} />
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />)}
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={voice} />)}
     {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><Slot item={toast.item_id} tier={toast.tier} />{toast.name} <b>{big(toast.value)}</b></div>}</>);
   if (o.layout === 'rail') return box(<>
     <div className="ov-cell">{dot}<b>{clock(run.active_seconds)}</b></div>
@@ -362,7 +327,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
     {show('kills') && <div className="ov-cell"><Swords size={I} style={ico} />{big(run.kills)}</div>}
     {show('dps') && <div className="ov-cell"><CrosshairIcon /><b>{big(run.dps)}</b><small>DPS</small></div>}
     {show('potions') && potion && <div className="ov-cell"><img src={itemIcon(potion.item_id)} alt="" />{tr('用', 'Used ')}{potion.used}</div>}
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={!!grip} />)}
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} icons voice={voice} />)}
     {party}{toast && <div className={'ov-toast' + tierClass(toast.tier)}><Slot item={toast.item_id} tier={toast.tier} /><b>{big(toast.value)}</b></div>}</>);
   const detailed = o.layout === 'detailed';
   return box(<>
@@ -382,7 +347,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
       <span className="dim">{`${big(run.kills_per_hour)}/h`}</span></div>}
     {show('kills') && <div className="ov-mobs">{run.mobs.slice(0, detailed ? 3 : 2).map(m => <div className="ov-loot" key={m.mob_id}><span><img src={mobIcon(m.mob_id)} alt="" />{m.name}</span><b>×{m.kills}</b></div>)}</div>}
     <Ground live={live} />
-    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} voice={!!grip} />)}
+    {buffs ?? (show('buffs') && <Buffs live={live} settings={settings} voice={voice} />)}
     {party}
     {toast && <div className={'ov-toast' + tierClass(toast.tier)}><Slot item={toast.item_id} tier={toast.tier} />{toast.name} <b>{big(toast.value)}</b></div>}
   </>);
@@ -442,3 +407,14 @@ function Controls({ paused, command }: { paused: boolean; command?(action: 'togg
   </div>;
 }
 function CrosshairIcon() { return <Crosshair size={I} style={ico} />; }
+
+export type Switch = 'buff_sound';
+/** Top-right on hover: auto buff, auto potions and the spoken warning, as in settings. */
+export function Switches({ settings, toggle }: { settings: GrindSettings; toggle(name: Switch): void }) {
+  const button = (name: Switch, on: React.ReactNode, off: React.ReactNode, label: string) =>
+    <button type="button" className={settings[name] ? 'on' : ''} aria-pressed={settings[name]} title={label} aria-label={label}
+      data-press={name} onMouseDown={e => e.stopPropagation() /* not the window's drag-to-move */} onClick={() => toggle(name)}>{settings[name] ? on : off}</button>;
+  return <div className="ov-switches">
+    {button('buff_sound', <Volume2 size={12} />, <VolumeX size={12} />, tr('语音提醒（Buff、低血量）', 'Spoken warnings (buffs, low HP)'))}
+  </div>;
+}

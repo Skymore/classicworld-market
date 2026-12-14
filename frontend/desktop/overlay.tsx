@@ -2,10 +2,10 @@
 // window.pywebview.api.state(), never takes focus, is dragged to move; its size is set in settings
 // from its corner.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Switches, type Switch } from './overlay-card';
 import { createRoot } from 'react-dom/client';
 import korean from '../../server/crates/market-web/src/i18n/ko.json';
-import { installKorean, applyLanguage, tr } from './i18n';
+import { installKorean, applyLanguage } from './i18n';
 import { overlayCommand, overlayFit, overlayRegions, overlayState, overlayToggle, overlayUpdate, type ClientUpdate, type GroundDrop, type GrindSettings, type Live, type LootRow } from './grind';
 import { OverlayCard, announceDrop } from './overlay-card';
 import { setClientIconBase } from '../src/components/client-icons';
@@ -94,17 +94,6 @@ function Overlay() {
   return <OverlayCard live={live} settings={settings} toast={toast} drop={drop} scale={scale} cardRef={card} command={action => { overlayCommand(action).catch(() => null); }}
     update={update} onUpdate={() => { setUpdate(u => u && { ...u, state: 'requested' }); overlayUpdate().catch(() => null); }}
     grip={<Switches settings={settings} toggle={toggle} />} />;
-}
-
-type Switch = 'buff_sound';
-/** Top-right on hover: auto buff, auto potions and the spoken warning, as in settings. */
-function Switches({ settings, toggle }: { settings: GrindSettings; toggle(name: Switch): void }) {
-  const button = (name: Switch, on: React.ReactNode, off: React.ReactNode, label: string) =>
-    <button type="button" className={settings[name] ? 'on' : ''} aria-pressed={settings[name]} title={label} aria-label={label}
-      data-press={name} onMouseDown={e => e.stopPropagation() /* not the window's drag-to-move */} onClick={() => toggle(name)}>{settings[name] ? on : off}</button>;
-  return <div className="ov-switches">
-    {button('buff_sound', <Volume2 size={12} />, <VolumeX size={12} />, tr('语音提醒（Buff、低血量）', 'Spoken warnings (buffs, low HP)'))}
-  </div>;
 }
 
 createRoot(document.getElementById('root')!).render(<Overlay />);

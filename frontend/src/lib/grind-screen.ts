@@ -58,6 +58,7 @@ export type ScreenRun = {
   held: boolean;
   /** The screen cannot see attack packets. Use confirmed EXP gains for combat. */
   lastGainAt: number | null;
+  lastAttackAt?: number;
   idleSeconds: number;
   idle: boolean;
   clockAtGain: number;
@@ -266,6 +267,7 @@ export function holdRun(run: ScreenRun, held: boolean): ScreenRun {
   if (run.ended_at != null || run.held === held) return run;
   run.held = held;
   run.lastGainAt = null;
+  run.lastAttackAt = undefined;
   run.idle = false;
   run.idleFrom = run.last_at;
   run.clockAtGain = run.active;
@@ -275,8 +277,8 @@ export function holdRun(run: ScreenRun, held: boolean): ScreenRun {
 }
 
 export function screenFighting(run: ScreenRun, now: number): boolean {
-  return !run.held && run.ended_at == null && run.lastGainAt != null
-    && now >= run.lastGainAt && now - run.lastGainAt <= 10;
+  const last = Math.max(run.lastGainAt ?? -Infinity, run.lastAttackAt ?? -Infinity);
+  return !run.held && run.ended_at == null && now >= last && now - last <= 10;
 }
 
 export function endRun(run: ScreenRun, now: number): ScreenRun {
