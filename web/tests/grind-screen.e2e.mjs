@@ -22,6 +22,8 @@ const kept = (run) => ({ ...Object.fromEntries(FIELDS.filter((k) => k in run).ma
 let live = [];
 const saved = [];
 const pushes = [];
+let slowReply = null;
+let slowIndex = -1;
 const prices = [];
 const debugs = [];
 let signedIn = true;
@@ -49,9 +51,15 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/v1/grind/screen/live') {
     assert.equal(req.headers['x-csrf-token'], 'token');
     const { runs } = await body(req);
+    const delay = slowReply;
+    slowReply = null;
     pushes.push(runs);
+    if (delay) {
+      slowIndex = pushes.length;
+      await delay.promise;
+    }
     live = runs.map((r) => ({ ...kept(r), live_at: Date.now() / 1000 }));
-    return json(res, { ok: true, kept: live.length, runs: live.map((r) => ({ ...r, map_id: 10004141, map_name: '第2军营' })) });
+    return json(res, { ok: true, kept: live.length, runs: live.map((r) => ({ ...r, map_id: 10004141, map_name: delay ? '延迟报价' : '第2军营' })) });
   }
   if (url.pathname === '/api/v1/grind/screen/debug') {
     const chunks = [];
@@ -161,8 +169,24 @@ try {
   assert.equal(debugs.length, 1);
   assert.deepEqual([...debugs[0].png.subarray(1, 4)].map((c) => String.fromCharCode(c)).join(''), 'PNG');
   assert.ok(debugs[0].meta.size?.[0] > 0 && debugs[0].meta.status?.exp_percent === 60.64, JSON.stringify(debugs[0].meta));
-  // Keep reading for over a minute of active time (5 s steps: no gap) so the run is kept.
-  for (let i = 0; i < 14; i++) { await page.clock.runFor(5000); await page.waitForTimeout(250); }
+  // Hold a response for more than one 10 s reporting interval. It must
+  // still be applied, and new reports must not pile up in the meantime.
+  const gate = Promise.withResolvers();
+  slowReply = gate;
+  // Include that latency in the usual 70 s. Extending the run beyond
+  // 90 s with a frozen EXP counter would correctly put it into idle.
+  let started = -1;
+  for (let i = 0; i < 14; i++) {
+    await page.clock.runFor(5000);
+    await page.waitForTimeout(250);
+    if (started < 0 && slowIndex > 0) started = i;
+    if (started >= 0 && i === started + 3) {
+      gate.resolve();
+      assert.equal(pushes.length, slowIndex, 'one report at a time');
+      await panel.locator('[data-screen-map]', { hasText: '延迟报价' }).waitFor({ timeout: 5000 });
+    }
+  }
+  assert.ok(started >= 0 && started + 3 < 14, 'exercised a delayed report');
   assert.ok(pushes.length >= 1, 'the open run was pushed');
   const pushed = pushes.at(-1)[0];
   assert.equal(pushed.level, 75);

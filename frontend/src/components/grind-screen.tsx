@@ -47,6 +47,7 @@ let csrf = "";
 let signedIn = false;
 let queries: QueryClient | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
+let liveRequest: AbortController | null = null;
 /** The account's 「BUFF 提前提醒」 seconds and sound switch, as the page last rendered them. */
 let warnSeconds = 3, buffSound = true;
 let board: BuffBoard | null = null;
@@ -77,8 +78,8 @@ function set(next: Partial<State>) {
   listeners.forEach((l) => l());
 }
 
-async function post(url: string, body: unknown) {
-  const response = await fetch(url, { method: "POST", credentials: "same-origin",
+async function post(url: string, body: unknown, signal?: AbortSignal) {
+  const response = await fetch(url, { method: "POST", credentials: "same-origin", signal,
     headers: { "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) }, body: JSON.stringify(body) });
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
@@ -89,14 +90,39 @@ function refresh() {
   void queries?.invalidateQueries({ queryKey: ["grind-runs"] });
 }
 
-/** Signed in: the live row (priced on the way in); signed out: pricing only. */
-async function push(current: ScreenSummary) {
-  if (signedIn) {
-    const reply = await post("/api/v1/grind/screen/live", { runs: [current] });
-    void queries?.invalidateQueries({ queryKey: ["grind-live"] });
-    return (reply?.runs?.[0] ?? null) as Priced | null;
+function cancelLiveRequest() {
+  liveRequest?.abort();
+  liveRequest = null;
+}
+
+/** A response may take longer than one tick. Let it finish instead of
+ * superseding every slow reply. The next tick always uses current totals. */
+async function pushLive() {
+  if (liveRequest || !run || run.level == null || state.busy) return;
+  const current = run;
+  const account = signedIn;
+  const token = csrf;
+  const totals = summary(current, Date.now() / 1000);
+  const request = new AbortController();
+  liveRequest = request;
+  const timeout = setTimeout(() => request.abort(), 3 * PUSH_MS);
+  try {
+    const reply = account
+      ? await post("/api/v1/grind/screen/live", { runs: [totals] }, request.signal)
+      : await post("/api/v1/grind/screen/price", { run: totals }, request.signal);
+    if (request.signal.aborted || current !== run || signedIn !== account || token !== csrf) return;
+    if (account) void queries?.invalidateQueries({ queryKey: ["grind-live"] });
+    const result = account ? reply?.runs?.[0] : reply?.run;
+    if (result) {
+      priced = result;
+      set({ tick: state.tick + 1 });
+    }
+  } catch {
+    // A failed live estimate never interrupts local recording.
+  } finally {
+    clearTimeout(timeout);
+    if (liveRequest === request) liveRequest = null;
   }
-  return ((await post("/api/v1/grind/screen/price", { run: current }))?.run ?? null) as Priced | null;
 }
 
 const leave = (e: BeforeUnloadEvent) => { e.preventDefault(); };
@@ -105,6 +131,7 @@ const leave = (e: BeforeUnloadEvent) => { e.preventDefault(); };
 async function end() {
   const current = run;
   if (!current) return;
+  cancelLiveRequest();
   run = startRun(Date.now() / 1000);
   priced = null;
   set({ tick: state.tick + 1 });
@@ -114,6 +141,7 @@ async function end() {
 /** 停止共享 (or the browser's own stop): the share closes and the open run is saved. The widget stays. */
 async function stop() {
   const current = run;
+  cancelLiveRequest();
   finishFrames();
   capture?.stop();
   capture = null;
@@ -164,6 +192,7 @@ async function savePending() {
 async function start() {
   if (capture || state.busy) return;
   set({ busy: true, error: null, error_kind: null, finished: null });
+  let paintedAt = 0;
   const next = new ScreenCapture({
     onStep: (step) => {
       if (!run || !board || capture !== next) return;
@@ -173,6 +202,7 @@ async function start() {
         worstHit = 0;
         hitMap = priced.map_id;
       }
+      const previousLevel = run.level, previousLow = lowHp;
       const before = run.vitals;
       const hp = step.reading?.hp;
       if (hp && before && before.max_hp === hp[1] && now - run.last_at < 0.5 && hp[0] > 0) {
@@ -199,7 +229,16 @@ async function start() {
           lowHp = low;
         }
       }
-      set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
+      // Process every sample above, including sound and low-HP alerts.
+      // The cards only need a quarter-second clock between visible events.
+      const readable = !!step.reading;
+      const miss = readable ? null : step.miss ?? null;
+      const blocked = !!step.blocked;
+      if (now >= paintedAt && now - paintedAt < 0.25 && !step.events.length &&
+          previousLevel === run.level && previousLow === lowHp &&
+          readable === state.readable && miss === state.miss && blocked === state.blocked) return;
+      paintedAt = now;
+      set({ readable, miss, blocked, tick: state.tick + 1 });
     },
     onEnded: () => { if (capture === next) void stop(); },
     onRecorded: (count, failed) => set({ frames: failed ? "failed" : count }),
@@ -230,16 +269,8 @@ async function start() {
   board.onWarn = () => say(0, currentLanguage() === "zh" ? "Buff 即将结束" : "Buff ending");
   run = startRun(Date.now() / 1000);
   priced = null;
-  let request = 0;
   timer = setInterval(() => {
-    if (run && run.level != null) {
-      const current = run, seq = ++request;
-      push(summary(current, Date.now() / 1000))
-        .then((reply) => {
-          if (reply && run === current && seq === request) priced = reply;
-        })
-        .catch(() => { /* the next push retries */ });
-    }
+    void pushLive();
     set({ tick: state.tick + 1 });
   }, PUSH_MS);
   addEventListener("beforeunload", leave);

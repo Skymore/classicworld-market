@@ -6,7 +6,7 @@ from contextlib import closing
 from market_shop_owner import decode_owner,owner_from_snapshot
 from market_proxy import Session
 from shared_protocol import from_snapshot,validate
-from collector_owner_migration import migrate_owners
+from collector_owner_migration import migrate_owners, _pending_paths
 
 class ShopOwners(unittest.TestCase):
     def packets(self):
@@ -60,5 +60,42 @@ class ShopOwners(unittest.TestCase):
             with closing(sqlite3.connect(ledger)) as db, db:db.execute('DELETE FROM owner_repair_state')
             self.assertEqual(migrate_owners(folder,config,ledger,opener),0)
             self.assertEqual(len(requests),1)
+
+    def test_owner_backfill_resumes_and_follows_live_changes(self):
+        with tempfile.TemporaryDirectory() as temp, patch('collector_owner_migration.BACKFILL', 2):
+            ledger = Path(temp)/'upload.sqlite'
+            with closing(sqlite3.connect(ledger)) as db, db:
+                db.execute('CREATE TABLE sent(path TEXT PRIMARY KEY,status TEXT,updated REAL)')
+                db.execute('CREATE TABLE owner_repairs(path TEXT PRIMARY KEY,status TEXT,updated REAL)')
+                db.execute('CREATE TABLE owner_repair_state(key TEXT PRIMARY KEY,value REAL)')
+                db.executemany('INSERT INTO sent VALUES (?,?,?)', [
+                    ('old','sent',1), ('done','sent',2), ('retry','rejected_400',3),
+                    ('conflict','rejected_409',4), ('new','sent',5)])
+                db.execute("INSERT INTO owner_repairs VALUES ('done','repaired',1)")
+                db.commit()
+                self.assertEqual(_pending_paths(db, 1), [('new',)])
+                self.assertFalse(db.in_transaction)
+            # The uploader uses independent connections and upserts.
+            with closing(sqlite3.connect(ledger)) as db, db:
+                db.execute("INSERT INTO owner_repairs VALUES ('new','no_local_evidence',5)")
+                db.execute("INSERT INTO sent VALUES ('live','sent',6)")
+                db.execute("INSERT INTO sent VALUES ('retry','sent',7) ON CONFLICT(path) DO UPDATE SET status=excluded.status,updated=excluded.updated")
+                db.execute("UPDATE sent SET updated=8 WHERE path='done'")
+                db.execute("UPDATE sent SET status='rejected_400' WHERE path='conflict'")
+            with closing(sqlite3.connect(ledger)) as db, db:
+                self.assertEqual(_pending_paths(db, 5), [('retry',), ('live',)])
+                self.assertEqual(_pending_paths(db, 5), [('retry',), ('live',), ('old',)])
+                db.execute("DELETE FROM sent WHERE path='live'")
+                db.execute("UPDATE sent SET status='sent' WHERE path='conflict'")
+                db.execute("INSERT INTO owner_repairs VALUES ('retry','repaired',9)")
+                db.commit()
+                self.assertEqual(_pending_paths(db, 5), [('conflict',), ('old',)])
+                db.execute("INSERT OR REPLACE INTO sent VALUES ('conflict','rejected_400',9)")
+                db.commit()
+                self.assertEqual(_pending_paths(db, 5), [('old',)])
+                statements = []
+                db.set_trace_callback(statements.append)
+                self.assertEqual(_pending_paths(db, 5), [('old',)])
+                self.assertFalse(any('FROM SENT' in sql.upper() for sql in statements))
 
 if __name__=='__main__':unittest.main()

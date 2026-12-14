@@ -830,24 +830,42 @@ fn name_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Item IDs of picked-up names: the English name exactly, else the one name within 2 edits
-/// (a stretched screen reads a letter wrong now and then).
-async fn item_ids(db: &PgPool, names: &[String]) -> sqlx::Result<HashMap<String, i32>> {
-    let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
-    let rows: Vec<(i32, String)> = sqlx::query_as("SELECT id, name_en FROM items WHERE lower(name_en) = ANY($1) ORDER BY id")
-        .bind(&lower)
-        .fetch_all(db)
-        .await?;
-    let mut out = HashMap::new();
-    for (id, en) in rows {
-        if let Some(name) = names.iter().find(|n| n.eq_ignore_ascii_case(&en)) {
-            out.entry(name.clone()).or_insert(id);
+/// The catalogue import updates map and item names together. Keep IDs
+/// ordered to break ties exactly as the old ORDER BY id query did.
+pub(crate) struct ScreenNames {
+    maps: Vec<MapRow>,
+    items: HashMap<String, Vec<(i32, String)>>,
+}
+
+fn name_prefix(name: &str) -> String {
+    name.chars().take(2).collect::<String>().to_lowercase()
+}
+
+impl ScreenNames {
+    pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Self> {
+        let rows: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT id, name_en FROM items WHERE name_en <> '' ORDER BY id"
+        ).fetch_all(db).await?;
+        let mut items = HashMap::new();
+        for (id, name) in rows {
+            items.entry(name_prefix(&name)).or_insert_with(Vec::new).push((id, name));
         }
+        Ok(Self { maps: map_list(db).await?, items })
     }
-    let missing: Vec<String> = names.iter().filter(|n| !out.contains_key(*n)).cloned().collect();
-    for name in &missing {
+}
+
+/// Exact name first, otherwise search only the same two-letter prefix.
+/// Missing glyphs may include the prefix itself, so they still use ILIKE.
+async fn item_ids(db: &PgPool, index: &ScreenNames, names: &[String]) -> sqlx::Result<HashMap<String, i32>> {
+    let mut out = HashMap::new();
+    for name in names {
+        let candidates = index.items.get(&name_prefix(name)).map_or(&[][..], Vec::as_slice);
+        if let Some((id, _)) = candidates.iter().find(|(_, en)| name.eq_ignore_ascii_case(en)) {
+            out.insert(name.clone(), *id);
+            continue;
+        }
         // Read from the screen with glyphs that did not read ("Pum?kin Piece", "?elvic Bone"):
-        // each "?" one or more letters; taken when one item fits.
+        // a "?" is a wildcard. Only accept a unique match.
         if name.contains('?') && name.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
             let pattern: String = name
                 .chars()
@@ -866,16 +884,11 @@ async fn item_ids(db: &PgPool, names: &[String]) -> sqlx::Result<HashMap<String,
             }
             continue;
         }
-        let candidates: Vec<(i32, String)> = sqlx::query_as(
-            "SELECT id, name_en FROM items WHERE lower(left(name_en, 2)) = lower(left($1, 2))
-             AND abs(length(name_en) - length($1)) <= 2",
-        )
-        .bind(name)
-        .fetch_all(db)
-        .await?;
+        let len = name.chars().count();
         let mut close: Vec<(usize, i32)> = candidates
-            .into_iter()
-            .map(|(id, en)| (name_distance(name, &en), id))
+            .iter()
+            .filter(|(_, en)| en.chars().count().abs_diff(len) <= 2)
+            .map(|(id, en)| (name_distance(name, en), *id))
             .filter(|(d, _)| *d <= 2)
             .collect();
         close.sort();
@@ -908,11 +921,58 @@ async fn map_list(db: &PgPool) -> sqlx::Result<Vec<MapRow>> {
     .await
 }
 
+/// A minimap title is compared against every released map. Myers' bit-vector
+/// algorithm computes the same Levenshtein distance for the common case of a
+/// short ASCII title. Keep the Unicode distance and normalization otherwise.
+struct TitlePattern<'a> {
+    text: &'a str,
+    masks: [u64; 128],
+    top: u64,
+}
+
+impl<'a> TitlePattern<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut masks = [0; 128];
+        let mut top = 0;
+        if text.is_ascii() && (1..=64).contains(&text.len()) {
+            for (pos, b) in text.bytes().enumerate() {
+                top = 1u64 << pos;
+                masks[b.to_ascii_lowercase() as usize] |= top;
+            }
+        }
+        Self { text, masks, top }
+    }
+
+    fn share(&self, other: &str) -> f64 {
+        if self.top == 0 || !other.is_ascii() {
+            let len = self.text.chars().count().max(other.chars().count()).max(1);
+            return name_distance(self.text, other) as f64 / len as f64;
+        }
+        let mut distance = self.text.len();
+        // Signs of adjacent differences in one edit-distance column.
+        let (mut pos, mut neg) = (!0u64, 0u64);
+        for b in other.bytes() {
+            let equal = self.masks[b.to_ascii_lowercase() as usize];
+            let vertical = equal | neg;
+            let horizontal = (((equal & pos).wrapping_add(pos)) ^ pos) | equal;
+            let plus = neg | !(horizontal | pos);
+            let minus = pos & horizontal;
+            distance += usize::from(plus & self.top != 0);
+            distance -= usize::from(minus & self.top != 0);
+            let plus = (plus << 1) | 1;
+            pos = (minus << 1) | !(vertical | plus);
+            neg = plus & vertical;
+        }
+        distance as f64 / self.text.len().max(other.len()) as f64
+    }
+}
+
 fn match_map(maps: &[MapRow], street: &str, name: &str) -> Option<(i32, String)> {
-    let share = |a: &str, b: &str| name_distance(a, b) as f64 / a.chars().count().max(b.chars().count()).max(1) as f64;
+    let title = TitlePattern::new(name);
+    let area = TitlePattern::new(street);
     let mut scored: Vec<(f64, i32, &str, &str, &str)> = maps
         .iter()
-        .map(|(id, en, st, zh)| (share(name, en) + share(street, st), *id, en.as_str(), zh.as_str(), st.as_str()))
+        .map(|(id, en, st, zh)| (title.share(en) + area.share(st), *id, en.as_str(), zh.as_str(), st.as_str()))
         .collect();
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
     let &(best, id, en, zh, road) = scored.first()?;
@@ -966,16 +1026,26 @@ fn screen_cost(id: Option<i32>, typical: Option<f64>, shop: Option<f64>) -> f64 
 
 /// Resolve the map, item names and prices of a run read from the screen.
 pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::Result<()> {
+    price_screen_run_cached(db, &crate::catalog_cache::CatalogCache::default(), run, now).await
+}
+
+pub async fn price_screen_run_cached(
+    db: &PgPool, cache: &crate::catalog_cache::CatalogCache, run: &mut Value, now: f64,
+) -> sqlx::Result<()> {
+    let hours = number(run, "active_seconds").unwrap_or(0.0) / 3600.0;
     let Some(fields) = run.as_object_mut() else {
         return Ok(());
     };
+    let has_names = ["map_titles", "loot"].iter().any(|&k|
+        fields.get(k).and_then(Value::as_array).is_some_and(|rows| !rows.is_empty()));
+    let index = if has_names { Some(cache.screen_names(db).await?) } else { None };
     // The run's map: each title read matched to a map, counts added up per map, the most read.
     let titles: Vec<Value> = fields.get("map_titles").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut votes: Vec<(i32, String, f64)> = Vec::new();
-    let maps = if titles.is_empty() { Vec::new() } else { map_list(db).await? };
+    let maps = index.as_ref().map_or(&[][..], |names| names.maps.as_slice());
     for t in &titles {
         let text = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        if let Some((id, zh)) = match_map(&maps, &text("street"), &text("name")) {
+        if let Some((id, zh)) = match_map(maps, &text("street"), &text("name")) {
             let count = t.get("count").and_then(Value::as_f64).unwrap_or(1.0);
             match votes.iter_mut().find(|v| v.0 == id) {
                 Some(v) => v.2 += count,
@@ -990,12 +1060,19 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
     let loot: Vec<Value> = fields.get("loot").and_then(Value::as_array).cloned().unwrap_or_default();
     let used: Vec<Value> = fields.get("consumables").and_then(Value::as_array).cloned().unwrap_or_default();
     let names: Vec<String> = loot.iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string)).collect();
-    let ids = item_ids(db, &names).await?;
+    let ids = match index {
+        Some(index) => item_ids(db, &index, &names).await?,
+        None => HashMap::new(),
+    };
     let mut all: Vec<i32> = ids.values().copied().collect();
     all.extend(used.iter().filter_map(|r| r.get("item_id").and_then(Value::as_i64)).map(|v| v as i32));
     all.sort();
     all.dedup();
-    let priced = crate::grind::price_rows(db, &all, &[], &[], now).await?;
+    let priced = if all.is_empty() {
+        Value::Null
+    } else {
+        crate::grind::price_rows(db, &all, &[], &[], now).await?
+    };
     let price = |id: i32| priced["prices"].get(id.to_string()).cloned().unwrap_or(Value::Null);
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).filter(|n| *n > 0.0);
     let mut item_value = 0f64;
@@ -1016,7 +1093,6 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
         })
         .collect();
     let mut consume_cost = 0f64;
-    let hours = number(&Value::Object(fields.clone()), "active_seconds").unwrap_or(0.0) / 3600.0;
     let used_rows: Vec<Value> = used
         .iter()
         .map(|row| {
@@ -1116,7 +1192,7 @@ async fn screen_live(State(state): State<AppState>, headers: HeaderMap, body: By
     let now = unix_now();
     let mut runs: Vec<Value> = runs.iter().take(1).filter_map(screen_run_value).collect();
     for run in runs.iter_mut() {
-        if let Err(e) = price_screen_run(&state.db, run, now).await {
+        if let Err(e) = price_screen_run_cached(&state.db, &state.catalog, run, now).await {
             return internal(e);
         }
     }
@@ -1137,7 +1213,7 @@ async fn screen_run(State(state): State<AppState>, headers: HeaderMap, body: Byt
         return error(StatusCode::BAD_REQUEST, "Invalid grind run");
     };
     let now = unix_now();
-    if let Err(e) = price_screen_run(&state.db, &mut run, now).await {
+    if let Err(e) = price_screen_run_cached(&state.db, &state.catalog, &mut run, now).await {
         return internal(e);
     }
     match store(&state.db, collector, &run, now).await {
@@ -1162,7 +1238,7 @@ async fn screen_price(State(state): State<AppState>, ClientAddr(addr): ClientAdd
     let Some(mut run) = body_run(&body).and_then(|run| screen_run_value(&run)) else {
         return error(StatusCode::BAD_REQUEST, "Invalid grind run");
     };
-    match price_screen_run(&state.db, &mut run, unix_now()).await {
+    match price_screen_run_cached(&state.db, &state.catalog, &mut run, unix_now()).await {
         Ok(()) => Json(json!({"run": run})).into_response(),
         Err(e) => internal(e),
     }
@@ -1678,6 +1754,18 @@ mod tests {
         assert_eq!(screen_loot_price(4000156, Some(80.0), None).0, 80.0);
         assert_eq!(screen_cost(Some(2000003), Some(160.0), Some(200.0)), 160.0);
         assert_eq!(screen_cost(Some(2020027), None, None), 750.0);
+    }
+
+    #[test]
+    fn title_pattern_matches_unicode_edit_distance() {
+        for len in [0, 1, 2, 7, 20, 60, 63, 64, 65] {
+            let name: String = "Aaz 23!?".chars().cycle().take(len).collect();
+            let pattern = TitlePattern::new(&name);
+            for other in ["", "aAZ 23", "山谷", "Aaz 23!??", &name, &name.repeat(2), &name.to_uppercase()] {
+                let width = name.chars().count().max(other.chars().count()).max(1);
+                assert_eq!(pattern.share(other), name_distance(&name, other) as f64 / width as f64);
+            }
+        }
     }
 
     #[test]

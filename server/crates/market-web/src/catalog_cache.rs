@@ -61,9 +61,25 @@ pub struct CatalogCache {
     areas: Mutex<Option<(Stamp, Arc<Vec<AreaChoice>>)>>,
     hints: Mutex<Option<(Stamp, Arc<MapHints>)>>,
     world: Mutex<Option<(Stamp, Arc<WorldMap>)>>,
+    screen: Mutex<Option<(Stamp, Arc<crate::grind_runs::ScreenNames>)>>,
 }
 
 impl CatalogCache {
+    /// Immutable English names used by the browser reader. Prices, stock
+    /// and player readings never enter this cache.
+    pub(crate) async fn screen_names(&self, db: &PgPool) -> sqlx::Result<Arc<crate::grind_runs::ScreenNames>> {
+        let mut slot = self.screen.lock().await;
+        let current = stamp(db).await?;
+        if let Some((cached, names)) = slot.as_ref() {
+            if *cached == current {
+                return Ok(names.clone());
+            }
+        }
+        let names = Arc::new(crate::grind_runs::ScreenNames::load(db).await?);
+        *slot = Some((current, names.clone()));
+        Ok(names)
+    }
+
     pub async fn routes(&self, db: &PgPool) -> sqlx::Result<Arc<Routes>> {
         // The stamp is read under the lock and before the data, so a waiter
         // never stores older data under a newer stamp.

@@ -433,3 +433,34 @@ async fn screen_runs_belong_to_the_account_without_a_device() {
     assert_eq!(listed[0]["exp"], 812345);
     assert_eq!(listed[0]["net"], -5350.0);
 }
+
+#[tokio::test]
+async fn screen_name_index_tracks_catalog_imports_but_never_caches_prices() {
+    let Some(db) = TestDb::new().await else { return };
+    let cache = market_web::catalog_cache::CatalogCache::default();
+    let now = unix_now();
+    let price = |name: &'static str| {
+        let (pool, cache) = (&db.pool, &cache);
+        async move {
+            let mut run = json!({"loot": [{"name": name, "quantity": 2}], "active_seconds": 60});
+            grind_runs::price_screen_run_cached(pool, cache, &mut run, now).await.unwrap();
+            run["loot"][0].clone()
+        }
+    };
+    sqlx::query("INSERT INTO items(id,name_en,name_zh,category) VALUES
+        (4000017,'Pelvic Bone','骨盆','其他'), (4000018,'Pelvic Cone','测试','其他')")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO item_stats(item_id,typical,sample_size,as_of) VALUES (4000017,250,10,now())")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(price("pelvic bone").await["value"], 500.0);
+    sqlx::query("UPDATE item_stats SET typical=500 WHERE item_id=4000017").execute(&db.pool).await.unwrap();
+    assert_eq!(price("Pelvic Bone").await["value"], 1000.0);
+    assert_eq!(price("Pelvic Bnoe").await["item_id"], 4000017);
+    assert!(price("Pelvic Zone").await["item_id"].is_null());
+    assert!(price("Pelvic ?one").await["item_id"].is_null());
+    sqlx::query("UPDATE items SET name_en='Revised Label' WHERE id=4000017").execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO catalog_versions(dataset,version) VALUES('items','new-names')")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(price("Revised Label").await["item_id"], 4000017);
+    assert!(price("Pelvic ?one").await["item_id"].is_number());
+}
