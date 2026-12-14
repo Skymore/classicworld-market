@@ -166,6 +166,22 @@ fn drawn_at_many_scales() {
 }
 
 #[test]
+fn numeric_counter_before_exp_percentage() {
+    for (text, pct) in [("12345[8.02%]", 8.02), ("968471[37.92%]", 37.92), ("12345678[91.56%]", 91.56)] {
+        let (g, w, h) = native_bar("74", text);
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let img = scale_frame(&g, w, h, s);
+            let read = read_status(&img.view(), &mut StatusCache::default())
+                .unwrap_or_else(|| panic!("{text} at {s}: no reading"));
+            assert_eq!(read.exp_percent, pct, "{text} at {s}");
+            assert_eq!(read.level, Some(74));
+        }
+    }
+    let (g, w, h) = native_bar("74", "968471[37.92");
+    assert!(read_status(&scale_frame(&g, w, h, 1.0).view(), &mut StatusCache::default()).is_none());
+}
+
+#[test]
 fn whole_frame_is_fast_enough_once_found() {
     // A real bar pasted into the bottom of a 2560x1440 frame.
     let gray = std::fs::read(dir().join("n27-b.gray")).unwrap();

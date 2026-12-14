@@ -492,7 +492,7 @@ fn allowed_pair(text: &str) -> &'static [char] {
     }
 }
 
-/// Gauge text starting with "[" in [x0, x0 + 22 s] on rows y0..y0 + 7 s, read glyph by glyph as
+/// Gauge text starting with "[" in [x0, x0 + span * s] on rows y0..y0 + 7 s, read glyph by glyph as
 /// `next` allows until "]". The text and its glyphs' mean fit.
 fn read_gauge_text(
     g: &Searchable,
@@ -500,11 +500,12 @@ fn read_gauge_text(
     s: f64,
     x0: f64,
     y0: f64,
+    span: f64,
     next: fn(&str) -> &'static [char],
 ) -> Option<String> {
     let glyph = |c: char| set.gauge.iter().find(|(k, _, _)| *k == c);
     let (_, open, _) = glyph('[')?;
-    let first = g.best(open, x0 as i64, (x0 + 22.0 * s) as i64, y0 as i64, (y0 + 7.0 * s) as i64, 1, 1e-3)?;
+    let first = g.best(open, x0 as i64, (x0 + span * s) as i64, y0 as i64, (y0 + 7.0 * s) as i64, 1, 1e-3)?;
     if first.v < GLYPH_MIN {
         return None;
     }
@@ -562,7 +563,11 @@ fn read_text(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<(S
     let s = label.scale;
     let lw = templates().label.w as f64;
     let set = cache.set(s);
-    let text = read_gauge_text(g, set, s, label.x as f64 + (lw - 2.0) * s, label.y as f64, allowed)?;
+    // A numeric EXP counter (including thousands separators) can precede
+    // [xx.xx%]. Compare opening brackets across the whole gauge at once:
+    // a trailing 1 in the counter can look like a weaker opening bracket.
+    let x0 = label.x as f64 + (lw - 2.0) * s;
+    let text = read_gauge_text(g, set, s, x0, label.y as f64, 82.0, allowed)?;
     let value: f64 = text[1..text.len() - 2].parse().ok()?;
     (0.0..100.0).contains(&value).then_some((text, value))
 }
@@ -578,7 +583,7 @@ fn read_pair(g: &Searchable, cache: &mut StatusCache, label: Label, hp: bool) ->
     let (column, width) = if hp { (HP_COLUMN, t.hp_label.w) } else { (MP_COLUMN, t.mp_label.w) };
     let set = cache.set(s);
     let x0 = label.x as f64 - column * s + (width as f64 - 10.0) * s;
-    let text = read_gauge_text(g, set, s, x0, label.y as f64, allowed_pair)?;
+    let text = read_gauge_text(g, set, s, x0, label.y as f64, 22.0, allowed_pair)?;
     let (now, max) = text[1..text.len() - 1].split_once('/')?;
     let (now, max): (u32, u32) = (now.parse().ok()?, max.parse().ok()?);
     (max > 0 && now <= max).then_some([now, max])
