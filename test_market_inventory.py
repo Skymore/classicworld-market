@@ -101,6 +101,15 @@ class InventoryTests(unittest.TestCase):
         self.inventory.observe(update(struct.pack('<BBhH', 1, 5, 200, 1)), 'one')   # beyond the 150-slot cash bag
         self.assertIsNone(self.inventory.slots)
 
+    def test_cash_gear_swap_preserves_potion_tracking(self):
+        swap = bytes.fromhex('7200010102000000000206110096ff020697ff110008')
+        self.inventory.observe(swap, 'one')
+        self.assertEqual(self.quantities()[2000001], 189)
+        self.inventory.observe(update(struct.pack('<BBhH', 1, 2, 2, 60)), 'one')
+        self.assertEqual(self.quantities()[2000001], 149)
+        self.inventory.observe(swap[:-3] + bytes(3), 'one')
+        self.assertIsNone(self.inventory.slots)
+
     def test_trailing_sequence_byte_keeps_the_bags_known(self):
         # 2026-11-25 live: a cash-equipment piece (bag 6, slot 16) moved onto worn slot -111,
         # with byte 3 set and one sequence byte after the record.

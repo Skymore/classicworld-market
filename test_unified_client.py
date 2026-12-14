@@ -109,7 +109,10 @@ class UnifiedTests(unittest.TestCase):
     def test_collector_and_scanner_runtime_modules_do_not_collide(self):
         root=Path(__file__).resolve().parent
         self.assertTrue((root/'scanner/market_screen_scanner/scanner_gui.py').is_file())
-        self.assertFalse(modules(root,['shared_client']) & modules(root/'scanner',['market_screen_scanner.scanner_gui']))
+        shared = modules(root,['shared_client']) & modules(root/'scanner',['market_screen_scanner.scanner_gui'])
+        self.assertFalse(shared - {'character_snapshot'})
+        self.assertEqual((root/'character_snapshot.py').read_text(),
+                         (root/'scanner/character_snapshot.py').read_text())
 
     def test_download_marks_are_removed_only_from_manifest_files(self):
         # Linux allows ':' in names, so 'x.dll:Zone.Identifier' stands in for

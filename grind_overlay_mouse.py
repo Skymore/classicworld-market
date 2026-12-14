@@ -16,7 +16,7 @@ Mouse movement is never held back; only the press and release are kept from the 
 Every mouse event on the whole desktop waits for a low-level hook to return, so the hook
 must answer at once. Run on a thread of the collector, it waited for Python's lock while
 capture, pricing and uploads held it, and the whole system's pointer stuttered (2026-12-07,
-a friend's logs and Yukang's own machine). So, since v0.8.26:
+a friend's logs and Yukang's own machine). So, since v0.8.27:
 
 - the hook runs in a small process of its own (hook_main), above normal priority, with
   nothing else in it: no other thread there wants Python's lock, so it answers at once;
@@ -150,7 +150,7 @@ class MouseCore:
             if action[0] == 'move' and hwnd:
                 # In the hook thread: immediate, smooth.
                 ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(hwnd), None, int(action[1]), int(action[2]), 0, 0,
-                                                  0x0001 | 0x0004 | 0x0010)   # NOSIZE | NOZORDER | NOACTIVATE
+                                                  0x4000 | 0x0001 | 0x0004 | 0x0010)   # ASYNCWINDOWPOS: never wait for the UI
             else:
                 self.emit(action)
         return keep
@@ -339,6 +339,25 @@ def hook_main(conn):
     run_hook(core)
 
 
+def check_hook_process():
+    """Exercise frozen spawn, queue creation and shutdown with no overlay."""
+    import multiprocessing
+    ctx = multiprocessing.get_context('spawn')
+    parent, child = ctx.Pipe()
+    with parent, child:
+        process = ctx.Process(target=hook_main, args=(child,), daemon=True)
+        process.start()
+        child.close()
+        parent.send(None)
+        process.join(10)
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+            raise RuntimeError('Mouse process did not exit')
+        if process.exitcode != 0:
+            raise RuntimeError('Mouse process failed')
+
+
 class RemotePointer(OverlayPointer):
     """The page's buttons, kept here and passed on to the hook process."""
 
@@ -387,7 +406,7 @@ class OverlayMouse(MouseCore):
         threading.Thread(target=self.watch, daemon=True, name='grind-overlay-mouse-state').start()
 
     def start_local(self):
-        if self.local:
+        if self.local or self.stopping.is_set():
             return
         self.local = True
         threading.Thread(target=run_hook, args=(self,), daemon=True, name='grind-overlay-mouse').start()
@@ -412,14 +431,15 @@ class OverlayMouse(MouseCore):
     def watch(self):
         """Pass on the overlay's window and mouse_through whenever they change."""
         last = None
-        while not self.stopping.wait(0.25):
+        while not self.stopping.is_set():
             try:
                 now = self.state()
             except Exception:
-                continue
+                now = last
             if now != last:
                 last = now
                 self.tell(now)
+            self.stopping.wait(0.1)
 
     def listen(self):
         """Clicks and finished drags from the hook process; if it dies, hook here instead."""

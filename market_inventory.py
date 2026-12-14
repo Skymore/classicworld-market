@@ -409,6 +409,15 @@ class Inventory:
                     raise ValueError('Unsupported equipment operation')
                 continue
             if category in UNTRACKED:
+                # Cash gear swaps also move *from* a worn slot (-105 in a
+                # Dec 9 recording). Only a move back into the cash gear bag
+                # can use a negative source here.
+                if category == 6 and mode == 2 and -1000 <= slot < 0:
+                    dest = struct.unpack_from('<h', data, pos)[0]
+                    if not 1 <= dest <= self.capacities[5]:
+                        raise ValueError('Invalid cash gear destination')
+                    pos += 2
+                    continue
                 if not 1 <= slot <= self.capacities[category-1]:
                     raise ValueError('Unsupported cash slot')
                 if mode in (1, 2):

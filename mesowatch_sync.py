@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import time
 
-from mesowatch_bridge import BridgeReader, BrowserBlocked, prepare_extension
+from mesowatch_bridge import BridgeReader, BrowserBlocked, MissingExport, prepare_extension
 from mesowatch_convert import mapping_status, numeric_id, timestamp
 from mesowatch_points import build, EQUIPMENT_POLICY
 
@@ -160,7 +160,15 @@ def sync_once(root, reader, importer=None, max_items=150):
         raw_path = snapshot / 'items' / filename
         doc = read_json(raw_path)
         if cached.get('downloaded_summary') != signature or doc is None:
-            doc = reader.get(ITEM_BASE + filename)
+            try:
+                doc = reader.get(ITEM_BASE + filename)
+            except MissingExport:
+                # A listed item can disappear before its JSON is fetched.
+                # Retain the last receipt and retry after the other items.
+                cached['deferred_at'] = time.time()
+                totals['deferred'].append(source_id)
+                write_json(state_path, state)
+                continue
             if (not isinstance(doc, dict) or doc.get('market') != 'Classic World'
                     or doc.get('id') != source_id or not isinstance(doc.get('sales'), list)
                     or not isinstance(doc.get('listings'), list)):

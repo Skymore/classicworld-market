@@ -40,6 +40,14 @@ class OverlayPointerTest(unittest.TestCase):
         self.assertEqual(self.pointer.hit(tall, 1.5, 1000 + 100, 300 + 620), 'pause')
         self.assertEqual(self.pointer.hit(tall, 1.5, 1000 + 100, 300 + 420), 'card')
 
+    def test_fast_move_and_click_at_fractional_dpi(self):
+        for scale in (1.25, 1.5):
+            rect = (1000, 300, 1000 + 296*scale, 300 + 460*scale)
+            self.pointer.handle(WM_MOUSEMOVE, 0, 0, rect, scale)
+            point = (1000 + 120*scale, 300 + 416*scale, rect, scale)
+            self.assertEqual(self.pointer.handle(WM_LBUTTONDOWN, *point), (True, []))
+            self.assertEqual(self.pointer.handle(WM_LBUTTONUP, *point), (True, [('click', 'pause')]))
+
     def test_bad_regions_from_the_page_are_dropped(self):
         self.pointer.set_regions([dict(id='x'), 'junk', dict(id='ok', x=0, y=0, w=1, h=1)])
         self.assertEqual([r['id'] for r in self.pointer.regions], ['ok'])
@@ -102,7 +110,7 @@ class OverlayMouseTest(unittest.TestCase):
 
 
 class HookProcessTest(unittest.TestCase):
-    """The hook process (hook_main): told where the overlay is, it hooks only near it."""
+    """The hook process (hook_main): told where the overlay is, it stays armed while visible."""
 
     def core(self):
         from unittest.mock import patch

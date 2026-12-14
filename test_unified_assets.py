@@ -36,6 +36,18 @@ class UnifiedAssetsTests(unittest.TestCase):
             for name in ['react/chunks/old.js', 'react/chunks/old.css', 'tests', 'images', 'releases']:
                 self.assertFalse((output / name).exists(), name)
 
+    def test_snapshot_parser_must_match_pinned_scanner(self):
+        from build_unified_client import stage
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            scanner = root / 'scanner'
+            scanner.mkdir()
+            for base, entry in ((root, 'unified_client'), (scanner, 'full_market_scan')):
+                (base / (entry + '.py')).write_text('import character_snapshot')
+                (base / 'character_snapshot.py').write_text('x = ' + str(int(base == root)))
+            with self.assertRaisesRegex(ValueError, 'Conflicting character_snapshot'):
+                stage(root, scanner, root / 'out')
+
     def test_missing_route_styles_stop_the_build(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

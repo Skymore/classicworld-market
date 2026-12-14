@@ -20,6 +20,10 @@ LIST_URL = 'https://meso.watch/data/list.json'
 ITEM_RE = re.compile(r'https://meso\.watch/data/markets/Classic%20World/item/(?:basil|cash)_[0-9]{8}\.json')
 
 
+class MissingExport(RuntimeError):
+    pass
+
+
 class BrowserBlocked(RuntimeError):
     pass
 
@@ -178,6 +182,8 @@ class BridgeReader:
             self.result = None
         if response.get('error'):
             raise BrowserBlocked('Chrome could not read the market page; check its sync tab')
+        if response.get('status') == 404 and ITEM_RE.fullmatch(url):
+            raise MissingExport('Item export not found')
         if response.get('status') in (401, 403, 429) or 'json' not in response.get('type', ''):
             raise BrowserBlocked(f"Browser access requires attention (HTTP {response.get('status')})")
         if response.get('status') != 200:

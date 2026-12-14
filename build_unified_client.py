@@ -49,6 +49,12 @@ def stage(root, scanner, destination):
     core = modules(root, ['unified_client', 'shared_client', 'market_movement'])
     scan = modules(scanner, ['full_market_scan', 'channel_state_collector',
                             'position_state_collector', 'cloud_scan', 'control_state'])
+    # Standalone collector tests and scanner both need the snapshot parser.
+    # Ship one copy and fail closed if the pinned scanner ever diverges.
+    if 'character_snapshot' in core & scan:
+        if (root / 'character_snapshot.py').read_text() != (scanner / 'character_snapshot.py').read_text():
+            raise ValueError('Conflicting character_snapshot parsers')
+        scan.remove('character_snapshot')
     # Never accidentally bundle the scanner repository's older collector files.
     if core & scan:
         raise ValueError('Conflicting runtime modules: ' + str(core & scan))

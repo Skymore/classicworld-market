@@ -68,6 +68,16 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(self.imports[-1]['items']), 1)
         self.assertEqual(self.imports[-1]['sales'], [])
 
+    def test_missing_export_does_not_block_following_items(self):
+        from mesowatch_bridge import MissingExport
+        docs = dict(self.docs)
+        docs['basil_04010001.json'] = MissingExport()
+        result = sync_once(self.root, Reader(self.listing, docs), self.importer)
+        self.assertEqual(result['deferred'], ['basil:04010001'])
+        self.assertEqual((result['imported'], result['pending']), (1, 1))
+        result = sync_once(self.root, Reader(self.listing, self.docs), self.importer)
+        self.assertEqual((result['imported'], result['pending']), (1, 0))
+
     def test_failed_import_reuses_download_and_does_not_acknowledge_list(self):
         reader = Reader(self.listing, self.docs)
         def fail(_): raise RuntimeError('database unavailable')

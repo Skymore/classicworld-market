@@ -212,6 +212,9 @@ def main():
         assert set(MAPS) == set(range(80002000, 80002021))
         assert all(row.get('available') and row.get('portals') for row in MAPS.values())
         assert all((TEMPLATES/(name+'.png')).is_file() for name in ('header',*ACTIONS))
+        if os.name == 'nt':
+            from grind_overlay_mouse import check_hook_process
+            check_hook_process()
         print('Scanner self-test passed', flush=True)
         return
     collector_commands = {'--version','--self-test','--check-updates','--repair-history','--apply-update',

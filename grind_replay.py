@@ -50,7 +50,7 @@ class ReplayTracker(Tracker):
 # r16: the timeline's other (non-basic) drops, for 积分's optional term; r17: a change of
 # grinding map splits the record (apply_results), the wait before the end is idle time.
 # r19: the 2026-12-09 game's numbers (game_opcodes), runs since had no map or character.
-REPLAY_VERSION = 'r19-2026-12-10'
+REPLAY_VERSION = 'r20-2026-12-14'
 
 
 def file_start(path):
