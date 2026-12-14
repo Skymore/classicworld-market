@@ -15,7 +15,7 @@ class UnifiedAssetsTests(unittest.TestCase):
         files = ['index.html', 'react/app.js', 'react/chunks/watch-new.js',
                  'react/chunks/watch-new.css', 'react/chunks/font-new.woff2',
                  'react/assets/icon.svg', 'react/chunks/old.js', 'react/chunks/old.css',
-                 'tests/private.mjs', 'images/large.png', 'releases/installer.zip']
+                 'grind/voice/zh/hp_low.mp3', 'tests/private.mjs', 'images/large.png', 'releases/installer.zip']
         for name in files:
             target = root / 'web' / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -33,7 +33,7 @@ class UnifiedAssetsTests(unittest.TestCase):
             for name in ['react/chunks/watch-new.js', 'react/chunks/watch-new.css',
                          'react/chunks/font-new.woff2', 'react/assets/icon.svg']:
                 self.assertEqual((output / name).read_bytes(), (root / 'web' / name).read_bytes())
-            for name in ['react/chunks/old.js', 'react/chunks/old.css', 'tests', 'images', 'releases']:
+            for name in ['react/chunks/old.js', 'react/chunks/old.css', 'tests', 'images', 'releases', 'grind/voice']:
                 self.assertFalse((output / name).exists(), name)
 
     def test_snapshot_parser_must_match_pinned_scanner(self):

@@ -39,6 +39,10 @@ def stage_web(root, destination):
     chunks = {Path(name).name for name in files if name.startswith('chunks/')}
     def ignore_web(folder, names):
         ignored = set(shutil.ignore_patterns('images', 'releases', 'tests', '*.map')(folder, names))
+        # The overlay already ships desktop_ui/voice. Only the hosted
+        # screen reader needs a second URL for the same clips.
+        if Path(folder) == web / 'grind':
+            ignored.add('voice')
         if Path(folder) == web / 'react/chunks':
             ignored.update(name for name in names if name not in chunks)
         return ignored
@@ -154,6 +158,8 @@ def main():
     with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for path in bundle.rglob('*'):
             if path.is_file(): z.write(path,path.relative_to(output))
+    if archive.stat().st_size >= 80 * 1024**2:
+        raise ValueError('Archive too large for legacy automatic updates')
     (root/'dist/bundle-path.txt').write_text(str(bundle),encoding='utf-8')
     print('Bundle:',bundle,'Archive:',archive,flush=True)
 
