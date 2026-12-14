@@ -1056,19 +1056,39 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
 /// has no usable token, is not a device and is not on the contributor board; it only owns
 /// runs, so the account's live view, history and share links treat them like a client's.
 pub async fn screen_collector(db: &PgPool, account: i64) -> sqlx::Result<i64> {
+    // An UPSERT with UPDATE OF account_id fires the statement-level
+    // contribution_membership_lock even when the owner never changes.
+    // Recurring syncs are read-only here and need no market writer lock.
+    let public_id = format!("web-grind-{account}");
+    let lookup = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM collectors WHERE public_id=$1 AND account_id=$2 AND source='screen' AND NOT active",
+        )
+        .bind(&public_id)
+        .bind(account)
+    };
+    if let Some(id) = lookup().fetch_optional(db).await? {
+        return Ok(id);
+    }
     let mut token = [0u8; 32];
     getrandom::getrandom(&mut token).expect("rng");
-    sqlx::query_scalar(
+    let created = sqlx::query_scalar(
         "INSERT INTO collectors (public_id, token_hash, source, account_id, active, listed)
          VALUES ($1, $2, 'screen', $3, false, false)
-         ON CONFLICT (public_id) DO UPDATE SET account_id = excluded.account_id
+         ON CONFLICT (public_id) DO NOTHING
          RETURNING id",
     )
-    .bind(format!("web-grind-{account}"))
+    .bind(&public_id)
     .bind(crate::auth::token_hash(&hex::encode(token)))
     .bind(account)
-    .fetch_one(db)
-    .await
+    .fetch_optional(db)
+    .await?;
+    match created {
+        Some(id) => Ok(id),
+        // A concurrent tab may have won the insert. Use a new snapshot
+        // to see its committed row and check the identity again.
+        None => lookup().fetch_one(db).await,
+    }
 }
 
 async fn screen_account(state: &AppState, headers: &HeaderMap, scope: &str, per_minute: usize) -> Result<i64, Response> {

@@ -34,56 +34,80 @@ type CollectorSale = (
     Option<i64>,
     Option<f64>,
     Option<String>,
+    Option<String>, // seller fallback for market_sales
+    Option<String>, // unit override for market_sales
 );
 
+type CozyRows = HashMap<MatchKey, Vec<(i64, i64)>>;
+type CozyPair = (i64, i64, i64, i32);
+
+/// Look up just the few Cozy observations that can match this sale.
+/// The final sort below is independent of hash and query iteration order.
+fn cozy_candidates(
+    rows: &CozyRows,
+    candidates: &mut Vec<CozyPair>,
+    key: &MatchKey,
+    at: i64,
+    canonical: i64,
+) {
+    if let Some(group) = rows.get(key) {
+        let start = group.partition_point(|r| r.0 < at - WINDOW_MICROS);
+        for &(other_at, id) in group[start..].iter().take_while(|r| r.0 <= at + WINDOW_MICROS) {
+            candidates.push(((other_at - at).abs(), id, canonical, key.0));
+        }
+    }
+}
+
 pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<()> {
-    let collector: Vec<CollectorSale> =
+    let mut collector: Vec<CollectorSale> =
         sqlx::query_as(
             "SELECT id,item_id,(extract(epoch FROM detected_at)*1000000)::bigint,observation_id,slot,shop_id,
-                    market_unit_price(item_id,price,bundle),market_price_unit(item_id)
+                    market_unit_price(item_id,price,bundle),market_price_unit(item_id),source_seller,source_unit
              FROM sales WHERE source='collector' AND item_id=ANY($1) AND shop_id IS NOT NULL",
         )
         .bind(items)
         .fetch_all(&mut *conn)
         .await?;
-    if collector.is_empty() {
-        replace(conn, items, Vec::new()).await?;
-        return reconcile_cozy(conn, items).await;
-    }
-    let mut shop_ids: Vec<i64> = collector.iter().filter_map(|r| r.5).collect();
-    shop_ids.sort_unstable();
-    shop_ids.dedup();
-    let mut observation_ids: Vec<i64> = collector.iter().filter_map(|r| r.3).collect();
-    observation_ids.sort_unstable();
-    observation_ids.dedup();
-    let shops: HashMap<i64, Option<String>> =
-        sqlx::query_as("SELECT id,owner_name FROM shops WHERE id=ANY($1)")
-            .bind(&shop_ids)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect();
-    let owners: HashMap<i64, String> = sqlx::query_as(
-        "SELECT observation_id,name FROM observation_shop_owners WHERE observation_id=ANY($1)",
-    )
-    .bind(&observation_ids)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    // source_key rank keeps the database collation for tie-breaks (NULLS LAST).
-    let external: Vec<(i64, i32, String, f64, String, i64, i64)> = sqlx::query_as(
+    // Under the market writer lock, the collector observations and
+    // unmatched MesoWatch rows below are exactly the two sides of
+    // market_sales needed by Cozy. Avoid a second history scan with two
+    // anti-joins and two owner joins for every updated item.
+    let cozy: Vec<(i64, i32, String, f64, String, i64)> = sqlx::query_as(
         "SELECT id,item_id,source_seller,source_price,source_unit,
-                (extract(epoch FROM detected_at)*1000000)::bigint,dense_rank() OVER (ORDER BY source_key)
+                (extract(epoch FROM detected_at)*1000000)::bigint
+         FROM sales WHERE source='cozy' AND item_id=ANY($1)
+           AND NULLIF(btrim(source_seller),'') IS NOT NULL")
+        .bind(items).fetch_all(&mut *conn).await?;
+    let mut cozy_rows = CozyRows::new();
+    for (id, item, seller, price, unit, at) in cozy {
+        cozy_rows.entry((item, seller, price_bits(price), unit)).or_default().push((at, id));
+    }
+    for group in cozy_rows.values_mut() {
+        group.sort_unstable();
+    }
+    let mut cozy_pairs = Vec::new();
+    if collector.is_empty() && cozy_rows.is_empty() {
+        replace(conn, items, Vec::new()).await?;
+        return reconcile_cozy(conn, items, cozy_pairs).await;
+    }
+    // source_key rank keeps the database collation for tie-breaks (NULLS LAST).
+    let external: Vec<(i64, i32, String, f64, String, i64, i64, bool)> = sqlx::query_as(
+        "SELECT id,item_id,source_seller,source_price,COALESCE(source_unit,market_price_unit(item_id)),
+                (extract(epoch FROM detected_at)*1000000)::bigint,dense_rank() OVER (ORDER BY source_key),
+                source_unit IS NOT NULL
          FROM sales WHERE source='mesowatch' AND item_id=ANY($1)
            AND NULLIF(btrim(source_seller),'') IS NOT NULL
-           AND source_price IS NOT NULL AND source_unit IS NOT NULL",
+           AND source_price IS NOT NULL",
     )
     .bind(items)
     .fetch_all(&mut *conn)
     .await?;
     let mut groups: HashMap<MatchKey, Vec<(i64, i64, i64)>> = HashMap::new();
-    for (id, item, seller, price, unit, at, key_rank) in external {
+    for (id, item, seller, price, unit, at, key_rank, has_unit) in external {
+        if !has_unit {
+            cozy_candidates(&cozy_rows, &mut cozy_pairs, &(item, seller, price_bits(price), unit), at, id);
+            continue;
+        }
         groups
             .entry((item, seller, price_bits(price), unit))
             .or_default()
@@ -92,6 +116,54 @@ pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<(
     for g in groups.values_mut() {
         g.sort_unstable();
     }
+    // A collector row cannot match either feed without a price and a
+    // timestamp in range. Filter before random reads of shops and owners.
+    // Keep units and exact names for the full comparison below.
+    let mut times: HashMap<(i32, u64), Vec<i64>> = HashMap::new();
+    for (key, rows) in &groups {
+        times.entry((key.0, key.2)).or_default().extend(rows.iter().map(|r| r.0));
+    }
+    for (key, rows) in &cozy_rows {
+        times.entry((key.0, key.2)).or_default().extend(rows.iter().map(|r| r.0));
+    }
+    for stamps in times.values_mut() {
+        stamps.sort_unstable();
+    }
+    collector.retain(|row| {
+        let Some(price) = row.6 else { return false };
+        let Some(stamps) = times.get(&(row.1, price_bits(price))) else { return false };
+        let start = stamps.partition_point(|&t| t < row.2 - WINDOW_MICROS);
+        stamps.get(start).is_some_and(|&t| t <= row.2 + WINDOW_MICROS)
+    });
+    drop(times);
+
+    let mut observation_ids: Vec<i64> = collector.iter().filter_map(|r| r.3).collect();
+    observation_ids.sort_unstable();
+    observation_ids.dedup();
+    let owners: HashMap<i64, String> = sqlx::query_as(
+        "SELECT observation_id,name FROM observation_shop_owners WHERE observation_id=ANY($1)",
+    )
+    .bind(&observation_ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    // sales.shop_id references shops. An observed owner always takes
+    // precedence, so only read shops for observations without one.
+    let mut shop_ids: Vec<i64> = collector.iter()
+        .filter(|r| !r.3.is_some_and(|o| owners.contains_key(&o)))
+        .filter_map(|r| r.5)
+        .collect();
+    shop_ids.sort_unstable();
+    shop_ids.dedup();
+    let shops: HashMap<i64, Option<String>> =
+        sqlx::query_as("SELECT id,owner_name FROM shops WHERE id=ANY($1)")
+            .bind(&shop_ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+
     struct Candidate {
         external: i64,
         collector: i64,
@@ -104,19 +176,22 @@ pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<(
     }
     let mut candidates = Vec::new();
     let mut key = (0, String::new(), 0, String::new());
-    for (id, item, at, observation, slot, shop, price, unit) in collector {
+    for (id, item, at, observation, slot, shop, price, unit, fallback, unit_override) in collector {
         let (Some(price), Some(unit)) = (price, unit) else {
             continue;
         };
-        let Some(shop_owner) = shop.and_then(|s| shops.get(&s)) else {
-            continue; // inner join on shops
-        };
-        let Some(seller) = observation
-            .and_then(|o| owners.get(&o))
-            .or(shop_owner.as_ref())
-        else {
-            continue;
-        };
+        let seller = observation.and_then(|o| owners.get(&o))
+            .or_else(|| shop.and_then(|s| shops.get(&s)).and_then(Option::as_ref));
+        if !cozy_rows.is_empty() {
+            if let Some(name) = seller.or(fallback.as_ref()) {
+                key.0 = item;
+                key.1.clone_from(name);
+                key.2 = price_bits(price);
+                key.3.clone_from(unit_override.as_ref().unwrap_or(&unit));
+                cozy_candidates(&cozy_rows, &mut cozy_pairs, &key, at, id);
+            }
+        }
+        let Some(seller) = seller else { continue };
         key.0 = item;
         key.1.clone_from(seller);
         key.2 = price_bits(price);
@@ -173,43 +248,28 @@ pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<(
         collector.insert(c.collector);
         chosen.push((c.external, c.collector, c.item, c.delta as f64 / 1e6));
     }
-    replace(conn, items, chosen).await?;
-    reconcile_cozy(conn, items).await
-}
-
-/// Match each Cozy row against one visible collector or MesoWatch event.
-/// MesoWatch rows already linked to collector are absent from market_sales.
-async fn reconcile_cozy(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<()> {
-    type Evidence = (i64, i32, String, f64, String, i64);
-    let canonical: Vec<Evidence> = sqlx::query_as(
-        "SELECT s.id,s.item_id,COALESCE(oso.name,sh.owner_name,s.source_seller),
-                s.unit_price,s.unit_basis,(extract(epoch FROM s.detected_at)*1000000)::bigint
-         FROM market_sales s LEFT JOIN shops sh ON sh.id=s.shop_id
-         LEFT JOIN observation_shop_owners oso ON oso.observation_id=s.observation_id
-         WHERE s.item_id=ANY($1) AND s.source IN ('collector','mesowatch')
-           AND COALESCE(oso.name,sh.owner_name,s.source_seller) IS NOT NULL
-           AND s.unit_price IS NOT NULL")
-        .bind(items).fetch_all(&mut *conn).await?;
-    let cozy: Vec<Evidence> = sqlx::query_as(
-        "SELECT id,item_id,source_seller,source_price,source_unit,
-                (extract(epoch FROM detected_at)*1000000)::bigint
-         FROM sales WHERE source='cozy' AND item_id=ANY($1)
-           AND NULLIF(btrim(source_seller),'') IS NOT NULL")
-        .bind(items).fetch_all(&mut *conn).await?;
-    let mut groups: HashMap<MatchKey, Vec<(i64, i64)>> = HashMap::new();
-    for (id,item,seller,price,unit,at) in canonical {
-        groups.entry((item,seller,price_bits(price),unit)).or_default().push((at,id));
-    }
-    for group in groups.values_mut() { group.sort_unstable(); }
-    let mut candidates = Vec::new();
-    for (id,item,seller,price,unit,at) in cozy {
-        if let Some(group) = groups.get(&(item,seller,price_bits(price),unit)) {
-            let start = group.partition_point(|r| r.0 < at-WINDOW_MICROS);
-            for &(other_at,other_id) in group[start..].iter().take_while(|r| r.0<=at+WINDOW_MICROS) {
-                candidates.push(((other_at-at).abs(),id,other_id,item));
+    if !cozy_rows.is_empty() {
+        for (key, sales) in groups {
+            if !cozy_rows.contains_key(&key) {
+                continue;
+            }
+            for (at, _, id) in sales {
+                if !external.contains(&id) {
+                    cozy_candidates(&cozy_rows, &mut cozy_pairs, &key, at, id);
+                }
             }
         }
     }
+    replace(conn, items, chosen).await?;
+    reconcile_cozy(conn, items, cozy_pairs).await
+}
+
+/// Match each Cozy row against one visible collector or MesoWatch event.
+async fn reconcile_cozy(
+    conn: &mut PgConnection,
+    items: &[i32],
+    mut candidates: Vec<CozyPair>,
+) -> sqlx::Result<()> {
     candidates.sort_unstable();
     let mut used_cozy=HashSet::new();
     let mut used_other=HashSet::new();

@@ -51,6 +51,38 @@ async fn external(db: &TestDb, times: &[f64], price: f64, seller: &str, item: i3
         "time":t,"kind":"drop","unit_price":price,"seller":seller,"location":{"room":22},"raw":{"qty":999}})).collect::<Vec<_>>(),"listings":[]})).unwrap();
     external::import(&db.pool, &p, receipt, now).await.unwrap();
 }
+#[tokio::test]
+async fn cozy_only_uses_visible_evidence_after_owner_repair() {
+    let Some(db) = setup().await else { return };
+    let now = unix_now();
+    let c = db.collector("native").await;
+    let at = now - 300.;
+    // The same seller has two Cozy observations. Both are eligible, but
+    // the collector and its matched MesoWatch duplicate are only one sale.
+    let cozy: external::Points = serde_json::from_value(json!({
+        "version":1, "source":"cozy", "world":"Windia", "generated_at":now, "manifest":{},
+        "items":[{"source_item_id":"cozy:123", "item_id":4010001, "name_en":"Iron Ore",
+                  "unit_basis":"item", "listings_generated_at":now}],
+        "sales": ([at-10., at+80.]).iter().enumerate().map(|(i,t)| json!({
+            "source_item_id":"cozy:123", "source_key":format!("cozy:123:{i}"),
+            "time":t, "kind":"found_sold", "unit_price":300., "seller":"RoleName",
+            "location":{"room":1}, "raw":{}
+        })).collect::<Vec<_>>(), "listings":[]
+    })).unwrap();
+    external::import(&db.pool, &cozy, "cozy-first", now).await.unwrap();
+    external(&db, &[at+79.], 300., "RoleName", 4010001, "later").await;
+    let links = "SELECT s.source, m.delta_seconds FROM cozy_sale_matches m
+                 JOIN sales s ON s.id=m.canonical_sale_id ORDER BY s.source";
+    let before: Vec<(String, f64)> = sqlx::query_as(links).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(before, vec![("mesowatch".into(), 1.)]);
+    send(&db, &c, &native(at, false, 1, 4010001, 3000, 10), false).await;
+    send(&db, &c, &native(at, true, 1, 4010001, 3000, 10), true).await;
+    let after: Vec<(String, f64)> = sqlx::query_as(links).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(after, vec![("collector".into(), 10.)]);
+    assert_eq!(counts(&db).await, (4, 2, 1));
+    db.close().await;
+}
+
 async fn counts(db: &TestDb) -> (i64, i64, i64) {
     sqlx::query_as("SELECT (SELECT count(*) FROM sales),(SELECT count(*) FROM market_sales),(SELECT count(*) FROM cross_source_sale_matches)")
         .fetch_one(&db.pool).await.unwrap()

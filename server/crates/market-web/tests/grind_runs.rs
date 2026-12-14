@@ -325,6 +325,28 @@ fn everyone_sees_runs_without_names() {
 }
 
 #[tokio::test]
+async fn screen_owner_does_not_wait_for_market_writes() {
+    let Some(db) = TestDb::new().await else { return };
+    let me = account(&db, "screen-writer").await;
+    let mut writer = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(x'63776d77'::int::bigint)")
+        .execute(&mut *writer).await.unwrap();
+    // Two tabs may start together. Neither creating nor looking up their
+    // inactive owner changes membership of the public contribution board.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (first, second) = tokio::try_join!(
+            grind_runs::screen_collector(&db.pool, me),
+            grind_runs::screen_collector(&db.pool, me)
+        ).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(grind_runs::screen_collector(&db.pool, me).await.unwrap(), first);
+    }).await;
+    writer.rollback().await.unwrap();
+    db.close().await;
+    result.expect("screen sync blocked by unrelated market writer");
+}
+
+#[tokio::test]
 async fn screen_runs_belong_to_the_account_without_a_device() {
     let Some(db) = TestDb::new().await else {
         return;
