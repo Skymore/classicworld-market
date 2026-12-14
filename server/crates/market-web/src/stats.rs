@@ -525,46 +525,68 @@ async fn mark_dirty(
 /// Most items one background pass recomputes.
 pub const DIRTY_BATCH: usize = 300;
 
-/// Recompute the items writers marked, outside the write lock: claim a batch in
-/// a short transaction (an item marked again meanwhile is simply recomputed on
-/// the next pass), then compute and write its figures and notify readers.
-/// Returns how many items were recomputed.
+/// Read a batch without deleting it or holding row locks through the history
+/// scan. Only acknowledge the versions we actually computed, in the same
+/// transaction as the figures. Cancellation, process exit and SQL errors
+/// therefore leave the work queued, including its original last-seen time.
 pub async fn recompute_dirty(db: &PgPool, now: f64) -> sqlx::Result<usize> {
-    let claimed: Vec<(i32, Option<f64>)> = sqlx::query_as(
-        "DELETE FROM stats_dirty WHERE item_id IN (
-           SELECT item_id FROM stats_dirty ORDER BY marked_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING item_id, extract(epoch FROM seen_at)::float8",
-    )
-    .bind(DIRTY_BATCH as i64)
-    .fetch_all(db)
-    .await?;
-    if claimed.is_empty() {
+    let mut tx = db.begin().await?;
+    // A deployment can briefly run two servers. Do not serialize uploads,
+    // clock refreshes or imports behind this worker.
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(WRITE_LOCK + 3)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !acquired {
+        tx.rollback().await?;
         return Ok(0);
     }
-    let mut items: Vec<i32> = claimed.iter().map(|(item, _)| *item).collect();
-    items.sort_unstable();
+    let mut claimed: Vec<(i32, Option<f64>, String)> = sqlx::query_as(
+        "SELECT item_id, extract(epoch FROM seen_at)::float8, xmin::text
+         FROM stats_dirty ORDER BY marked_at, item_id LIMIT $1",
+    )
+    .bind(DIRTY_BATCH as i64)
+    .fetch_all(&mut *tx)
+    .await?;
+    if claimed.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    claimed.sort_unstable_by_key(|row| row.0);
     let seen_at: HashMap<i32, f64> = claimed
         .iter()
-        .filter_map(|(item, seen)| seen.map(|s| (*item, s)))
+        .filter_map(|(item, seen, _)| seen.map(|s| (*item, s)))
         .collect();
-    let result = async {
-        let mut tx = db.begin().await?;
-        let as_of: Option<f64> =
-            sqlx::query_scalar("SELECT extract(epoch FROM as_of)::float8 FROM market_state")
-                .fetch_one(&mut *tx)
-                .await?;
-        crate::sale_matching::reconcile(&mut tx, &items).await?;
-        recompute_prices(&mut tx, &items, as_of.unwrap_or(now), now, &seen_at).await?;
-        crate::realtime::notify_market(&mut tx, Some(&items[..])).await?;
-        tx.commit().await
-    }
-    .await;
-    if let Err(err) = result {
-        // Put the batch back so a failed pass loses nothing.
-        let mut conn = db.acquire().await?;
-        mark_dirty(&mut conn, &items, &seen_at).await?;
-        return Err(err);
-    }
+    let (items, versions): (Vec<i32>, Vec<String>) = claimed
+        .into_iter()
+        .map(|(item, _, version)| (item, version))
+        .unzip();
+    let as_of: Option<f64> =
+        sqlx::query_scalar("SELECT extract(epoch FROM as_of)::float8 FROM market_state")
+            .fetch_one(&mut *tx)
+            .await?;
+    crate::sale_matching::reconcile(&mut tx, &items).await?;
+    recompute_prices(&mut tx, &items, as_of.unwrap_or(now), now, &seen_at).await?;
+    crate::realtime::notify_market(&mut tx, Some(&items[..])).await?;
+    // Every mark writes a new row version, even when seen_at is unchanged.
+    // Leave locked rows alone and move re-marked items behind older work.
+    sqlx::query(
+        "WITH checked AS MATERIALIZED (
+             SELECT d.item_id, d.xmin::text = batch.version AS unchanged
+             FROM stats_dirty d JOIN unnest($1::int[], $2::text[]) AS batch(item_id, version)
+               USING (item_id)
+             ORDER BY d.item_id FOR UPDATE OF d SKIP LOCKED
+         ), deferred AS (
+             UPDATE stats_dirty d SET marked_at = statement_timestamp()
+             FROM checked c WHERE d.item_id = c.item_id AND NOT c.unchanged
+         )
+         DELETE FROM stats_dirty d USING checked c WHERE d.item_id = c.item_id AND c.unchanged",
+    )
+    .bind(&items)
+    .bind(&versions)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(items.len())
 }
 
