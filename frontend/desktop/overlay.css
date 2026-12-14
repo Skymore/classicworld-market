@@ -198,11 +198,10 @@
 .ov-drop.t5 img{animation:ov-tier-pulse 1s ease-in-out 4}
 .ov-ground-row.t1>span{opacity:.8}
 @keyframes ov-tier-pulse{50%{box-shadow:0 0 0 1px rgba(0,0,0,.55),0 0 0 3px var(--tier),0 0 7px 3px var(--tier)}}
-/* Title bar: the 一根蕉 logo, name and site on top of every layout (room on the right for the switches). */
+/* Title bar: the 一根蕉 logo, name on top of every layout (room on the right for the switches). */
 .ov-title{display:flex;align-items:center;gap:.35em;margin:0 0 .5em;padding:0 0 .35em;border-bottom:1px solid rgba(127,127,127,.25);font-size:.88em;line-height:1.2;white-space:nowrap}
-.ov-title img{width:1.25em;height:1.25em;flex:none}
+.ov-title .ov-logo{width:1.5em;height:1.5em;flex:none}
 .ov-title b{font-weight:800;letter-spacing:.04em}
-.ov-title-site{opacity:.55;font-weight:500}
 .ov-title .ov-update,.ov-title .ov-updating{margin-left:auto;font-size:.92em;padding:.1em .6em}
 /* The switches end the title bar, centred on its line (no longer floating in the corner). */
 .ov-title .ov-switches{position:static;margin-left:auto;flex:none}

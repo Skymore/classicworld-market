@@ -89,10 +89,8 @@ try {
       await page.goto(base + '/overlay.html');
       await page.locator('.ov-team-row.own').waitFor();
       assert.equal(await page.locator('.ov-team-row').count(), 6);
-      // The title bar on top of every layout: logo, 一根蕉 and the site, above everything else.
-      assert.equal(await page.locator('.ov-title').count(), 1);
-      assert.match(await page.locator('.ov-title').innerText(), /一根蕉\s*mxd\.ruit\.me/);
-      assert(await page.locator('.ov-title-site').evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 10));
+      assert.equal(await page.locator('.ov-title b').innerText(), '一根蕉·蕉记');
+      assert(await page.locator('.ov-logo').evaluate(el => el.getBBox().width > 0 && el.getBoundingClientRect().width > 0));
       const title = await page.locator('.ov-title').boundingBox(), first = await page.locator('.ov-title + *').boundingBox();
       assert(title.y + title.height <= first.y + 1, `title bar on top (${layout} ${theme}: ${JSON.stringify(title)} next ${await page.locator('.ov-title + *').getAttribute('class')} ${JSON.stringify(first)})`);
       if (out && theme === 'market' && layout === 'detailed') await page.screenshot({ path: path.join(out, 'grind-title-market.png') });

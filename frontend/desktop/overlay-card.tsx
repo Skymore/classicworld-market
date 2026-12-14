@@ -241,13 +241,23 @@ function Buffs({ live, settings, icons = false, tiles = false, voice = false, se
 }
 
 /** The overlay's card: the overlay window shows one, the settings page shows one per preset. */
-export function OverlayCard({ live, settings, toast = null, drop = null, scale, cardRef, grip, command, update = null, onUpdate, title, buffs, voice = !!grip }: {
+export const OVERLAY_TITLE = '一根蕉·蕉记';
+
+// Keep the mark in the card itself. PiP documents may reject a base URL.
+function OverlayLogo() {
+  return <svg aria-hidden="true" className="ov-logo" viewBox="28 18 196 210">
+ <path d="M184 56 C 216 104 210 196 116 214 C 84 220 52 210 42 194 C 36 184 44 174 58 176 C 118 182 164 140 166 70 C 166 58 176 50 184 56 Z" fill="#ffd43b" stroke="#5b3a10" strokeWidth="16" strokeLinejoin="round"/>
+ <path d="M190 74 C 206 120 196 190 118 206 C 92 210 70 204 58 196 C 120 200 182 160 190 74 Z" fill="#f0a91d" opacity=".9"/>
+ <path d="M172 58 L 178 32 C 180 25 192 26 192 34 L 190 60 Z" fill="#7a5222" stroke="#5b3a10" strokeWidth="13" strokeLinejoin="round"/>
+ <path d="M44 190 C 40 184 44 178 52 178" fill="none" stroke="#5b3a10" strokeWidth="16" strokeLinecap="round"/></svg>;
+}
+
+export function OverlayCard({ live, settings, toast = null, drop = null, scale, cardRef, grip, command, update = null, onUpdate, buffs, voice = !!grip }: {
   live: Live | null; settings: GrindSettings; toast?: LootRow | null; drop?: GroundDrop | null; scale: number;
   voice?: boolean;  // web capture owns alerts even when its widget is closed
   cardRef?: React.Ref<HTMLDivElement>; grip?: React.ReactNode;   // the overlay window's corner grip and switches
   command?(action: 'toggle' | 'end'): void;                      // the overlay window's pause and end buttons
   update?: ClientUpdate | null; onUpdate?(): void;               // a client update, offered beside the site name
-  title?: string;                                                // the title line without the site name (the website's widget window shows it)
   buffs?: React.ReactNode;                                       // the website's buff tray, in place of the client's buffs
 }) {
   const o = settings.overlay, run = live?.runs?.[0] ?? null, show = (key: string) => o.fields.includes(key);
@@ -263,7 +273,7 @@ export function OverlayCard({ live, settings, toast = null, drop = null, scale, 
   const dot = <i className={'ov-dot ' + (run?.status === 'active' ? 'on' : run ? 'pause' : 'off')} />;
   const prompt = channelPrompt(run);
   const box = (content: React.ReactNode) => <div className={`ov ov-${o.layout} ov-t-${o.theme || 'dark'}`} style={style} ref={cardRef}>
-    <div className="ov-title"><img src="brand.svg" alt="" /><b>{title ?? '一根蕉'}</b>{title === undefined && <span className="ov-title-site">mxd.ruit.me</span>}<UpdateButton update={update} onUpdate={onUpdate} />{grip}</div>
+    <div className="ov-title"><OverlayLogo /><b>{OVERLAY_TITLE}</b><UpdateButton update={update} onUpdate={onUpdate} />{grip}</div>
     {prompt && <div className="ov-prompt warn" role="alert">⚠ {prompt}</div>}
     {drop && <div className={'ov-drop gold' + tierClass(drop.tier)} role="status"><Slot item={drop.item_id} tier={drop.tier} />
       {drop.by === 'me' ? tr('你打出：', 'You dropped: ') : drop.by === 'party' ? tr(`队友${drop.by_name ? ` ${drop.by_name} ` : ''}打出：`, `${drop.by_name || 'Party'} dropped: `) : tr('掉落：', 'Dropped: ')}

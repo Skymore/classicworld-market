@@ -3,7 +3,7 @@
 // so it lives exactly as long as the page's recording and shares its state.
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { OverlayCard, Switches } from "../../desktop/overlay-card";
+import { OVERLAY_TITLE, OverlayCard, Switches } from "../../desktop/overlay-card";
 import type { GrindSettings, Live } from "../../desktop/grind";
 import { setTextLanguage, type Lang } from "../../desktop/i18n";
 import { usePreferences } from "../providers";
@@ -27,13 +27,9 @@ export async function openWidget(settings: GrindSettings): Promise<Window | null
     : window.open("", ROOT, `popup,width=${width},height=${height}`);
   if (!win) return null;
   const doc = win.document;
-  doc.title = "一根蕉 · mxd.ruit.me";
   doc.head.replaceChildren();
   doc.body.replaceChildren();
-  // The card's own pictures (brand.svg) are relative to the client's folder: here, the site's images.
-  const base = doc.createElement("base");
-  base.href = new URL("/web/img/", location.href).href;
-  doc.head.append(base);
+  doc.title = OVERLAY_TITLE;
   for (const node of document.querySelectorAll<HTMLLinkElement | HTMLStyleElement>('link[rel="stylesheet"], style')) {
     if (node instanceof HTMLLinkElement) {
       const link = doc.createElement("link");
