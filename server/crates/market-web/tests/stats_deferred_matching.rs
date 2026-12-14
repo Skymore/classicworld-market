@@ -72,6 +72,29 @@ async fn deferred_writes_leave_cross_source_matching_to_the_background_pass() {
     external(&db, &[now - 200.], 300., "RoleName", 4010001, "first").await;
     // The upload and the import only mark the item; no matching under the write lock.
     assert_eq!(counts(&db).await, (2, 2, 0));
-    stats::recompute_dirty(&db.pool, now).await.unwrap();
+    // Simulate a synchronous importer that has paired the sales but not
+    // committed yet. The worker must re-read the committed pair after waiting.
+    let mut importer = db.pool.begin().await.unwrap();
+    stats::lock_writes(&mut importer).await.unwrap();
+    market_web::sale_matching::reconcile(&mut importer, &[4010001])
+        .await
+        .unwrap();
+    let mut unrelated = db.pool.begin().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        market_web::sale_matching::reconcile(&mut unrelated, &[2070000]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    unrelated.rollback().await.unwrap();
+    let pass = stats::recompute_dirty(&db.pool, now);
+    tokio::pin!(pass);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(200), &mut pass)
+        .await
+        .is_err());
+    importer.commit().await.unwrap();
+    assert_eq!(pass.await.unwrap(), 1);
     assert_eq!(counts(&db).await, (2, 1, 1));
+    assert_eq!(stats::recompute_dirty(&db.pool, now).await.unwrap(), 0);
 }

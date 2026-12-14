@@ -17,7 +17,7 @@ fn price_bits(p: f64) -> u64 {
     }
 }
 
-/// Called under the market write lock, before computing statistics. Rebuilding
+/// Called inside a transaction, before computing statistics. Rebuilding
 /// just these items handles either arrival order, replay and owner enrichment.
 ///
 /// Rule: same item, seller (observed owner, else shop owner), unit price and
@@ -59,6 +59,17 @@ fn cozy_candidates(
 }
 
 pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<()> {
+    // The background stats worker runs outside the market write lock. A CLI
+    // import can otherwise read the same old pairs and insert them twice.
+    // Serialize only overlapping items, in a consistent order. Keep this a
+    // separate statement so READ COMMITTED takes a fresh snapshot after waiting.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(82739123, item)
+         FROM (SELECT DISTINCT item FROM unnest($1::int[]) AS t(item) ORDER BY item) ordered",
+    )
+    .bind(items)
+    .execute(&mut *conn)
+    .await?;
     let mut collector: Vec<CollectorSale> =
         sqlx::query_as(
             "SELECT id,item_id,(extract(epoch FROM detected_at)*1000000)::bigint,observation_id,slot,shop_id,
@@ -68,7 +79,7 @@ pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<(
         .bind(items)
         .fetch_all(&mut *conn)
         .await?;
-    // Under the market writer lock, the collector observations and
+    // Under the per-item locks, the collector observations and
     // unmatched MesoWatch rows below are exactly the two sides of
     // market_sales needed by Cozy. Avoid a second history scan with two
     // anti-joins and two owner joins for every updated item.
