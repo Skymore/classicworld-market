@@ -1090,6 +1090,123 @@ pub fn new_lines(last: &[String], now: &[String]) -> usize {
         .unwrap_or(now.len())
 }
 
+// On a native-size game window the six baselines are fixed relative to EXP.
+// Only follow the bright part of each line's life. A fading message becoming
+// legible again must never be interpreted as the tray scrolling.
+#[derive(Default)]
+pub struct Tray {
+    lines: Vec<TrayLine>,
+    learned: Vec<String>,
+    previous: Option<f64>,
+    locked: bool,
+    empty_since: Option<f64>,
+}
+
+struct TrayLine {
+    first: String,
+    votes: Vec<String>,
+    counted: bool,
+}
+
+fn bright_rows(frame: &Rgba, label: Label) -> Vec<String> {
+    let f = font();
+    let mut out = Vec::new();
+    let lum = |x: i64, y: i64| {
+        let x = (label.x as i64 + DX0 as i64 + x) as usize;
+        let y = (label.y as i64 + DY0 as i64 + y) as usize;
+        if x >= frame.width || y >= frame.height { return 0; }
+        let (r, g, b) = frame.rgb(x, y);
+        if b < 80 && r.min(g) > 180 { r.min(g) as i64 } else { (r as i64 + g as i64 + b as i64) / 3 }
+    };
+    for base in (0..6).map(|i| 140 - 14 * i) {
+        let sure = |x: i64, y: i64| {
+            let v = lum(x, y);
+            let shadow = lum(x + 1, y + 1);
+            v - shadow > 182
+        };
+        let strokes = (base - 9..=base + 3).flat_map(|y| (90..276).map(move |x| (x, y)))
+            .filter(|&(x, y)| sure(x, y)).count();
+        if strokes < 145 { break; }
+        let allowed = |x: i64, y: i64| lum(x, y) > 213;
+        let mut left = LINE_END;
+        for x in (0..=LINE_END).rev() {
+            if left - x > 10 { break; }
+            if (base - 9..=base + 3).any(|y| sure(x, y)) { left = x; }
+        }
+        let text = known_line(f, &sure, base).or_else(|| {
+            wild_line(f, &sure, &allowed, left - 1, LINE_END + 1, base, true).map(|v| snap_item(&fix_il(&v.0)))
+        });
+        out.push(text.unwrap_or_default());
+    }
+    out
+}
+
+fn overlap(a: &str, b: &str) -> i32 {
+    if a == b { return 3; }
+    match (parse(a), parse(b)) {
+        (Some(Event::Item { .. }), Some(Event::Item { .. })) => 2,
+        (None, _) | (_, None) => 1,
+        _ => -4,
+    }
+}
+
+impl Tray {
+    pub fn push(&mut self, frame: &Rgba, label: Label, now: f64) -> Option<Vec<String>> {
+        if label.scale != 1.0 {
+            *self = Self::default();
+            return None;
+        }
+        let rows = bright_rows(frame, label);
+        let initial = self.previous.replace(now).is_none_or(|t| now - t > 2000.0 || t > now);
+        if initial {
+            self.lines.clear();
+            self.locked = false;
+        }
+        if rows.is_empty() {
+            if now - *self.empty_since.get_or_insert(now) > 180.0 { self.lines.clear(); }
+            return self.locked.then(Vec::new);
+        }
+        self.empty_since = None;
+        self.locked |= rows.iter().any(|text| parse(text).is_some());
+        // Messages enter from below. Align the entire tray, preserving
+        // multiplicity even when two identical amounts arrive together.
+        let shift = (0..=rows.len()).max_by_key(|&n| {
+            self.lines.iter().zip(&rows[n..]).map(|(line, text)| overlap(&line.first, text)).sum::<i32>()
+        }).unwrap_or(0);
+        let mut old = std::mem::take(&mut self.lines).into_iter();
+        let mut events = Vec::new();
+        for (i, text) in rows.into_iter().enumerate() {
+            let mut line = if i >= shift { old.next() } else { None }.unwrap_or_else(|| TrayLine {
+                first: text.clone(), votes: vec![], counted: initial || i >= shift,
+            });
+            if !line.counted {
+                let mut candidate = text;
+                if partial_item(&candidate) && candidate.contains('?') {
+                    let mut matches = self.learned.iter().filter(|known| fits_partial(&candidate, known));
+                    if let (Some(full), None) = (matches.next(), matches.next()) {
+                        candidate = full.clone();
+                    }
+                }
+                if !candidate.contains('?') && parse(&candidate).is_some() {
+                    if line.votes.contains(&candidate) {
+                        if partial_item(&candidate) && !self.learned.contains(&candidate) && self.learned.len() < 256 {
+                            self.learned.push(candidate.clone());
+                        }
+                        events.push(candidate);
+                        line.counted = true;
+                    } else if line.votes.len() < 10 {
+                        line.votes.push(candidate);
+                    }
+                }
+            }
+            self.lines.push(line);
+        }
+        events.reverse();
+        self.locked.then_some(events)
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

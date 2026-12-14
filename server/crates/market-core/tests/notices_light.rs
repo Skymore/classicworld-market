@@ -61,3 +61,19 @@ fn fading_messages_and_two_identical_pickups() {
     assert_eq!(tracker.push(&rows), expected);
     assert!(tracker.push(&rows).is_empty());
 }
+
+#[test]
+fn fresh_tray_confirms_rows_and_preserves_equal_amounts() {
+    use market_core::reader::notices::Tray;
+    let mut tray = Tray::default();
+    let blank = RgbaBuf::filled(1366, 768, [8, 8, 8]);
+    let first = frame("notices-stack.rgb");
+    tray.push(&blank.view(), LABEL, 0.0);
+    assert!(tray.push(&first.view(), LABEL, 100.0).unwrap().is_empty());
+    assert_eq!(tray.push(&first.view(), LABEL, 200.0).unwrap(), [
+        "You have gained mesos (+171)", "You have gained mesos (+171)", "Horse Skull x1 earned. (Etc)",
+    ]);
+    assert!(tray.push(&first.view(), LABEL, 300.0).unwrap().is_empty());
+    assert!(tray.push(&blank.view(), LABEL, 400.0).unwrap().is_empty());
+    assert!(tray.push(&first.view(), LABEL, 500.0).unwrap().is_empty());
+}

@@ -141,3 +141,27 @@ test('idle timeout credits only ten seconds after gain and resumes on confirmed 
   assert.equal(summary(r, 453).status, 'active');
   assert.equal(summary(r, 453).active_seconds, 20);
 });
+
+test('confirmed EXP resolves only the rounding uncertainty in the bar', () => {
+  const r = feed(startRun(0), 0, 77, 40);
+  feed(r, 1, 77, 40.01);
+  addEvents(r, [{ kind: 'exp', amount: 242, party: false }], 2);
+  assert.equal(summary(r, 2).exp, 242);
+  addEvents(r, [{ kind: 'exp', amount: 9999, party: false }], 3);
+  assert.equal(summary(r, 3).exp, Math.round(expToNext(77) / 10000));
+});
+
+test('off-bar MP inference needs repeated full restores and a learned cost, never doubles a visible slot', () => {
+  const r = feed(startRun(0), 0, 77, 40);
+  let t = 0.5;
+  const mp = n => addReading(r, { level: 77, exp_percent: 40, hp: [1300, 2168], mp: [n, 1752] }, t += 0.1);
+  [600, 586, 572, 558, 544, 530, 666, 816].forEach(mp);
+  assert.deepEqual(summary(r, t).consumables, []);
+  mp(966);
+  const [row] = summary(r, t).consumables;
+  assert.equal(row.item_id, 2010005);
+  assert.equal(row.used, 3);
+  assert.equal(row.estimated, true);
+  addQuickslot(r, [{ item_id: 2010005, count: 88 }], t);
+  assert.deepEqual(summary(r, t).consumables, []);
+});

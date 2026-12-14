@@ -276,7 +276,7 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
   const consumables = local.consumables.map((row) => {
     const match = row.item_id != null ? (p?.consumables || []).find((c) => c.item_id === row.item_id) : undefined;
     const unit = match?.used ? (match.cost || 0) / match.used : 0;
-    return { item_id: row.item_id ?? 0, name: match?.name ?? null, used: row.used, cost: unit * row.used, remaining: row.remaining, per_hour: null, minutes_left: null };
+    return { item_id: row.item_id ?? 0, name: row.estimated && match?.name ? "≈" + match.name : match?.name ?? null, used: row.used, cost: unit * row.used, remaining: row.remaining, per_hour: null, minutes_left: null };
   });
   const item_value = loot.reduce((n, row) => n + row.value, 0);
   const consume_cost = consumables.reduce((n, row) => n + row.cost, 0);
@@ -421,6 +421,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
       {typeof s.frames === "number" && <p data-screen-saved>{words("本地已保存", "Frames saved locally")} {s.frames}</p>}
       {s.on && s.upload?.id && <p data-screen-uploaded>{words("画面已上传，编号", "Frame uploaded, id")} {s.upload.id}</p>}
       {s.on && s.upload?.failed && <p className="error">{words("画面上传失败，请稍后再试。", "Couldn't upload the frame; try again later.")}</p>}
+      {s.on && live?.consumables.some(c => c.estimated) && <p>{words("非快捷栏柠檬用量根据 MP 恢复估算。", "Off-bar lemon use estimated from MP recovery.")}</p>}
       {s.on && s.blocked && <p className="error" data-screen-blocked>{words("鼠标挡住了右侧的拾取消息，请把鼠标移开。", "The mouse is over the pickup messages on the right; move it away.")}</p>}
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}

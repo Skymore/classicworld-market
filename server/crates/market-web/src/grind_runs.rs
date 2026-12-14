@@ -780,6 +780,7 @@ pub fn screen_run_value(run: &Value) -> Option<Value> {
             let used = bounded(row.get("used"), 100_000.0)?;
             let slot = bounded(row.get("slot"), 7.0);
             (used >= 1.0).then(|| json!({"item_id": item, "slot": slot, "used": used.round(),
+                "estimated": row.get("estimated").and_then(Value::as_bool).unwrap_or(false),
                 "remaining": bounded(row.get("remaining"), 100_000.0)}))
         })
         .collect();
@@ -936,9 +937,34 @@ fn match_map(maps: &[MapRow], street: &str, name: &str) -> Option<(i32, String)>
     (best <= 0.75 && other > best && (other - best >= 0.1 || numbered())).then(|| (id, zh.to_string()))
 }
 
-/// Prices a screen run's raw counts like the client prices its runs: loot at its market price
-/// (else what an NPC pays), potions at what an NPC sells them for (else the market price); fills
-/// the money fields.
+// Same default valuation as grind_pricing.Prices. Some ordinary drops
+// have neither trades nor a database sell price.
+fn screen_loot_price(id: i32, typical: Option<f64>, npc: Option<f64>) -> (f64, Option<&'static str>) {
+    static PRICES: std::sync::OnceLock<HashMap<i32, f64>> = std::sync::OnceLock::new();
+    if id == 2020027 {
+        return (750.0, Some("按回复量"));
+    }
+    let sell = npc.or_else(|| {
+        PRICES.get_or_init(|| serde_json::from_str(include_str!("grind_npc_prices.json")).expect("NPC prices"))
+            .get(&id).copied()
+    });
+    if let Some(t) = typical {
+        if id / 10000 != 400 || sell.is_none_or(|s| t > s * 1.3) {
+            return (t, Some("成交中位"));
+        }
+    }
+    sell.map_or((0.0, None), |s| (s, Some("NPC 回收价")))
+}
+
+fn screen_cost(id: Option<i32>, typical: Option<f64>, shop: Option<f64>) -> f64 {
+    match id {
+        Some(2020027) => 750.0,
+        Some(i) if matches!(i / 10000, 207 | 233) => 0.0,
+        _ => typical.or(shop).unwrap_or(0.0),
+    }
+}
+
+/// Resolve the map, item names and prices of a run read from the screen.
 pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::Result<()> {
     let Some(fields) = run.as_object_mut() else {
         return Ok(());
@@ -983,11 +1009,7 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
                     "unit": 0, "basis": null, "value": 0, "priced": false, "notable": false});
             };
             let p = price(id);
-            let (unit, basis) = match (num(&p, "typical"), num(&p, "npc_sell")) {
-                (Some(t), _) => (t.round(), Some("市场")),
-                (None, Some(s)) => (s, Some("商店回收")),
-                _ => (0.0, None),
-            };
+            let (unit, basis) = screen_loot_price(id, num(&p, "typical"), num(&p, "npc_sell"));
             item_value += unit * quantity;
             json!({"t": row["t"], "kind": "loot", "item_id": id, "name": p.get("name").cloned().unwrap_or(json!(name)),
                 "quantity": quantity, "unit": unit, "basis": basis, "value": unit * quantity, "priced": unit > 0.0, "notable": false})
@@ -1001,11 +1023,11 @@ pub async fn price_screen_run(db: &PgPool, run: &mut Value, now: f64) -> sqlx::R
             let used = row["used"].as_f64().unwrap_or(0.0);
             let id = row.get("item_id").and_then(Value::as_i64).map(|v| v as i32);
             let p = id.map(price).unwrap_or(Value::Null);
-            let unit = num(&p, "npc_shop").or_else(|| num(&p, "typical").map(f64::round)).unwrap_or(0.0);
+            let unit = screen_cost(id, num(&p, "typical"), num(&p, "npc_shop"));
             consume_cost += unit * used;
             let slot = row["slot"].as_f64().map(|s| s as i64 + 1);
             json!({"item_id": id, "name": p.get("name").cloned().unwrap_or_else(|| json!(slot.map(|s| format!("快捷栏第 {s} 格")))),
-                "used": used, "cost": unit * used, "remaining": row["remaining"],
+                "used": used, "cost": unit * used, "remaining": row["remaining"], "estimated": row["estimated"],
                 "per_hour": (hours > 0.0).then(|| used / hours), "minutes_left": null})
         })
         .collect();
@@ -1628,6 +1650,15 @@ async fn share_page(State(state): State<AppState>, Path(code): Path<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_uses_client_prices() {
+        assert_eq!(screen_loot_price(4000158, None, None).0, 73.0);
+        assert_eq!(screen_loot_price(4000157, Some(70.0), None).0, 63.0);
+        assert_eq!(screen_loot_price(4000156, Some(80.0), None).0, 80.0);
+        assert_eq!(screen_cost(Some(2000003), Some(160.0), Some(200.0)), 160.0);
+        assert_eq!(screen_cost(Some(2020027), None, None), 750.0);
+    }
 
     #[test]
     fn roman_map_suffix_disambiguates_long_titles() {

@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::map::MapCache;
 use super::map_title::{read_map_title, MapTitle};
 use super::buffs::{read_buffs, Buff, BuffTracker};
-use super::notices::{parse, read_notices, Event, NoticeTracker};
+use super::notices::{parse, read_notices, Event, NoticeTracker, Tray};
 use super::status::{identify_slot, read_quickslot, read_status, status_version, Miss, StatusCache, StatusRead};
 use super::Rgba;
 
@@ -27,6 +27,7 @@ const IDENTIFY_EVERY_MS: f64 = 60_000.0;
 pub struct GrindSession {
     status: StatusCache,
     notices: NoticeTracker,
+    tray: Tray,
     buffs: BuffTracker,
     quickslot_at: Option<f64>,
     map: MapCache,
@@ -51,7 +52,7 @@ pub struct GrindStep {
     /// On frames the quickslot was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quickslot: Option<Vec<Slot>>,
-    /// Mesos and pickups first seen on this frame (EXP comes from the bar).
+    /// Mesos, pickups and confirmed native-resolution EXP notices.
     pub events: Vec<Event>,
     /// On frames the minimap's title was read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,13 +74,18 @@ impl GrindSession {
             return step;
         };
         let label = status.label;
-        let fresh = self.notices.push(&read_notices(frame, label));
-        step.blocked = self.notices.blocked();
+        let tray = self.tray.push(frame, label, ts_ms);
+        let confirmed = tray.is_some();
+        let fresh = tray.unwrap_or_else(|| {
+            let rows = self.notices.push(&read_notices(frame, label));
+            step.blocked = self.notices.blocked();
+            rows
+        });
         step.buffs = self.buffs.push(&read_buffs(frame, label));
         step.events = fresh
             .iter()
             .filter_map(|t| parse(t))
-            .filter(|e| !matches!(e, Event::Exp { .. }))
+            .filter(|e| confirmed || !matches!(e, Event::Exp { .. }))
             .collect();
         let due = self.quickslot_at.is_none_or(|at| ts_ms - at >= QUICKSLOT_EVERY_MS || ts_ms < at);
         if due {

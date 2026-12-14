@@ -8,7 +8,7 @@ import { expToNext } from "./exp-table.ts";
 export type Reading = { level: number | null; exp_percent: number; hp?: [number, number] | null; mp?: [number, number] | null };
 export type Slot = { count: number | null; item_id: number | null };
 export type MapTitle = { street: string; name: string };
-export type GameEvent = { kind: "mesos"; amount: number } | { kind: "item"; name: string; quantity: number; tab: string };
+export type GameEvent = { kind: "exp"; amount: number; party: boolean } | { kind: "mesos"; amount: number } | { kind: "item"; name: string; quantity: number; tab: string };
 
 /** Readings further apart than this are a break (share hidden, game minimised): not active time. */
 export const GAP_SECONDS = 30;
@@ -33,6 +33,10 @@ export type ScreenRun = {
   active: number;
   gains: Gain[];
   exp: number;
+  noticeExp: number;
+  mpCosts: Map<number, number>;
+  mpRestores: Map<number, number>;
+  lemonVisible: boolean;
   exp_lost: number;
   deaths: number;
   /** A changed value waits for the same reading again before it counts. */
@@ -68,7 +72,7 @@ export function newRunId() {
 
 export function startRun(now: number, id = newRunId()): ScreenRun {
   return { id, started_at: now, level: null, level_start: null, exp_percent: null, seen_at: null, last_at: now, active: 0,
-    gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
+    gains: [], exp: 0, noticeExp: 0, mpCosts: new Map(), mpRestores: new Map(), lemonVisible: false, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
     mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {}, held: false, lastGainAt: null, idleSeconds: 90, idle: false, clockAtGain: 0, idleFrom: now };
 }
 
@@ -109,6 +113,17 @@ function rate(run: ScreenRun, seconds: number) {
 export function addReading(run: ScreenRun, reading: Reading | null, now: number): ScreenRun {
   if (run.ended_at != null) return run;
   if (!reading) return run;
+  const before = run.vitals;
+  // A pet may use an item outside the eight visible slots. Learn the
+  // player's usual skill cost so a simultaneous cast can be reconciled.
+  if (reading.mp && before?.mp != null && before.max_mp === reading.mp[1] && !run.held && !run.idle
+      && run.level != null && now - run.last_at <= 0.5 && now > run.last_at) {
+    const delta = reading.mp[0] - before.mp;
+    if (delta < 0 && delta >= -60) run.mpCosts.set(-delta, (run.mpCosts.get(-delta) || 0) + 1);
+    if (delta >= 90 && delta <= 150 && before.mp + 150 < reading.mp[1]) {
+      run.mpRestores.set(delta, (run.mpRestores.get(delta) || 0) + 1);
+    }
+  }
   if (reading.hp) run.vitals = { hp: reading.hp[0], max_hp: reading.hp[1], mp: reading.mp?.[0] ?? null, max_mp: reading.mp?.[1] ?? null };
   const gap = now - run.last_at;
   // Like grind_tracker.pause("idle"), only keep ten seconds after the
@@ -184,7 +199,8 @@ const MAX_USE_STEP = 200;
 export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: number): ScreenRun {
   if (run.ended_at != null || run.held || run.idle || run.level == null || !events?.length) return run;
   for (const e of events) {
-    if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
+    if (e.kind === "exp" && e.amount > 0) run.noticeExp += e.amount;
+    else if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
     else if (e.kind === "item" && e.quantity > 0 && e.quantity < 10_000) {
       const row = (run.loot[e.name] ||= { quantity: 0, t: now });
       row.quantity += e.quantity;
@@ -198,6 +214,7 @@ export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: 
 export function addQuickslot(run: ScreenRun, slots: Slot[] | undefined, now: number): ScreenRun {
   if (run.ended_at != null || run.held || run.level == null || !slots) return run;
   slots.forEach((read, i) => {
+    if (read.item_id === 2010005) run.lemonVisible = true;
     const slot = run.slots[i];
     if (!slot) return;
     if (read.count == null) {
@@ -267,12 +284,30 @@ export function endRun(run: ScreenRun, now: number): ScreenRun {
   return run;
 }
 
+// Lemon is the only 150 MP restore in the item catalogue. Require two
+// unclipped full restores and a repeated casting cost for partial ones.
+// Never add this estimate to quickslot usage of the same item.
+function inferredLemons(run: ScreenRun) {
+  const exact = run.mpRestores.get(150) || 0;
+  if (run.lemonVisible || exact < 2) return 0;
+  let count = exact;
+  for (const [amount, n] of run.mpRestores) {
+    if ((run.mpCosts.get(150 - amount) || 0) >= 5) count += n;
+  }
+  return count;
+}
+
 /** The run in the client's summary shape (what /api/v1/grind/screen/live and /run take). */
 export function summary(run: ScreenRun, now: number) {
   const ended = run.ended_at != null;
   const paused = !ended && (run.held || run.idle || now - run.last_at > GAP_SECONDS);
   const hours = run.active / 3600;
-  const average = hours > 0 ? run.exp / hours : null;
+  // The bar rounds each endpoint to 0.01%. Use the independent notice
+  // total only inside that rounding interval. Never add both sources.
+  const quantum = Math.max(expToNext(run.level_start) ?? 0, expToNext(run.level) ?? 0) / 10000;
+  const exp = run.noticeExp > 0 && Math.abs(run.noticeExp - run.exp) <= quantum ? run.noticeExp : run.exp;
+  const average = hours > 0 ? exp / hours : null;
+  const lemons = inferredLemons(run);
   const recent = rate(run, 300);
   const need = expToNext(run.level);
   const current = run.level != null && run.exp_percent != null ? expAt(run.level, run.exp_percent) : null;
@@ -287,7 +322,7 @@ export function summary(run: ScreenRun, now: number) {
     idle_seconds: Math.max(0, Math.round((ended ? run.ended_at! : now) - run.started_at - run.active)),
     level: run.level,
     level_start: run.level_start,
-    exp: Math.round(run.exp),
+    exp: Math.round(exp),
     exp_now: current == null ? null : Math.round(current),
     exp_percent: run.exp_percent,
     exp_per_hour: average,
@@ -298,8 +333,11 @@ export function summary(run: ScreenRun, now: number) {
     rate_history: run.history,
     mesos: run.mesos,
     loot: Object.entries(run.loot).map(([name, row]) => ({ name, quantity: row.quantity, t: row.t })),
-    consumables: Object.values(run.used).filter((row) => row.used > 0)
-      .map((row) => ({ item_id: row.item_id, slot: row.slot, used: row.used, remaining: row.remaining })),
+    consumables: [
+      ...Object.values(run.used).filter((row) => row.used > 0)
+        .map((row) => ({ item_id: row.item_id, slot: row.slot, used: row.used, remaining: row.remaining, estimated: false })),
+      ...(lemons ? [{ item_id: 2010005, slot: null, used: lemons, remaining: null, estimated: true }] : []),
+    ],
     vitals: run.vitals,
     map_titles: mapTitles(run),
   };
@@ -372,7 +410,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-level-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-tray-2", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {
