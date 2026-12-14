@@ -5,6 +5,7 @@ from logging.handlers import RotatingFileHandler
 import math
 import os
 import random
+import stat
 import threading
 import time
 import uuid
@@ -45,29 +46,75 @@ def read_json(path):
         return {}
 
 
-def prune_diagnostics(root, budget=256*1024*1024):
+def prune_diagnostics(root, budget=256*1024*1024, *, empty_dirs=None):
     """Only our dedicated diagnostic tree; never the upload/capture queue."""
-    root = Path(root).resolve()
-    if not root.is_dir():
+    root = Path(root)
+    if root.is_symlink() or getattr(root, 'is_junction', lambda: False)():
         return
+    root = root.resolve()
     candidates = []
-    for path in root.rglob('*'):
-        if path.is_symlink() or path.suffix.lower() not in ('.png', '.jpg', '.jsonl', '.json'):
+    # Cache only proven empty directories. Creating a child changes the
+    # parent stamp. The caller periodically resets the cache as a fallback.
+    prior = empty_dirs or {}
+    empty = {}
+    folders = [(root, None)]
+    size = 0
+    # Windows already returns timestamps and sizes with directory entries.
+    # Avoid opening and resolving every file in a multi-day scanner history.
+    while folders:
+        try:
+            folder, modified = folders.pop()
+            with os.scandir(folder) as entries:
+                seen = False
+                for entry in entries:
+                    seen = True
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            # On NTFS the parent listing can retain an old
+                            # timestamp even after a child is created.
+                            if os.name == 'nt':
+                                info = os.stat(entry.path, follow_symlinks=False)
+                                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                    continue
+                            if prior.get(entry.path) == info.st_mtime_ns:
+                                empty[entry.path] = info.st_mtime_ns
+                            else:
+                                folders.append((entry.path, info.st_mtime_ns))
+                        elif (stat.S_ISREG(info.st_mode)
+                              and entry.name.lower().endswith(('.png', '.jpg', '.jsonl', '.json'))
+                              and not entry.name.startswith(('shop_', 'presence_', 'roster_', 'grind_'))):
+                            candidates.append((info.st_mtime_ns, info.st_size, entry.path))
+                            size += info.st_size
+                    except OSError:
+                        continue
+                if not seen and modified is not None:
+                    empty[folder] = modified
+        except OSError:
             continue
-        resolved = path.resolve()
-        if not resolved.is_relative_to(root) or not path.is_file() or path.name.startswith(('shop_', 'presence_', 'roster_')):
-            continue
-        stat = path.stat()
-        candidates.append((stat.st_mtime, stat.st_size, path))
-    size = sum(row[1] for row in candidates)
-    for _, length, path in sorted(candidates):
+    if empty_dirs is not None:
+        empty_dirs.clear()
+        empty_dirs.update(empty)
+    if size <= budget:
+        return
+    for stamp, length, filename in sorted(candidates):
         if size <= budget:
             break
         try:
+            path = Path(filename)
+            if not path.resolve(strict=True).is_relative_to(root) or path.is_symlink():
+                continue
+            current = path.stat()
+            if current.st_mtime_ns != stamp or current.st_size != length:
+                continue
             path.unlink()
             size -= length
-        except OSError:
-            pass  # A current diagnostic write can be trimmed on the next pass.
+        except (OSError, RuntimeError):
+            pass  # Recheck a busy or moved file on the next pass.
 
 
 def retry_after(error, now=None):

@@ -260,6 +260,9 @@ class DesktopController:
         self._update_pending = False
         self._update_handoff = False
         self._last_prune = 0
+        self._pruner = None
+        self._empty_dirs = {}
+        self._last_full_prune = 0
         self._lock = threading.RLock()
         self._events = queue.Queue()
         self._closed = threading.Event()
@@ -942,15 +945,26 @@ class DesktopController:
             clean = clean and not monitor.is_alive()
         return failure, clean
 
+    def _schedule_prune(self):
+        if time.monotonic() - self._last_prune < 60:
+            return
+        if self._pruner is not None and self._pruner.is_alive():
+            return
+        self._last_prune = time.monotonic()
+        if self._last_prune - self._last_full_prune >= 3600:
+            self._empty_dirs.clear()
+            self._last_full_prune = self._last_prune
+        self._pruner = threading.Thread(target=prune_diagnostics, args=(RUNS/'supervised',),
+                                        kwargs={'empty_dirs': self._empty_dirs},
+                                        name='scanner-diagnostics', daemon=True)
+        self._pruner.start()
+
     def read_local_status(self):
         folder = self.collector.folder
         if getattr(self.collector, 'remote_debug', None):
             self._change(remote_debug=self.collector.remote_debug.view())
         if getattr(self.collector, 'diagnostics', None):
             self._change(diagnostics=self.collector.diagnostics.view())
-        if time.monotonic() - self._last_prune > 60:
-            self._last_prune = time.monotonic()
-            prune_diagnostics(RUNS/'supervised')
         if self.sweep:
             self._change(sweep=self.sweep.summary())
             self.sync_sweep()
@@ -1050,6 +1064,7 @@ class DesktopController:
             # Local health freshness only; no network polling and no repeated
             # directory/history scans. Scanner/upload events arrive directly.
             self.read_local_status()
+            self._schedule_prune()
             if not self._worker and self._intent.load().get('enabled') and not self.collector.error:
                 choices = self._windows()
                 if len(choices) == 1:

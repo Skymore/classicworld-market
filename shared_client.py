@@ -68,7 +68,7 @@ RETRY_PER_MINUTE = 10
 RETRY_PER_HOUR = 60
 UPLOAD_WINDOW = 30 * 86400
 # Kept locally, never uploaded again and not counted as pending.
-FINAL_STATES = ('rejected_final', 'rejected_clock')
+FINAL_STATES = ('rejected_final', 'rejected_clock', 'rejected_409', 'rejected_413')
 # Shop observations per /observations/batch request (the service accepts 25).
 # The per-collector limit counts requests, so one request per snapshot capped
 # a collector at ~120 snapshots a minute (2026-11-17: a 45k backlog).
@@ -110,7 +110,7 @@ def upload_once(folder, config, ledger, endpoint=None, stop=None, on_event=None,
         timeline=timeline.refresh() if timeline is not None else LocationTimeline(folder/'map_observations.jsonl')
         deferred={}
         if index is not None:
-            paths = index.paths()
+            paths = index.paths(ledger, ('sent', *FINAL_STATES))
             # Look up only this pass's candidates, not the whole ledger.
             records = {}
             names = [p.name for p in paths]
@@ -461,7 +461,7 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
                 print(f'Historical location recovery deferred ({type(error).__name__}).',flush=True)
                 if stopping.wait(60*(attempt+1)):return
     # Kept across passes and upload-thread restarts; see collector_capture_index.
-    indexes={os.path.normcase(str(Path(p).resolve())):CaptureIndex(Path(p).resolve())
+    indexes={os.path.normcase(str(Path(p).resolve())):CaptureIndex(Path(p).resolve(), wake=None if args.once else capture_changed.set)
              for p in [folder,*config.get('extra_folders',[])]}
     timelines={}
     def tracked(source):

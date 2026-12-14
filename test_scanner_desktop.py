@@ -153,6 +153,9 @@ class DesktopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        sandbox = patch('scanner_desktop.RUNS', Path(self.temp.name)/'runs')
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
         self.runtime = Mock(home=Path(self.temp.name), folder=Path(self.temp.name)/'captures', error=None, diagnostics=None, remote_debug=None)
         self.runtime.stopped.return_value = False
         self.modules = {'LeaseStopEvent': threading.Event, 'clear_pause': Mock(), 'request_pause': Mock(), 'is_paused': Mock(return_value=False)}
@@ -425,6 +428,61 @@ class DesktopTests(unittest.TestCase):
             sweep.buying.return_value = True
             self.controller.sync_sweep()
             self.assertEqual(start.call_count, 2)
+
+    def test_slow_diagnostics_never_block_health_or_spawn_overlapping_scans(self):
+        started, done = threading.Event(), threading.Event()
+        def slow(root, *, empty_dirs):
+            started.set()
+            done.wait(5)
+        self.runtime.folder.mkdir()
+        (self.runtime.folder/'passive_status.json').write_text(json.dumps(
+            {'time': time.time(), 'health_state': 'capturing'}))
+        with patch('scanner_desktop.RUNS', Path(self.temp.name)), \
+             patch('scanner_desktop.prune_diagnostics', side_effect=slow) as prune:
+            try:
+                self.controller._last_prune = -100
+                self.controller._schedule_prune()
+                self.assertTrue(started.wait(2))
+                self.controller._last_prune = -100
+                self.controller._schedule_prune()
+                self.controller.read_local_status()
+                self.assertTrue(self.controller._pruner.is_alive())
+                self.assertEqual(self.controller.snapshot()['capture'], 'capturing')
+                prune.assert_called_once_with(Path(self.temp.name)/'supervised', empty_dirs={})
+            finally:
+                done.set()
+                self.controller._pruner.join(2)
+
+    def test_empty_diagnostic_dirs_invalidated_on_new_files(self):
+        from collector_recovery import prune_diagnostics
+        import os
+        root = Path(self.temp.name)/'supervised'
+        child = root/'run'
+        child.mkdir(parents=True)
+        os.utime(child, (1000, 1000))
+        empty = {}
+        prune_diagnostics(root, 0, empty_dirs=empty)
+        self.assertEqual(len(empty), 1)
+        with patch('collector_recovery.os.scandir', wraps=os.scandir) as visit:
+            prune_diagnostics(root, 0, empty_dirs=empty)
+            visit.assert_called_once_with(root.resolve())
+        (child/'image.png').write_bytes(b'x')
+        prune_diagnostics(root, 0, empty_dirs=empty)
+        self.assertFalse((child/'image.png').exists())
+        self.assertFalse(empty)
+
+    def test_prune_trims_oldest_diagnostics_only(self):
+        from collector_recovery import prune_diagnostics
+        import os
+        root = Path(self.temp.name)/'supervised'
+        run = root/'run'
+        run.mkdir(parents=True)
+        kept = ['shop_1.json', 'presence_1.json', 'roster_1.json', 'grind_1.json', 'log.txt']
+        for name in kept + ['new.jpg', 'old.jsonl']:
+            (run/name).write_bytes(b'1234')
+        os.utime(run/'old.jsonl', (1000, 1000))
+        prune_diagnostics(root, 4)
+        self.assertEqual({p.name for p in run.iterdir()}, set(kept + ['new.jpg']))
 
     def test_capture_warning_is_shown_only_while_capture_status_is_fresh(self):
         self.runtime.folder.mkdir(parents=True)

@@ -242,11 +242,13 @@ class UploadRetryTests(unittest.TestCase):
             self.assertEqual(send.call_count, 6)
         self.assertEqual(self.events[-1]['pending'], 0)
 
-    def test_nonretryable_conflict_stays_visible_without_loop(self):
+    def test_nonretryable_conflict_retained_outside_pending_queue(self):
         self.capture('shop_conflict.json'); self.seed('shop_conflict.json', 'rejected_409')
         with patch('shared_client.request_json') as send:
             self.assertEqual(self.run_upload(), 0); send.assert_not_called()
-        self.assertEqual(self.events[-1]['pending'], 1)
+        self.assertEqual(self.events[-1]['pending'], 0)
+        self.assertEqual(self.status('shop_conflict.json'), 'rejected_409')
+        self.assertTrue((self.root/'shop_conflict.json').is_file())
 
     def test_invalid_old_files_do_not_starve_valid_retry(self):
         for n in range(12):

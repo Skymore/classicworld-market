@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import threading
 import tempfile
 import time
 import unittest
@@ -81,6 +83,51 @@ class IndexedUploadTests(unittest.TestCase):
     def run_upload(self):
         return upload_once(self.root, self.config, self.ledger, on_event=self.events.append,
                            index=self.index, timeline=self.timeline)
+
+    def test_history_scan_keeps_live_uploads_missed_events_and_retries(self):
+        started, release, ready = threading.Event(), threading.Event(), threading.Event()
+        self.index = CaptureIndex(self.root, wake=ready.set)
+
+        def delayed(folder, *, strict):
+            started.set()
+            release.wait(5)
+            return {'shop_missed.json', 'shop_live.json', 'shop_conflict.json',
+                    'shop_large.json', 'shop_retry.json'}
+
+        with patch('collector_capture_index.scan', side_effect=delayed) as scan, \
+             patch('shared_client.request_json', side_effect=accept_all):
+            try:
+                self.assertEqual(self.run_upload(), 0)
+                self.assertTrue(started.wait(3))
+                with sqlite3.connect(self.ledger) as db:
+                    db.executemany("INSERT INTO sent VALUES(?,?,0)", [
+                        ('shop_conflict.json', 'rejected_409'), ('shop_large.json', 'rejected_413'),
+                        ('shop_retry.json', 'rejected_400')])
+                db.close()
+                self.capture('shop_live.json')
+                self.index.note('shop_live.json')
+                self.assertEqual(self.run_upload(), 1)
+                self.assertFalse(ready.is_set())
+                self.capture('shop_later.json')
+                self.index.note('shop_later.json')
+            finally:
+                release.set()
+            self.assertTrue(ready.wait(3))
+            self.assertEqual(self.index.names, {'shop_missed.json', 'shop_later.json', 'shop_retry.json'})
+            self.index.paths(self.ledger)
+            scan.assert_called_once()
+
+    def test_permanent_rejections_do_not_count_as_pending(self):
+        for code in (409, 413):
+            self.capture(f'shop_{code}.json')
+        with sqlite3.connect(self.ledger) as db:
+            db.execute('CREATE TABLE sent(path TEXT PRIMARY KEY, status TEXT, updated REAL)')
+            db.executemany('INSERT INTO sent VALUES(?,?,0)',
+                           [(f'shop_{code}.json', f'rejected_{code}') for code in (409, 413)])
+        db.close()
+        self.assertEqual(self.run_upload(), 0)
+        self.assertEqual(self.events[-1]['pending'], 0)
+        self.assertEqual(self.index.names, set())
 
     def test_uploaded_files_leave_the_index_and_only_new_files_are_read(self):
         for n in range(3):self.capture(f'shop_{n}.json')
