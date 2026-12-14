@@ -35,9 +35,10 @@ pub async fn period_default(State(state): State<AppState>, headers: HeaderMap) -
                 // one clock refresh behind). Counting market_sales directly
                 // scanned every sale: ~35 s of disk reads (2026-11-18).
                 let row: sqlx::Result<(i64, i64, i64)> = sqlx::query_as(
-                    "SELECT (SELECT count(*) FROM item_stats WHERE sales_count > 0),
-                            (SELECT COALESCE(sum(sales_count), 0)::int8 FROM item_stats),
-                            (SELECT count(*) FROM item_stats_all WHERE sales_count > 0)",
+                    "SELECT count(*) FILTER (WHERE sales_count > 0),
+                            COALESCE(sum(sales_count), 0)::int8,
+                            (SELECT count(*) FROM item_stats_all WHERE sales_count > 0)
+                     FROM item_stats",
                 )
                 .fetch_one(&db)
                 .await;

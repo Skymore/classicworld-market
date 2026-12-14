@@ -466,7 +466,7 @@ fn row_json(r: &PgRow) -> Map<String, Value> {
     let equipment_item = is_equipment(i64::from(item));
     let hash: Option<Vec<u8>> = r.get("stats_hash");
     let variant = match hash {
-        Some(hash) => hex::encode(&hash[..8]),
+        Some(hash) => hex::encode(&hash[..hash.len().min(8)]),
         None if equipment_item => "unknown".into(),
         None => "standard".into(),
     };
@@ -649,13 +649,13 @@ pub async fn room_view(db: &PgPool, channel: i16, room: i16) -> sqlx::Result<Val
 /// (`/api/v1/market/rooms`), counted as `room_stalls` counts them.
 pub async fn rooms_overview(db: &PgPool) -> sqlx::Result<Value> {
     let rows = sqlx::query(
-        "SELECT channel, room, count(*)::int AS stalls FROM (
-           SELECT DISTINCT ON (s.channel, s.room, COALESCE(s.owner_character_id::text, s.id::text)) s.channel, s.room
-           FROM shops s
-           WHERE s.world=$1 AND s.channel IS NOT NULL AND s.room IS NOT NULL AND s.stall_seen_at IS NOT NULL
-             AND s.stall_seen_at >= now() - interval '24 hours'
-             AND EXISTS (SELECT 1 FROM listings l WHERE l.shop_id=s.id AND l.stock>0)
-         ) t GROUP BY channel, room ORDER BY channel, room",
+        "SELECT s.channel, s.room,
+                count(DISTINCT COALESCE(s.owner_character_id::text, s.id::text))::int AS stalls
+         FROM shops s
+         WHERE s.world=$1 AND s.channel IS NOT NULL AND s.room IS NOT NULL AND s.stall_seen_at IS NOT NULL
+           AND s.stall_seen_at >= now() - interval '24 hours'
+           AND EXISTS (SELECT 1 FROM listings l WHERE l.shop_id=s.id AND l.stock>0)
+         GROUP BY s.channel, s.room ORDER BY s.channel, s.room",
     )
     .bind(WORLD)
     .fetch_all(db)
@@ -1519,6 +1519,8 @@ pub async fn latest_records(
             .map(sale_json)
             .collect::<Vec<_>>()
     } else {
+        // Keep the variant lookup per selected quote even on a generic
+        // prepared plan. A hash join would read every historical variant.
         let sql = format!(
             "WITH latest AS MATERIALIZED (
             SELECT pick.* FROM item_stats st CROSS JOIN LATERAL (
@@ -1528,7 +1530,9 @@ pub async fn latest_records(
             ) pick
           ) SELECT {} FROM latest l JOIN shops sh ON sh.id=l.shop_id
           JOIN observations o ON o.id=l.observation_id JOIN items i ON i.id=l.item_id
-          LEFT JOIN equipment_variants v ON v.id=l.variant_id",
+          LEFT JOIN LATERAL (
+            SELECT stats,stats_hash FROM equipment_variants WHERE id=l.variant_id OFFSET 0
+          ) v ON true",
             row_columns("l")
         );
         let mut rows = sqlx::query(&sql)

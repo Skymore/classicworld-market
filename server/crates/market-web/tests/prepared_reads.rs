@@ -177,6 +177,47 @@ async fn warmed_detail_and_watch_plans_only_read_selected_observations_and_shops
         assert!(assert_point_lookup(&watch_plan[0]["Plan"], table, 2) > 0);
     }
     assert_eq!(watch_plan[0]["Plan"]["Temp Written Blocks"], 0);
+    // The room grid counts owners once per room. Unidentified stalls
+    // count individually; stale, empty and other-world stalls stay out.
+    for statement in [
+        "UPDATE shops SET world='ClassicWorld', channel=1, room=2,
+            stall_seen_at=now()-interval '2 days'",
+        "UPDATE shops SET stall_seen_at=now(), owner_character_id=CASE WHEN id<=2 THEN 8000 END
+            WHERE id<=8",
+        "UPDATE shops SET channel=2,room=1 WHERE id=4",
+        "UPDATE shops SET room=NULL WHERE id=5",
+        "UPDATE shops SET world='other' WHERE id=6",
+        "UPDATE shops SET channel=NULL WHERE id=7",
+        "UPDATE listings SET stock=0 WHERE shop_id=8",
+        "ANALYZE shops",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let rooms = views::rooms_overview(&pool).await.unwrap();
+    assert_eq!(rooms["rooms"], serde_json::json!([[1, 2, 2], [2, 1, 1]]));
+
+    for statement in [
+        "INSERT INTO item_stats(item_id,as_of) VALUES(1002000,now()) ON CONFLICT DO NOTHING",
+        "UPDATE listings SET variant_id=1 WHERE shop_id=2",
+        "INSERT INTO equipment_variants(item_id,stats_hash,stats)
+            SELECT 4000000,decode(md5(i::text),'hex'),'{}'::jsonb FROM generate_series(1,5000) i
+            ON CONFLICT DO NOTHING",
+        "ANALYZE equipment_variants",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let latest = views::latest_records(&pool, views::Hours::All, false, now).await.unwrap();
+    assert_eq!(latest["records"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["records"][0]["item_id"], 1002000);
+    assert!(latest["records"][0]["equipment"].is_object());
+    let latest_sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE 'WITH latest AS MATERIALIZED%FROM listings l%' LIMIT 1",
+    ).fetch_one(&pool).await.unwrap();
+    let latest_plan: Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {latest_sql}"
+    )).bind(0.0_f64).fetch_one(&pool).await.unwrap();
+    assert!(assert_point_lookup(&latest_plan[0]["Plan"], "equipment_variants", 1) > 0);
     pool.close().await;
     db.close().await;
 }
