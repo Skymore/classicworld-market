@@ -67,6 +67,10 @@ def inventory(reader):
     return rows
 
 
+class IncompleteSightings(ValueError):
+    """A partial item must never replace its previous evidence."""
+
+
 def scan_item(reader, cozy_id, name, local):
     detail = reader.get(DETAIL.format(cozy_id=cozy_id))
     if detail.get('id') != cozy_id or detail.get('name') != name:
@@ -76,15 +80,16 @@ def scan_item(reader, cozy_id, name, local):
         return None
     first = reader.get(ROWS.format(cozy_id=cozy_id, page=1))
     if not isinstance(first.get('rows'), list) or not 1 <= first.get('pages', 0) <= 200:
-        raise ValueError('Incomplete Cozy sightings')
+        raise IncompleteSightings('Incomplete Cozy sightings')
     rows = list(first['rows'])
     for page in range(2, first['pages']+1):
         part = reader.get(ROWS.format(cozy_id=cozy_id, page=page))
-        if part.get('page') != page:
-            raise ValueError('Sightings changed during pagination')
+        if (part.get('page') != page or part.get('total') != first.get('total')
+                or part.get('pages') != first['pages'] or not isinstance(part.get('rows'), list)):
+            raise IncompleteSightings('Sightings changed during pagination')
         rows.extend(part['rows'])
-    if len(rows) != first['total']:
-        raise ValueError('Incomplete Cozy sightings')
+    if len(rows) != first.get('total'):
+        raise IncompleteSightings('Incomplete Cozy sightings')
     return {'source':'cozy','world':'Windia','cozy_id':cozy_id,'item_id':item,
             'name_en':name,'captured_at':time.time(),'rows':rows}
 
@@ -105,6 +110,8 @@ def sync_once(root, reader, *, max_items=30):
                (not isinstance(state['items'].get(str(row['id'])), dict) or
                 (state['items'][str(row['id'])].get('imported_last_at') != row['last_at'] and
                  state['items'][str(row['id'])].get('rejected_last_at') != row['last_at']))]
+    deferred = state.setdefault('deferred', {})
+    changed.sort(key=lambda row: deferred.get(str(row['id']), 0))
     done = 0
     rejected = 0
     for row in changed[:max_items]:
@@ -117,7 +124,13 @@ def sync_once(root, reader, *, max_items=30):
         snapshot = home / 'snapshot' / f'{cozy_id}.json'
         doc = read_json(snapshot) if cached.get('downloaded_last_at') == row['last_at'] else None
         if doc is None:
-            doc = scan_item(reader, cozy_id, row['name'], local)
+            try:
+                doc = scan_item(reader, cozy_id, row['name'], local)
+            except IncompleteSightings:
+                deferred[key] = time.time()
+                write_json(state_path, state)
+                continue
+        deferred.pop(key, None)
         if doc is None:
             rejected += 1
             cached['rejected_last_at'] = row['last_at']
@@ -135,13 +148,17 @@ def sync_once(root, reader, *, max_items=30):
         write_json(state_path, state)
         done += 1
         write_json(home/'status.json', {'status':'running','items_imported':done,
-                  'pending':len(changed)-done-rejected,'time':time.time()})
+                  'pending':len(changed)-done-rejected,'deferred':len(deferred),'time':time.time()})
     pending = len(changed)-done-rejected
-    if pending == 0:
+    waiting = bool(pending) and all(str(row['id']) in deferred for row in changed[max_items:])
+    if pending == 0 or waiting:
+        # Refresh the list next cycle even if some pages never stabilize.
+        active_ids = {str(r['id']) for r in changed}
+        state['deferred'] = {k:v for k,v in deferred.items() if k in active_ids}
         state['active'] = False
         write_json(state_path, state)
     result = {'status':'partial' if pending else 'complete','items_imported':done,'pending':pending,
-              'rejected':rejected,'time':time.time()}
+              'rejected':rejected,'deferred':len(state['deferred']),'waiting_for_source':waiting,'time':time.time()}
     write_json(home/'status.json',result)
     return result
 
@@ -206,7 +223,7 @@ def main():
                     result = sync_once(root, reader,
                                        max_items=max(1,min(150,int(settings.get('max_items',args.max_items)))))
                     result['last_success_at'] = time.time()
-                    result['next_run_at'] = time.time() + (60 if result['pending'] else
+                    result['next_run_at'] = time.time() + (60 if result['pending'] and not result['waiting_for_source'] else
                         max(1800,float(settings.get('interval_seconds',1800))))
                 except Exception as error:
                     result = {'status':'needs_browser_verification' if isinstance(error,BrowserBlocked) else 'failed',
