@@ -803,37 +803,72 @@ pub(super) fn identify_cached(frame: &Rgba, label: Label, slot: usize, cache: &m
     cache.item
 }
 
+// The count clips whole rows. At a fixed height only the key label
+// changes the template mask as the icon slides horizontally. Entry k
+// describes the remaining RGB samples with k columns under the key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Moments {
+    n: f64,
+    sum: f64,
+    squares: f64,
+}
+
+impl Moments {
+    fn add(&mut self, pixel: Colour) {
+        self.n += 3.0;
+        self.sum += pixel.sum;
+        self.squares += pixel.squares;
+    }
+}
+
+fn icon_moments(visible: &[(usize, usize, Colour)], oy: usize, key: usize, table: &mut [Moments]) {
+    table.fill(Moments::default());
+    for &(dx, dy, pixel) in visible {
+        table[0].add(pixel);
+        if dx < key && oy + dy < key {
+            table[dx + 1].add(pixel);
+        }
+    }
+    for k in 1..=key {
+        let (prev, column) = (table[k - 1], table[k]);
+        table[k] = Moments {
+            n: prev.n - column.n,
+            sum: prev.sum - column.sum,
+            squares: prev.squares - column.squares,
+        };
+    }
+}
+
 fn classify_icon(pixels: &[[f32; 3]], nw: usize, nh: usize, p: usize) -> Option<u32> {
     let image: Vec<_> = pixels.iter().map(|c| Colour::new(c.map(f64::from))).collect();
     let mut fits: Vec<(f64, u32)> = Vec::new();
+    let key = p + 10;
+    let mut table = vec![Moments::default(); key + 1];
     for icon in &templates().icons {
         if icon.w > nw || icon.h > nh {
             continue;
         }
         let mut best = f64::MIN;
         for oy in 0..=(nh - icon.h) {
+            let end = icon.px.partition_point(|&(_, dy, _)| oy + dy < p + 22);
+            let visible = &icon.px[..end];
+            icon_moments(visible, oy, key, &mut table);
             for ox in 0..=(nw - icon.w) {
-                let (mut n, mut sa, mut sb, mut saa, mut sbb, mut sab) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-                for (dx, dy, b) in &icon.px {
-                    let (x, y) = (ox + dx, oy + dy);
-                    if y >= p + 22 {
-                        break;
-                    }
-                    if x < p + 10 && y < p + 10 {
-                        continue;
-                    }
-                    let a = &image[y * nw + x];
-                    n += 3.0;
+                let Moments { n, sum: sb, squares: sbb } = table[key.saturating_sub(ox)];
+                if n < 150.0 {
+                    continue;
+                }
+                // identify_cached zeros image pixels under the key, so they
+                // contribute nothing to the image moments or dot product.
+                let (mut sa, mut saa, mut sab) = (0f64, 0f64, 0f64);
+                let base = oy * nw + ox;
+                for (dx, dy, b) in visible {
+                    let a = &image[base + dy * nw + dx];
                     sa += a.sum;
-                    sb += b.sum;
                     saa += a.squares;
-                    sbb += b.squares;
                     sab += a.rgb[0] * b.rgb[0];
                     sab += a.rgb[1] * b.rgb[1];
                     sab += a.rgb[2] * b.rgb[2];
-                }
-                if n < 150.0 {
-                    continue;
                 }
                 let va = saa - sa * sa / n;
                 let vb = sbb - sb * sb / n;
@@ -1037,6 +1072,27 @@ fn read_found(full: &Searchable, cache: &mut StatusCache, top: usize, label: Lab
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quickslot_moments_match_direct_mask_at_every_placement() {
+        let key = 14;
+        let mut table = vec![Moments::default(); key + 1];
+        for icon in &templates().icons {
+            for oy in 0..=43 - icon.h {
+                let end = icon.px.partition_point(|&(_, dy, _)| oy + dy < 26);
+                icon_moments(&icon.px[..end], oy, key, &mut table);
+                for ox in 0..=44 - icon.w {
+                    let mut direct = Moments::default();
+                    for &(dx, dy, pixel) in &icon.px {
+                        if oy + dy < 26 && (ox + dx >= key || oy + dy >= key) {
+                            direct.add(pixel);
+                        }
+                    }
+                    assert_eq!(table[key.saturating_sub(ox)], direct, "{} at {ox},{oy}", icon.item_id);
+                }
+            }
+        }
+    }
 
     #[test]
     fn templates_load() {

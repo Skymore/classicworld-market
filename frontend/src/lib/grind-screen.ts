@@ -418,7 +418,7 @@ export class ScreenCapture {
     if (this.stream !== stream || track?.readyState === "ended") {
       throw new DOMException("Screen sharing ended", "NotAllowedError");
     }
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-tray-v2", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-light-reader", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {

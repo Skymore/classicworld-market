@@ -119,7 +119,7 @@ fn bar_fold(s: &str) -> String {
 fn names() -> &'static Names {
     static N: OnceLock<Names> = OnceLock::new();
     N.get_or_init(|| {
-        let m = &templates::get().maps;
+        let m = templates::maps();
         let glyphs: HashMap<char, MapGlyph> = m.glyphs.iter().map(|g| (g.ch, g.clone())).collect();
         let mean_w = if m.glyphs.is_empty() {
             16.0
@@ -217,7 +217,7 @@ fn header_tpl(cache: &mut MapCache, s: f64) -> Prepared {
         .header
         .entry(s.to_bits())
         .or_insert_with(|| {
-            let t = &templates::get().maps.header;
+            let t = &templates::maps().header;
             let w = (js_round(t.w as f64 * s) as usize).max(6);
             let h = (js_round(t.h as f64 * s) as usize).max(4);
             prepare(&resample(&t.d, t.w, t.h, w, h), w, h)
@@ -739,7 +739,7 @@ fn read_bar(g: &Gray, rgba: &Rgba, k0: f64, cache: &mut MapCache) -> Option<MapR
 
 /// The bar's text on game pixels `l(x, y)` (`gw` x `gh`).
 fn bar_text(l: &dyn Fn(i64, i64) -> f64, gw: i64, gh: i64) -> Option<MapRead> {
-    let font = &templates::get().font;
+    let font = templates::font();
     let nm = names();
     let above = font.above as i64;
     let band = font.band() as i64;
@@ -794,7 +794,7 @@ fn bar_line(
     band: i64,
     nm: &Names,
 ) -> Option<MapRead> {
-    let font = &templates::get().font;
+    let font = templates::font();
     let top = base - above;
     let col = |x: i64| (top..top + band).any(|y| ink(x, y));
     let mut text = String::new();

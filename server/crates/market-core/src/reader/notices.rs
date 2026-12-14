@@ -35,11 +35,7 @@ const PLUS: [&str; 13] = [
 
 fn font() -> &'static Font {
     static F: OnceLock<Font> = OnceLock::new();
-    F.get_or_init(|| {
-        templates::get()
-            .font
-            .with_glyphs(&[("(", &OPEN), (")", &CLOSE), ("+", &PLUS)])
-    })
+    F.get_or_init(|| templates::font().with_glyphs(&[("(", &OPEN), (")", &CLOSE), ("+", &PLUS)]))
 }
 
 /// One message line as read (bottom first in `read_notices`).
@@ -1175,6 +1171,7 @@ pub struct Tray {
 }
 
 struct TrayLine {
+    scaled_brightness: u8,
     first: String,
     votes: Vec<String>,
     counted: bool,
@@ -1182,7 +1179,9 @@ struct TrayLine {
 
 // In a full-window share use independent axis ratios. The rounded status
 // scale alone can drift several screen pixels by the right edge.
-fn scaled_rows(frame: &Rgba, label: Label, strong: &mut [bool; 6], clipped: &mut bool) -> Option<Vec<String>> {
+fn scaled_rows(
+    frame: &Rgba, label: Label, strong: &mut [bool; 6], clipped: &mut bool, contrast: &mut [u8; 6],
+) -> Option<Vec<String>> {
     // Native 1366x768 HUD geometry. Only normalize a full canvas whose
     // detected EXP label agrees. Window borders/cropping use the general reader.
     const EXP_X: f64 = 722.0;
@@ -1254,6 +1253,7 @@ fn scaled_rows(frame: &Rgba, label: Label, strong: &mut [bool; 6], clipped: &mut
                 .map(|v| tidy(&v))
                 .unwrap_or_default()
         };
+        contrast[out.len()] = brightness;
         let text = read(brightness / 2);
         // A burst can evict a row between samples. Require a stable decode
         // across two binarizations before accepting it on its first frame.
@@ -1515,7 +1515,18 @@ fn best_shift(
     shifts
         .max_by_key(|&n| {
             let matches = lines.iter().zip(&rows[n..])
-                .map(|(line, text)| overlap(&line.first, text))
+                .enumerate()
+                .map(|(i, (line, text))| {
+                    // A scaled row can only fade. The same text brightening
+                    // beyond compression noise is evidence of a new arrival.
+                    let prior = line.scaled_brightness;
+                    if prior != 0 && line.first == *text && !text.is_empty()
+                        && contrast[n + i] > prior.saturating_add(prior / 8)
+                    {
+                        return -4;
+                    }
+                    overlap(&line.first, text)
+                })
                 .sum::<i32>();
             // A blank under a cover could align with either of two equal
             // rewards. Prefer the one with the same fade as the last row.
@@ -1547,7 +1558,7 @@ impl Tray {
         let mut clipped = false;
         let rows = if label.scale == 1.0 {
             bright_rows(frame, label, &mut clipped, &mut contrast, &mut strong)
-        } else if let Some(rows) = scaled_rows(frame, label, &mut strong, &mut clipped) {
+        } else if let Some(rows) = scaled_rows(frame, label, &mut strong, &mut clipped, &mut contrast) {
             rows
         } else {
             *self = Self::default();
@@ -1604,10 +1615,14 @@ impl Tray {
         let mut events = Vec::new();
         for (i, text) in rows.into_iter().enumerate() {
             let mut line = if i >= shift { old.next() } else { None }.unwrap_or_else(|| TrayLine {
+                scaled_brightness: 0,
                 first: text.clone(),
                 votes: vec![],
                 counted: initial || i >= shift,
             });
+            if label.scale != 1.0 {
+                line.scaled_brightness = contrast[i];
+            }
             // The first view may have been behind the pointer or a window.
             // Align subsequent frames against the confirmed spelling.
             if parse(&line.first).is_none() && !text.contains('?') && parse(&text).is_some() {
@@ -1719,6 +1734,7 @@ mod tests {
         let a = "You have gained mesos (+852)".to_string();
         let b = "You received EXP (+48)".to_string();
         let line = |text: &String| TrayLine {
+            scaled_brightness: 0,
             first: text.clone(),
             counted: true,
             votes: vec![],
@@ -1728,6 +1744,28 @@ mod tests {
         assert_eq!(best_shift(&[line(&b)], &rows, 0..=3, 0, &[]), 2);
         assert_eq!(best_shift(&[line(&a), line(&a), line(&b)], &rows, 0..=3, 0, &[]), 0);
         assert_eq!(best_shift(&[line(&a)], &[b], 0..=0, 0, &[]), 0);
+    }
+
+    #[test]
+    fn scaled_repeats_refresh_in_place_or_above_a_different_pickup() {
+        let line = |text: &str| TrayLine {
+            scaled_brightness: 170,
+            first: text.to_owned(),
+            counted: true,
+            votes: vec![],
+        };
+        let item = "Tree Branch x1 earned. (Etc)";
+        let exp = "You received EXP (+48)";
+        let party = "Bonus EXP for PARTY (+12)";
+        let one = vec![item.to_owned()];
+        // A little compression noise, or a move to a dimmer row, is not a new pickup.
+        for level in [160, 170, 178] {
+            assert_eq!(best_shift(&[line(item)], &one, 0..=1, 0, &[level]), 0);
+        }
+        assert_eq!(best_shift(&[line(item)], &one, 0..=1, 0, &[215]), 1);
+        let old = [line(item), line(party), line(exp)];
+        let rows = ["Milk Jug x1 earned. (Etc)".into(), party.into(), exp.into(), "Rib x1 earned. (Etc)".into()];
+        assert_eq!(best_shift(&old, &rows, 0..=4, 0, &[220, 206, 205, 202]), 4);
     }
 
     #[test]
@@ -1810,8 +1848,8 @@ mod tests {
     #[test]
     fn uncovered_rows_align_by_fade_when_old_amounts_are_equal() {
         let exp = "You received EXP (+100)".to_string();
-        let old = [TrayLine { first: String::new(), counted: false, votes: vec![] },
-                   TrayLine { first: exp.clone(), counted: true, votes: vec![] }];
+        let old = [TrayLine { scaled_brightness: 0, first: String::new(), counted: false, votes: vec![] },
+                   TrayLine { scaled_brightness: 0, first: exp.clone(), counted: true, votes: vec![] }];
         let rows = ["Tree Branch x1 earned. (Etc)".into(), "You have gained mesos (+150)".into(), exp.clone(), exp];
         assert_eq!(best_shift(&old, &rows, 0..=2, 247, &[246, 243, 197, 196]), 1);
     }

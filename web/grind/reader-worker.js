@@ -28,7 +28,7 @@ export function frameSampler(every) {
   };
 }
 
-const READER_VERSION = '20261214-tray-v2';
+const READER_VERSION = '20261214-light-reader';
 let wasm = null;
 
 async function initialize() {
@@ -102,16 +102,20 @@ async function record({ width, height, ts }, bytes, extra = false) {
 }
 
 let canvas = null;
-// On RGB screen captures the browser can copy packed pixels straight to
-// the reader. Keep canvas conversion for YUV, scaling, rotation and color
-// management. Lossless recordings always encode from the canvas they read.
-function packed(frame) {
+// Let the browser convert limited-range BT.709 video directly into the
+// WASM RGBA buffer. Keep canvas for transforms, recording, unsupported
+// color spaces and browsers without copyTo format conversion.
+const rgba = { format: 'RGBA', colorSpace: 'srgb' };
+function canCopy(frame) {
+  if (recording || typeof frame.copyTo !== 'function' || frame.flip || frame.rotation ||
+      frame.visibleRect?.width !== frame.displayWidth || frame.visibleRect.height !== frame.displayHeight) return false;
   const space = frame.colorSpace;
-  return !recording && typeof frame.copyTo === 'function' &&
-    (frame.format === 'RGBA' || frame.format === 'BGRA' || frame.format === 'RGBX' || frame.format === 'BGRX') &&
-    frame.visibleRect?.width === frame.displayWidth && frame.visibleRect.height === frame.displayHeight &&
-    !frame.rotation && !frame.flip && space?.matrix === 'rgb' && space.fullRange &&
-    space.primaries === 'bt709' && space.transfer === 'iec61966-2-1';
+  if (space?.primaries !== 'bt709') return false;
+  if (frame.format === 'NV12' || frame.format === 'I420') {
+    return space.matrix === 'bt709' && space.transfer === 'bt709' && space.fullRange === false;
+  }
+  return (frame.format === 'RGBA' || frame.format === 'BGRA' || frame.format === 'RGBX' || frame.format === 'BGRX') &&
+    space.matrix === 'rgb' && space.fullRange && space.transfer === 'iec61966-2-1';
 }
 
 let lastFrame = null;
@@ -123,7 +127,14 @@ async function direct(frame, m) {
   if (ptr % 4) return false;
   const dest = new Uint8Array(wasm.memory.buffer, ptr, size);
   try {
-    await frame.copyTo(dest);
+    if (frame.format === 'NV12' || frame.format === 'I420') {
+      // Older implementations may silently ignore the format option.
+      if (frame.allocationSize(rgba) !== size) return false;
+      const planes = await frame.copyTo(dest, rgba);
+      if (planes.length !== 1 || planes[0].offset !== 0 || planes[0].stride !== 4 * m.width) return false;
+    } else {
+      await frame.copyTo(dest);
+    }
   } catch {
     return false;
   }
@@ -169,7 +180,7 @@ async function pump(readable, every) {
     const m = { width, height, ts: t0 };
     try {
       let step;
-      if (packed(frame)) copying = direct(frame, m);
+      if (canCopy(frame)) copying = direct(frame, m);
       if (copying && await copying) {
         step = push(m);
       } else {

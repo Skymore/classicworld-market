@@ -444,13 +444,26 @@ fn parse_maps() -> MapsData {
     }
 }
 
+// The grind worker only needs map names and glyphs. Keeping these accessors
+// independent of get() lets the linker omit the shop atlas, catalogue,
+// window templates and their deserializers from the grind WASM module.
+pub(super) fn font() -> &'static Font {
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(parse_font)
+}
+
+pub(super) fn maps() -> &'static MapsData {
+    static MAPS: OnceLock<MapsData> = OnceLock::new();
+    MAPS.get_or_init(parse_maps)
+}
+
 /// Everything the reader reads with.
 pub struct Templates {
     pub atlas: Atlas,
-    pub font: Font,
+    pub font: &'static Font,
     pub windows: Windows,
     pub catalog: Vec<CatalogItem>,
-    pub maps: MapsData,
+    pub maps: &'static MapsData,
 }
 
 /// The embedded templates, parsed on first use.
@@ -458,10 +471,10 @@ pub fn get() -> &'static Templates {
     static T: OnceLock<Templates> = OnceLock::new();
     T.get_or_init(|| Templates {
         atlas: parse_atlas(),
-        font: parse_font(),
+        font: font(),
         windows: parse_windows(),
         catalog: parse_catalog(),
-        maps: parse_maps(),
+        maps: maps(),
     })
 }
 

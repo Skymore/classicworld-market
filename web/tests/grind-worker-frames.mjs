@@ -10,6 +10,7 @@ export async function testWorkerFrames(page) {
       'VideoFrame.prototype.copyTo = function (...args) {\n',
       '  postMessage({type:"copy", format:this.format});\n',
       '  if (this.timestamp === 600000) return Promise.reject(Error("unsupported"));\n',
+      '  if (this.timestamp === 1000000) return copy.call(this, args[0]);\n',
       '  return copy.apply(this, args);\n',
       '};\n',
       'await import(' + JSON.stringify(module) + ');',
@@ -32,7 +33,7 @@ export async function testWorkerFrames(page) {
     try {
       await receive('ready');
       worker.postMessage({ type: 'track', readable, every: 100 }, [readable]);
-      for (const [i, format] of ['RGBA', 'BGRA', 'RGBX', 'BGRX', 'BGRA', 'RGBA', 'BGRA'].entries()) {
+      for (const [i, format] of ['RGBA', 'BGRA', 'RGBX', 'BGRX', 'BGRA', 'RGBA', 'BGRA', 'NV12', 'I420', 'I420', 'NV12'].entries()) {
         const width = 320 + i * 4, height = 180 + i * 2;
         const pixels = new Uint8Array(width * height * 4);
         for (let k = 0; k < pixels.length; k += 4) {
@@ -41,7 +42,9 @@ export async function testWorkerFrames(page) {
           pixels[k + 2] = (k >>> 9) & 255;
           pixels[k + 3] = format.endsWith('X') ? 0 : 255;
         }
+        const yuv = format === 'NV12' || format === 'I420';
         const frame = new VideoFrame(pixels, {
+          ...(yuv ? { colorSpace: { matrix: 'bt709', transfer: 'bt709', primaries: 'bt709', fullRange: i === 10 } } : {}),
           format, codedWidth: width, codedHeight: height, timestamp: (i + 1) * 100000,
           ...(i === 4 ? { displayWidth: width * 2, displayHeight: height * 2 } : {}),
           ...(i === 6 ? { visibleRect: { x: 4, y: 4, width: width-8, height: height-8 } } : {}),
@@ -85,7 +88,7 @@ export async function testWorkerFrames(page) {
     assert.equal(test.mismatch, -1, JSON.stringify(test));
     assert.deepEqual(test.size, test.expected);
     assert.deepEqual(test.image, test.expected);
-    assert.equal(test.copied, i === 4 ? null : test.format, JSON.stringify(test));
+    assert.equal(test.copied, i === 4 || i === 10 ? null : test.format, JSON.stringify(test));
   }
-  console.log('PASS worker RGB/BGR, opaque padding, resize, fallback and crop');
+  console.log('PASS worker RGB/BGR, BT.709 NV12/I420, opaque padding, resize, fallback and crop');
 }
