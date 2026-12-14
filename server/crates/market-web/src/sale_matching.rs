@@ -58,16 +58,34 @@ fn cozy_candidates(
     }
 }
 
+const MATCH_LOCK: i32 = 82739123;
+
+/// Synchronous writers already hold the global write lock. Never wait for
+/// a background history scan while blocking every other market upload.
+pub(crate) async fn try_lock_items(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT FROM unnest($1::int[]) AS t(item)
+             WHERE NOT pg_try_advisory_xact_lock($2, item)
+         )",
+    )
+    .bind(items)
+    .bind(MATCH_LOCK)
+    .fetch_one(conn)
+    .await
+}
+
 pub async fn reconcile(conn: &mut PgConnection, items: &[i32]) -> sqlx::Result<()> {
     // The background stats worker runs outside the market write lock. A CLI
     // import can otherwise read the same old pairs and insert them twice.
     // Serialize only overlapping items, in a consistent order. Keep this a
     // separate statement so READ COMMITTED takes a fresh snapshot after waiting.
     sqlx::query(
-        "SELECT pg_advisory_xact_lock(82739123, item)
+        "SELECT pg_advisory_xact_lock($2, item)
          FROM (SELECT DISTINCT item FROM unnest($1::int[]) AS t(item) ORDER BY item) ordered",
     )
     .bind(items)
+    .bind(MATCH_LOCK)
     .execute(&mut *conn)
     .await?;
     let mut collector: Vec<CollectorSale> =

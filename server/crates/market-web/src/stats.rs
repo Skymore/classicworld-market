@@ -489,7 +489,11 @@ pub async fn recompute_items(
     if items.is_empty() {
         return Ok(());
     }
-    if DEFERRED.load(Ordering::Relaxed) {
+    if DEFERRED.load(Ordering::Relaxed)
+        || !crate::sale_matching::try_lock_items(conn, items).await?
+    {
+        // A synchronous importer can overlap a dirty pass on the same item.
+        // Re-marking changes xmin, so that pass cannot acknowledge this write.
         // Loading whole sale histories took most of every write's time under the
         // shared lock (2026-11-12: 78 % of upload, 85 % of roster time), and
         // busy items were recomputed on nearly every upload. Mark them instead.

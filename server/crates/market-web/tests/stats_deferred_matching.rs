@@ -97,4 +97,22 @@ async fn deferred_writes_leave_cross_source_matching_to_the_background_pass() {
     assert_eq!(pass.await.unwrap(), 1);
     assert_eq!(counts(&db).await, (2, 1, 1));
     assert_eq!(stats::recompute_dirty(&db.pool, now).await.unwrap(), 0);
+
+    // Reverse the order. A synchronous import behind a busy worker must
+    // commit a new dirty mark rather than wait while holding the write lock.
+    stats::defer_recompute(false);
+    let mut worker = db.pool.begin().await.unwrap();
+    market_web::sale_matching::reconcile(&mut worker, &[4010001])
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        external(&db, &[now - 300.], 302., "Other", 4010001, "overlap"),
+    )
+    .await
+    .unwrap();
+    worker.commit().await.unwrap();
+    assert_eq!(stats::recompute_dirty(&db.pool, now).await.unwrap(), 1);
+    assert_eq!(counts(&db).await, (3, 2, 1));
+    assert_eq!(stats::recompute_dirty(&db.pool, now).await.unwrap(), 0);
 }
