@@ -197,7 +197,7 @@ try {
   await widget.waitFor();
   assert.equal(await popup.title(), '一根蕉·蕉记');
   assert.equal(await widget.locator('.ov-title b').innerText(), '一根蕉·蕉记');
-  assert(await widget.locator('.ov-logo').evaluate(el => el.getBBox().width > 0 && el.getBoundingClientRect().width >= 12));
+  assert(await widget.locator('.ov-logo').evaluate(el => el.getBBox().width > 0 && el.getBoundingClientRect().width >= 12 && el.getBoundingClientRect().width < 32));
   const sound = widget.locator('[data-press="buff_sound"]');
   const original = await sound.getAttribute('aria-pressed');
   await sound.click();

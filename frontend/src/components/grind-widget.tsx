@@ -32,6 +32,17 @@ export async function openWidget(settings: GrindSettings): Promise<Window | null
   doc.title = OVERLAY_TITLE;
   for (const node of document.querySelectorAll<HTMLLinkElement | HTMLStyleElement>('link[rel="stylesheet"], style')) {
     if (node instanceof HTMLLinkElement) {
+      // about:blank windows can stall when loading the same stylesheets
+      // again. Reuse the already parsed, same-origin rules synchronously.
+      if (node.sheet && new URL(node.href).origin === location.origin) {
+        try {
+          const copy = doc.createElement("style");
+          copy.media = node.media;
+          copy.textContent = Array.from(node.sheet.cssRules, r => r.cssText).join("\n");
+          doc.head.append(copy);
+          continue;
+        } catch { /* redirected cross-origin sheet: load the link below */ }
+      }
       const link = doc.createElement("link");
       link.rel = "stylesheet";
       link.href = node.href;
