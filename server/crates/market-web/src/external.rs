@@ -540,12 +540,18 @@ pub async fn latest_quote_rows(
     db: &PgPool,
     cutoff: f64,
 ) -> sqlx::Result<Vec<serde_json::Map<String, Value>>> {
+    // Use the (item_id, seen_at) index to pick one row per item before
+    // joining variant stats and catalogue data. Keep the same tie breakers
+    // as the source snapshots, including the source key within one feed.
     let rows = sqlx::query(
-        "SELECT DISTINCT ON (q.item_id) q.*,v.stats,v.stats_hash,extract(epoch FROM q.seen_at)::float8 AS time,
-        i.name_zh,i.name_en,i.icon_url,i.subcategory,i.is_cash FROM external_market_listings q
-        JOIN items i ON i.id=q.item_id LEFT JOIN equipment_variants v ON v.id=q.variant_id
-        WHERE q.up AND q.seen_at>=to_timestamp($1)
-        ORDER BY q.item_id,q.seen_at DESC,q.source,q.source_key",
+        "SELECT q.*,v.stats,v.stats_hash,extract(epoch FROM q.seen_at)::float8 AS time,
+                i.name_zh,i.name_en,i.icon_url,i.subcategory,i.is_cash
+         FROM items i CROSS JOIN LATERAL (
+             SELECT * FROM external_market_listings
+             WHERE item_id=i.id AND up AND seen_at>=to_timestamp($1)
+             ORDER BY seen_at DESC,source,source_key LIMIT 1
+         ) q LEFT JOIN equipment_variants v ON v.id=q.variant_id
+         ORDER BY i.id",
     )
     .bind(cutoff)
     .fetch_all(db)

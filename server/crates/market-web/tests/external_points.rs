@@ -28,6 +28,18 @@ async fn cozy_replay_and_mesowatch_overlap_count_once() {
     cozy.listings[0].source_key = "cozy:123:quote-1".into();
     let first = external::import(&db.pool, &cozy, "cozy-first", now).await.unwrap();
     assert_eq!(first.sales_added, 1);
+    // Both feeds reported a listing at the same instant. Tie order is
+    // deterministic and a superseded row cannot hide a live one.
+    let quotes = external::latest_quote_rows(&db.pool, now - 60.).await.unwrap();
+    assert_eq!(quotes.len(), 1);
+    assert_eq!(quotes[0]["source"], "cozy");
+    assert!(external::latest_quote_rows(&db.pool, now).await.unwrap().is_empty());
+    sqlx::query("UPDATE external_market_listings SET up=false WHERE source='cozy'")
+        .execute(&db.pool).await.unwrap();
+    let quotes = external::latest_quote_rows(&db.pool, now - 60.).await.unwrap();
+    assert_eq!(quotes[0]["source"], "mesowatch");
+    sqlx::query("UPDATE external_market_listings SET up=true WHERE source='cozy'")
+        .execute(&db.pool).await.unwrap();
     let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM market_sales WHERE item_id=4010001")
         .fetch_one(&db.pool).await.unwrap();
     assert_eq!(visible, 1);

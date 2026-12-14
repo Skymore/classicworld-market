@@ -1,4 +1,4 @@
-"""Local screen debug UI. Serve only the debug page and the two reader assets."""
+"""Local screen debug UI. Serve only the debug page and its reader assets."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     '/': ('text/html; charset=utf-8', ROOT / 'tools/grind_debug.html'),
     '/reader-worker.js': ('text/javascript', ROOT / 'web/grind/reader-worker.js'),
+    '/frame-clock.js': ('text/javascript', ROOT / 'web/grind/frame-clock.js'),
     '/reader.wasm': ('application/wasm', ROOT / 'web/grind/reader.wasm'),
 }
 
@@ -13,7 +14,7 @@ FILES = {
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         resource = FILES.get(self.path.split('?')[0])
-        if not resource or self.headers.get('Host') != '127.0.0.1:39061':
+        if not resource or self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}':
             return self.send_error(404)
         mime, path = resource
         data = path.read_bytes()

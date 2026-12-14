@@ -1,7 +1,6 @@
 import {
   Component,
   Suspense,
-  lazy,
   startTransition,
   use,
   useEffect,
@@ -62,6 +61,16 @@ function priceTablePath(url: URL) {
 }
 // The router restores scroll itself (lib/page-memory), after data renders.
 setSiteLinks(SiteLink, readPeriod);
+// Read viewport geometry before React mutates the document. Waiting until
+// the first commit forces a synchronous layout of the entire page.
+function syncDevice() {
+  const width = innerWidth;
+  const device = width <= 640 ? "phone" : width >= 1101 ? "desktop" : "tablet";
+  const root = document.documentElement;
+  if (root.dataset.device !== device) root.dataset.device = device;
+}
+syncDevice();
+window.addEventListener("resize", syncDevice);
 watchViewportGap();
 if ("scrollRestoration" in history) history.scrollRestoration = "manual";
 const legacyPricePath = priceTablePath(new URL(location.href));
@@ -76,17 +85,24 @@ function page<T extends { default: ComponentType<any> }>(
   load: () => Promise<T>,
   ...styles: string[]
 ) {
-  return lazy(async () => {
-    const [module] = await Promise.all([
+  // Direct visits can finish loading while preferences are pending. A
+  // resolved module should render on the first pass, without a fallback.
+  let pending: Promise<T> | undefined;
+  let ready: T | undefined;
+  const preload = () =>
+    (pending ??= Promise.all([
       load(),
       ...[...SITE_STYLES, ...styles].map(ensureStyle),
-    ]);
-    return module;
-  });
+    ]).then(([module]) => (ready = module)));
+  function Page() {
+    const View: ComponentType<any> = (ready ?? use(preload())).default;
+    return <View />;
+  }
+  // Keep the original promise for the route error boundary.
+  Page.preload = () => void preload().catch(() => {});
+  return Page;
 }
-const loadWatch = () => import("./pages/watch");
-const loadAccount = () => import("./pages/account");
-const Watch = page(loadWatch);
+const Watch = page(() => import("./pages/watch"));
 const Alerts = page(() => import("./pages/alerts"));
 const Tools = page(() => import("./pages/tools"));
 const Hollow = page(() => import("./pages/hollow"));
@@ -112,7 +128,7 @@ function Catalogue() {
   return <Page />;
 }
 const Collect = page(() => import("./pages/collect"), "collect");
-const Account = page(loadAccount);
+const Account = page(() => import("./pages/account"));
 const Device = page(() => import("./pages/device"));
 const Contributors = page(() => import("./pages/contributors"));
 const Traffic = page(() => import("./pages/traffic"), "traffic");
@@ -267,13 +283,6 @@ function Application() {
     document.title = `${titles[page] || titles.home} · ${words("一根蕉", "One Banana")}`;
   });
   useEffect(() => {
-    const syncDevice = () => {
-      const width = innerWidth;
-      document.documentElement.dataset.device =
-        width <= 640 ? "phone" : width >= 1101 ? "desktop" : "tablet";
-    };
-    syncDevice();
-    window.addEventListener("resize", syncDevice);
     const click = (event: MouseEvent) => {
       const anchor = (event.target as Element).closest?.(
         "a[href]",
@@ -324,7 +333,6 @@ function Application() {
     };
     document.addEventListener("click", click);
     return () => {
-      window.removeEventListener("resize", syncDevice);
       document.removeEventListener("click", click);
     };
   }, [navigate]);
@@ -388,8 +396,8 @@ const catalogueLocation =
 const catalogueReady = catalogueLocation
   ? loadCatalogueModule().then((module) => module.preloadView(location.pathname))
   : undefined;
-if (/^\/watch(\/|$)/.test(location.pathname)) void loadWatch();
-if (/^\/account(\/|$)/.test(location.pathname)) void loadAccount();
+if (/^\/watch(\/|$)/.test(location.pathname)) Watch.preload();
+if (/^\/account(\/|$)/.test(location.pathname)) Account.preload();
 const snapshot = readCatalogSnapshot();
 if (snapshot)
   queryClient.setQueryData(catalogKey(snapshot.url), snapshot.data, {

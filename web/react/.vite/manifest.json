@@ -187,8 +187,8 @@
       "_shared-Duom6KIB.js"
     ]
   },
-  "_main-C9nYPcXQ.js": {
-    "file": "chunks/main-C9nYPcXQ.js",
+  "_main-BLMXmYOZ.js": {
+    "file": "chunks/main-BLMXmYOZ.js",
     "name": "main",
     "imports": [
       "_shared-Duom6KIB.js",
@@ -206,7 +206,6 @@
     "dynamicImports": [
       "src/pages/prices.tsx",
       "src/pages/watch.tsx",
-      "src/pages/account.tsx",
       "src/pages/alerts.tsx",
       "src/pages/tools.tsx",
       "src/pages/hollow.tsx",
@@ -219,6 +218,7 @@
       "src/pages/download.tsx",
       "src/pages/catalogue.tsx",
       "src/pages/collect.tsx",
+      "src/pages/account.tsx",
       "src/pages/device.tsx",
       "src/pages/contributors.tsx",
       "src/pages/traffic.tsx",
@@ -469,7 +469,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-C9nYPcXQ.js"
+      "_main-BLMXmYOZ.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -800,7 +800,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-C9nYPcXQ.js"
+      "_main-BLMXmYOZ.js"
     ]
   }
 }
