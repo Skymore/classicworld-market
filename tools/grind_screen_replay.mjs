@@ -1,4 +1,5 @@
 // Node 24+. Input: RGBA frames from grind_screen_parity.py, in capture order.
+import { createHash } from 'node:crypto';
 import { readFileSync, readSync } from 'node:fs';
 import { startRun, addReading, addEvents, addQuickslot, addMapTitle, summary } from '../frontend/src/lib/grind-screen.ts';
 
@@ -12,6 +13,19 @@ function fill(buf) {
   }
 }
 const header = Buffer.alloc(16);
+const profile = process.argv.includes('--profile');
+const digest = profile ? createHash('sha256') : null;
+const readings = profile ? createHash('sha256') : null;
+const times = [];
+let peakBytes = 0;
+function metrics() {
+  const first = times[0];
+  const sorted = times.slice(1).sort((a, b) => a - b);
+  const percentile = q => sorted[Math.ceil(sorted.length * q) - 1] ?? null;
+  return { frames: times.length, first, median: percentile(.5), p95: percentile(.95), p99: percentile(.99),
+    total: times.reduce((a,b) => a + b, 0), over100ms: times.filter(t => t > 100).length,
+    peakBytes, sha256: digest.digest('hex'), readingsSha256: readings.digest('hex') };
+}
 const trace = process.argv.includes("--trace") ? [] : null;
 let run, now, count = 0, readable = 0;
 while (true) {
@@ -23,8 +37,22 @@ while (true) {
   const size = width * height * 4;
   const ptr = wasm.frame_buffer(size);
   fill(Buffer.from(wasm.memory.buffer, ptr, size));
+  const before = profile ? performance.now() : 0;
   const len = wasm.push(width, height, now * 1000);
-  const step = JSON.parse(Buffer.from(wasm.memory.buffer, wasm.result(), len).toString());
+  const raw = Buffer.from(wasm.memory.buffer, wasm.result(), len);
+  if (profile) {
+    times.push(performance.now() - before);
+    peakBytes = Math.max(peakBytes, wasm.memory.buffer.byteLength);
+    digest.update(raw).update('\n');
+  }
+  const step = JSON.parse(raw.toString());
+  if (profile) {
+    // Changing the origin of an integral image can change the confidence
+    // of a match by roundoff. Retain positions, scale, time and every reading.
+    const label = step.status?.label;
+    const status = label ? { ...step.status, label: { ...label, score: undefined } } : step.status;
+    readings.update(JSON.stringify([now, { ...step, status }])).update('\n');
+  }
   if (trace && (step.events.length || step.blocked)) trace.push([now, step.events, !!step.blocked]);
   count++;
   if (step.status) readable++;
@@ -34,5 +62,5 @@ while (true) {
   addMapTitle(run, step.map_title);
 }
 const r = summary(run, now);
-console.log(JSON.stringify({ trace: trace ?? undefined, count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
+console.log(JSON.stringify({ profile: profile ? metrics() : undefined, trace: trace ?? undefined, count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
   loot: r.loot, used: r.consumables, vitals: r.vitals }));

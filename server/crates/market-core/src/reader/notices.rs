@@ -89,6 +89,7 @@ pub fn parse(text: &str) -> Option<Event> {
     })
 }
 
+#[cfg(test)]
 /// Bilinear sample of `g` at (x, y), clamped.
 fn sample(g: &Gray, x: f64, y: f64) -> f32 {
     let x = x.clamp(0.0, (g.w - 1) as f64);
@@ -177,33 +178,103 @@ fn box_pixels(frame: &Rgba, label: Label, shadowed: bool) -> Option<Gray> {
     // Game pixel (u, v) has its centre at screen ((u + 0.5) s - 0.5 + p) from the box's origin;
     // the label's place fixes p to within a screen px, so the phase is searched in that range.
     let (ox, oy) = (sx0 - bx0 as f64, sy0 - by0 as f64);
-    let grid = |px: f64, py: f64| -> Gray {
-        let mut d = Vec::with_capacity(w * h);
-        for v in 0..h {
-            for u in 0..w {
-                d.push(sample(&screen, ox + (u as f64 + 0.5) * s - 0.5 + px, oy + (v as f64 + 0.5) * s - 0.5 + py));
-            }
-        }
-        Gray::new(w, h, d)
+    Some(sharpest_grid(&screen, w, h, s, ox, oy))
+}
+
+// Five horizontal offsets crossed with five vertical ones. Resample each
+// horizontal phase once; all five vertical offsets share the result.
+// Preserve the scalar sampler's f32 operations and row-major tie order.
+fn sharpest_grid(screen: &Gray, w: usize, h: usize, s: f64, ox: f64, oy: f64) -> Gray {
+    const PHASES: [f64; 5] = [-0.5, -0.25, 0.0, 0.25, 0.5];
+    let axis = |n: usize, size: usize, origin: f64, offset: f64| {
+        (0..n).map(|i| {
+            let pos = (origin + (i as f64 + 0.5) * s - 0.5 + offset).clamp(0., (size - 1) as f64);
+            let left = pos as usize;
+            (left, (left + 1).min(size - 1), (pos - left as f64) as f32)
+        }).collect::<Vec<_>>()
     };
-    // Crisp: few pixels between text and background.
-    let blur = |g: &Gray| g.d.iter().filter(|&&v| v > 70.0 && v < 160.0).count();
-    let mut best: Option<(usize, Gray)> = None;
-    for py in [-0.5, -0.25, 0.0, 0.25, 0.5] {
-        for px in [-0.5, -0.25, 0.0, 0.25, 0.5] {
-            let g = grid(px, py);
-            let b = blur(&g);
-            if best.as_ref().is_none_or(|(bb, _)| b < *bb) {
-                best = Some((b, g));
+    let ys = PHASES.map(|dy| axis(h, screen.h, oy, dy));
+    let mut horizontal = Vec::with_capacity(w * screen.h);
+    let mut best = vec![0.; w * h];
+    let mut candidate = vec![0.; w * h];
+    let mut score = (usize::MAX, usize::MAX);
+    for (xi, dx) in PHASES.into_iter().enumerate() {
+        let xs = axis(w, screen.w, ox, dx);
+        horizontal.clear();
+        for row in screen.d.chunks_exact(screen.w) {
+            horizontal.extend(xs.iter().map(|&(a, b, t)| row[a] * (1. - t) + row[b] * t));
+        }
+        for (yi, coords) in ys.iter().enumerate() {
+            let order = yi * PHASES.len() + xi;
+            let mut blur = 0;
+            for (&(a, b, t), row) in coords.iter().zip(candidate.chunks_exact_mut(w)) {
+                let aa = &horizontal[a*w..(a+1)*w];
+                let bb = &horizontal[b*w..(b+1)*w];
+                for ((v, &u), &l) in row.iter_mut().zip(aa).zip(bb) {
+                    *v = u * (1. - t) + l * t;
+                    blur += usize::from(*v > 70. && *v < 160.);
+                }
+                if (blur, order) >= score {
+                    break;
+                }
+            }
+            if (blur, order) < score {
+                score = (blur, order);
+                std::mem::swap(&mut best, &mut candidate);
             }
         }
     }
-    best.map(|(_, g)| g)
+    Gray::new(w, h, best)
 }
 
 /// Most pixels a fuzzy read may get wrong, as a share of the glyph cells it covers.
 const FUZZY_MAX: f64 = 0.12;
 const GLYPH_COST: usize = 3;
+
+// One bit per row of the 1-bit game font. Both matching passes compare
+// the same columns many times, especially when two glyphs touch.
+struct GlyphMask {
+    text: &'static str,
+    ink: Vec<u32>,
+    shadow: Vec<u32>,
+    casts: usize,
+}
+
+fn glyph_masks() -> &'static [GlyphMask] {
+    static MASKS: OnceLock<Vec<GlyphMask>> = OnceLock::new();
+    MASKS.get_or_init(|| {
+        let f = font();
+        assert!(f.band() <= u32::BITS as usize);
+        f.glyphs.iter().map(|(text, rows)| {
+            assert_eq!(rows.len(), f.band());
+            let ink: Vec<u32> = (0..rows[0].len()).map(|x| {
+                rows.iter().enumerate().fold(0, |m, (r, row)| {
+                    m | (u32::from(row.as_bytes()[x] == b'#') << r)
+                })
+            }).collect();
+            let shadow: Vec<_> = ink.iter().enumerate().map(|(i, col)| {
+                col & !(ink.get(i + 1).copied().unwrap_or(0) >> 1)
+            }).collect();
+            let casts = shadow.iter().map(|m| m.count_ones() as usize).sum();
+            GlyphMask { text, ink, shadow, casts }
+        }).collect()
+    })
+}
+
+fn columns(x0: i64, x1: i64, top: i64, band: usize, pixel: &dyn Fn(i64, i64) -> bool) -> Vec<u32> {
+    (x0..x1).map(|x| {
+        (0..band).fold(0, |m, r| m | (u32::from(pixel(x, top + r as i64)) << r))
+    }).collect()
+}
+
+impl GlyphMask {
+    fn cost(&self, actual: &[u32]) -> usize {
+        self.ink.iter().zip(&self.shadow).zip(actual)
+            .map(|((&ink, &shadow), &seen)| {
+                ((seen & !ink) | (shadow & !seen)).count_ones() as usize
+            }).sum()
+    }
+}
 
 /// One line on baseline `base` from `x0` to `x1`, allowing a few wrong pixels: what a smoothed
 /// (stretched) picture gives back on game pixels. Glyph runs split at blank columns; each run is
@@ -211,12 +282,9 @@ const GLYPH_COST: usize = 3;
 fn fuzzy_line(f: &Font, ink: &dyn Fn(i64, i64) -> bool, x0: i64, x1: i64, base: i64) -> Option<String> {
     let top = base - f.above as i64;
     let band = f.band() as i64;
-    let col = |x: i64| (top..top + band).any(|y| ink(x, y));
-    let glyphs: Vec<(&str, Vec<Vec<bool>>)> = f
-        .glyphs
-        .iter()
-        .map(|(c, rows)| (c.as_str(), rows.iter().map(|r| r.chars().map(|ch| ch == '#').collect()).collect()))
-        .collect();
+    let pixels = columns(x0, x1, top, f.band(), ink);
+    let col = |x: i64| pixels[(x - x0) as usize] != 0;
+    let glyphs = glyph_masks();
     let (mut text, mut wrong, mut cells) = (String::new(), 0usize, 0usize);
     let mut x = x0;
     let mut last_end: Option<i64> = None;
@@ -230,32 +298,24 @@ fn fuzzy_line(f: &Font, ink: &dyn Fn(i64, i64) -> bool, x0: i64, x1: i64, base: 
             x += 1;
         }
         let run_w = (x - a) as usize;
-        let cell = |cx: i64, y: i64| ink(cx, y);
+        let cells_in_run = &pixels[(a - x0) as usize..(x - x0) as usize];
         // best[i]: (cost, glyph count, text) reading the run's first i columns.
         let mut best: Vec<Option<(usize, usize, String)>> = vec![None; run_w + 1];
         best[0] = Some((0, 0, String::new()));
         for i in 0..run_w {
             let Some((cost, n, so_far)) = best[i].clone() else { continue };
-            for (ch, rows) in &glyphs {
-                let gw = rows[0].len();
-                // A glyph's blank right column may be eaten by the next glyph: allow one less.
+            for glyph in glyphs {
+                let gw = glyph.ink.len();
                 for take in [gw, gw.saturating_sub(1)] {
                     if take == 0 || i + take > run_w {
                         continue;
                     }
-                    let mut miss = 0;
-                    for (ry, row) in rows.iter().enumerate() {
-                        for (rx, &on) in row.iter().enumerate().take(take) {
-                            if on != cell(a + (i + rx) as i64, top + ry as i64) {
-                                miss += 1;
-                            }
-                        }
-                    }
-                    // Each glyph costs a little: a run is read as few whole glyphs, not as many slivers.
-                    let next = (cost + miss + GLYPH_COST, n + 1, format!("{so_far}{ch}"));
+                    let miss: usize = glyph.ink.iter().zip(&cells_in_run[i..i + take])
+                        .map(|(a, b)| (a ^ b).count_ones() as usize).sum();
+                    let score = (cost + miss + GLYPH_COST, n + 1);
                     let slot = &mut best[i + take];
-                    if slot.as_ref().is_none_or(|b| (next.0, next.1) < (b.0, b.1)) {
-                        *slot = Some(next);
+                    if slot.as_ref().is_none_or(|b| score < (b.0, b.1)) {
+                        *slot = Some((score.0, score.1, format!("{so_far}{}", glyph.text)));
                     }
                 }
             }
@@ -602,33 +662,36 @@ fn layout<'a>(f: &'a Font, text: &str, end: i64) -> Option<Vec<(&'a [String], i6
     Some(out.into_iter().map(|(g, gx)| (g, gx + shift)).collect())
 }
 
-/// How far a glyph at column `x` is from the certain pixels: each certain pixel in its columns
-/// it does not draw, and each of its pixels that casts the shadow (nothing of its own to the
-/// lower right) and is not certain. With the number of casting pixels.
-fn glyph_cost(g: &[String], x: i64, top: i64, certain: &dyn Fn(i64, i64) -> bool) -> (usize, usize) {
-    let on = |c: i64, r: i64| r >= 0 && c >= 0 && (r as usize) < g.len() && (c as usize) < g[0].len() && g[r as usize].as_bytes()[c as usize] == b'#';
-    let (mut cost, mut casts) = (0, 0);
-    for r in 0..g.len() as i64 {
-        for c in 0..g[0].len() as i64 {
-            let sure = certain(x + c, top + r);
-            if on(c, r) {
-                if !on(c + 1, r + 1) {
-                    casts += 1;
-                    cost += usize::from(!sure);
-                }
-            } else if sure {
-                cost += 1;
-            }
-        }
-    }
-    (cost, casts)
-}
-
 const KNOWN: [&str; 3] = ["You have gained mesos", "You received EXP", "Bonus EXP for PARTY"];
 
-/// Cost of `glyphs` (from `layout`) against the certain pixels, and their casting pixels.
-fn cost_of(glyphs: &[(&[String], i64)], top: i64, certain: &dyn Fn(i64, i64) -> bool) -> (usize, usize) {
-    glyphs.iter().map(|(g, x)| glyph_cost(g, *x, top, certain)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+// Glyph positions are offsets from the right edge. The font, digits,
+// word shapes and 9 possible numeric suffixes never change between frames.
+type Shape = Vec<(&'static GlyphMask, i64)>;
+
+struct MessageShapes {
+    digits: Vec<(char, &'static GlyphMask)>,
+    words: Vec<Vec<Shape>>,
+    tails: Vec<Shape>,
+}
+
+fn message_shapes() -> &'static MessageShapes {
+    static SHAPES: OnceLock<MessageShapes> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        let masks = glyph_masks();
+        let shape = |word: &str| -> Shape {
+            layout(font(), word, 0).expect("known game font").into_iter().map(|(g, x)| {
+                let k = font().glyphs.iter().position(|(_, rows)| std::ptr::eq(rows.as_slice(), g)).unwrap();
+                (&masks[k], x)
+            }).collect()
+        };
+        MessageShapes {
+            digits: masks.iter().filter_map(|m| {
+                m.text.chars().next().filter(|c| c.is_ascii_digit() && m.text.len() == 1).map(|d| (d, m))
+            }).collect(),
+            words: KNOWN.iter().map(|prefix| prefix.split(' ').rev().map(shape).collect()).collect(),
+            tails: (1..=9).map(|n| shape(&format!("(+{})", "0".repeat(n)))).collect(),
+        }
+    })
 }
 
 /// A mesos or EXP line read as its known form: "(+", 1-9 digits and ")" from the right edge (a
@@ -638,22 +701,30 @@ fn cost_of(glyphs: &[(&[String], i64)], top: i64, certain: &dyn Fn(i64, i64) -> 
 /// freely but plenty to tell which of a few forms it is.
 fn known_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, base: i64) -> Option<String> {
     let top = base - f.above as i64;
-    let digits: Vec<(char, &[String])> =
-        f.glyphs.iter().filter_map(|(g, rows)| g.chars().next().filter(|c| c.is_ascii_digit() && g.len() == 1).map(|c| (c, rows.as_slice()))).collect();
-    let sure_in = |a: i64, b: i64| (a..b).map(|x| (top..top + f.band() as i64).filter(|&y| certain(x, y)).count()).sum::<usize>();
+    let shapes = message_shapes();
+    let pixels = columns(0, LINE_END + 1, top, f.band(), certain);
+    let sure_in = |a: i64, b: i64| (a..b).map(|x| pixels[x as usize].count_ones() as usize).sum::<usize>();
+    let cost_of = |glyphs: &[(&GlyphMask, i64)], end: i64| {
+        let mut cost = 0;
+        let mut casts = 0;
+        for &(g, x) in glyphs {
+            cost += g.cost(&pixels[(x + end) as usize..]);
+            casts += g.casts;
+        }
+        (cost, casts)
+    };
     let mut best: Option<(f64, String)> = None;
     let mut second = f64::MAX;
     for end in [LINE_END - 1, LINE_END] {
         for n in 1..=9usize {
             // "(+" digits ")"
-            let tail = layout(f, &format!("(+{})", "0".repeat(n)), end)?;
-            let (mut cost, mut casts) = cost_of(&[tail[0], tail[1], tail[n + 2]], top, certain);
+            let tail = &shapes.tails[n - 1];
+            let (mut cost, mut casts) = cost_of(&[tail[0], tail[1], tail[n + 2]], end);
             let mut number = String::new();
             let mut clear = true;
             for (_, x) in &tail[2..n + 2] {
-                let mut fits: Vec<(usize, usize, char)> = digits.iter().map(|(d, rows)| {
-                    let (c, k) = glyph_cost(rows, *x, top, certain);
-                    (c, k, *d)
+                let mut fits: Vec<(usize, usize, char)> = shapes.digits.iter().map(|(d, glyph)| {
+                    (glyph.cost(&pixels[(end + x) as usize..]), glyph.casts, *d)
                 }).collect();
                 fits.sort();
                 let (c, k, d) = fits[0];
@@ -665,26 +736,26 @@ fn known_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, base: i64) -> Option
             }
             // Blank columns inside the tail hold nothing sure.
             for w in tail.windows(2) {
-                cost += sure_in(w[0].1 + w[0].0[0].len() as i64, w[1].1);
+                cost += sure_in(end + w[0].1 + w[0].0.ink.len() as i64, end + w[1].1);
             }
-            for prefix in KNOWN {
+            for (prefix, words) in KNOWN.iter().zip(&shapes.words) {
                 let (mut pc, mut pk) = (cost, casts);
-                let mut right = tail[0].1; // first column of "("
+                let mut right = end + tail[0].1; // first column of "("
                 let mut prev = '(';
                 let mut ok = true;
-                for word in prefix.split(' ').rev() {
+                for (word, g) in prefix.split(' ').rev().zip(words) {
                     let last = word.chars().last().unwrap_or(' ');
                     let mut pick: Option<(usize, usize, i64)> = None;
                     for space in 4..=6 {
                         let end = right - space - bearings(last).1 - bearings(prev).0 - 1;
-                        let Some(g) = layout(f, word, end) else { ok = false; break };
-                        let (mut c, k) = cost_of(&g, top, certain);
+                        if end + g[0].1 < 0 { continue; }
+                        let (mut c, k) = cost_of(g, end);
                         for w in g.windows(2) {
-                            c += sure_in(w[0].1 + w[0].0[0].len() as i64, w[1].1);
+                            c += sure_in(end + w[0].1 + w[0].0.ink.len() as i64, end + w[1].1);
                         }
                         c += sure_in(end + 1, right);
                         if pick.is_none_or(|p| c < p.0) {
-                            pick = Some((c, k, g[0].1));
+                            pick = Some((c, k, end + g[0].1));
                         }
                     }
                     let Some((c, k, start)) = pick else { ok = false; break };
@@ -794,7 +865,8 @@ const WILD_GLYPH: usize = 3;
 /// The text and the first and last columns its glyphs cover.
 fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, a: i64, b: i64, top: i64, relaxed: bool) -> Option<(String, i64, i64)> {
     let n = (b - a) as usize;
-    let blank = |x: i64| (0..f.band() as i64).all(|r| !certain(x, top + r));
+    let seen = columns(a, b, top, f.band(), certain);
+    let possible = columns(a, b, top, f.band(), allowed);
     type Best = Option<(usize, String, Option<(i64, i64)>)>;
     let mut best: Vec<Best> = vec![None; n + 1];
     best[0] = Some((0, String::new(), None));
@@ -806,33 +878,32 @@ fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64
                 best[j] = Some((c, t, sp));
             }
         };
-        if blank(x) {
+        if seen[i] == 0 {
             offer(i + 1, cost + 1, text.clone(), span);
         }
-        for (ch, g) in &f.glyphs {
-            let gw = g[0].len();
+        for glyph in glyph_masks() {
+            let ch = glyph.text;
+            let gw = glyph.ink.len();
             if i + gw > n {
                 continue;
             }
+            let actual = &seen[i..i + gw];
             if relaxed {
-                let (err, casts) = glyph_cost(g, x, top, certain);
-                if err <= 3 && casts >= 6 && err * 4 <= casts {
+                let err = glyph.cost(actual);
+                if err <= 3 && glyph.casts >= 6 && err * 4 <= glyph.casts {
                     let sp = Some((span.map_or(x, |s| s.0), x + gw as i64));
                     offer(i + gw, err * 6 + WILD_GLYPH, format!("{text}{ch}"), sp);
                 }
             }
             let (mut sure, mut maybe, mut ok) = (0usize, 0usize, true);
-            'rows: for (r, row) in g.iter().enumerate() {
-                for (c, on) in row.bytes().enumerate() {
-                    let (px, py) = (x + c as i64, top + r as i64);
-                    let is_sure = certain(px, py);
-                    if on == b'#' {
-                        if is_sure { sure += 1 } else if allowed(px, py) { maybe += 1 } else { ok = false; break 'rows; }
-                    } else if is_sure {
-                        ok = false;
-                        break 'rows;
-                    }
+            for ((&on, &confirmed), &allowed) in glyph.ink.iter().zip(actual).zip(&possible[i..]) {
+                let missing = on & !confirmed;
+                if confirmed & !on != 0 || missing & !allowed != 0 {
+                    ok = false;
+                    break;
                 }
+                sure += confirmed.count_ones() as usize;
+                maybe += missing.count_ones() as usize;
             }
             if ok && sure >= maybe {
                 let sp = Some((span.map_or(x, |s| s.0), x + gw as i64));
@@ -1410,6 +1481,35 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_search_matches_scalar_sampling_including_ties_and_clipping() {
+        for s in [0.75, 1.25, 1.875, 2.0, 2.8] {
+            for contrast in [24, 256] {
+                let screen = Gray::new(51, 37, (0..51*37).map(|i| ((i*7817 + i/9) % contrast) as f32).collect());
+                let (w, h, ox, oy) = (27, 22, -1.25, 0.125);
+                let got = sharpest_grid(&screen, w, h, s, ox, oy);
+                let mut best = Vec::new();
+                let mut least = usize::MAX;
+                for dy in [-0.5, -0.25, 0., 0.25, 0.5] {
+                    for dx in [-0.5, -0.25, 0., 0.25, 0.5] {
+                        let mut values = Vec::new();
+                        for y in 0..h {
+                            for x in 0..w {
+                                values.push(sample(&screen, ox+(x as f64+0.5)*s-0.5+dx, oy+(y as f64+0.5)*s-0.5+dy));
+                            }
+                        }
+                        let blur = values.iter().filter(|&&v| v > 70. && v < 160.).count();
+                        if blur < least {
+                            least = blur;
+                            best = values;
+                        }
+                    }
+                }
+                assert_eq!(got.d, best);
+            }
+        }
+    }
 
     #[test]
     fn equal_amounts_are_distinct_rows() {

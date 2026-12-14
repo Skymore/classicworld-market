@@ -13,7 +13,7 @@ use super::map::MapCache;
 use super::map_title::{read_map_title, MapTitle};
 use super::buffs::{read_buffs, Buff, BuffTracker};
 use super::notices::{parse, read_notices, Event, NoticeTracker, Tray};
-use super::status::{identify_slot, read_quickslot, read_status, status_version, Miss, StatusCache, StatusRead};
+use super::status::{identify_cached, IconCache, read_quickslot, read_status, status_version, Miss, StatusCache, StatusRead};
 use super::Rgba;
 
 /// The quickslot is read this often.
@@ -35,6 +35,7 @@ pub struct GrindSession {
     /// Per slot: (item, when told), and the last count seen.
     items: [Option<(Option<u32>, f64)>; 8],
     counts: [Option<u32>; 8],
+    icons: [IconCache; 8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -104,7 +105,7 @@ impl GrindSession {
                     if count.is_none() {
                         self.items[i] = None;
                     } else if appeared || stale || self.items[i].is_none() {
-                        self.items[i] = Some((identify_slot(frame, label, i), ts_ms));
+                        self.items[i] = Some((identify_cached(frame, label, i, &mut self.icons[i]), ts_ms));
                     }
                     self.counts[i] = *count;
                     slots.push(Slot { count: *count, item_id: self.items[i].and_then(|(id, _)| id) });

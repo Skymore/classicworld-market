@@ -4,7 +4,7 @@ import { lang } from './i18n.js';
 const pick=(zh,en)=>lang==='en'?en:lang==='ko'?(globalThis.cwmKorean?.(zh,en)??en):zh;
 import {getJson} from './api.js?v=20261022-regressions-1';
 const HINT_KEY='market.period-hint.v1', MANUAL_KEY='market.period-manual.v1';
-let memoryHint=null;
+let memoryHint=null, pendingHint=null;
 function stored(key) {try{return localStorage.getItem(key);}catch{return null;}}
 function manualPeriod() {
   const params=new URLSearchParams(location.search), q=params.get('hours');
@@ -20,6 +20,12 @@ export function readPeriod() {return manualPeriod() || cachedHint()?.default_hou
 export async function resolvePeriod() {
   const manual=manualPeriod();if(manual)return manual;
   const cached=cachedHint();if(cached)return cached.default_hours;
+  // The preload and the mounted selector can overlap during first paint.
+  pendingHint ??= fetchHint().finally(()=>{pendingHint=null;});
+  const hint=await pendingHint;
+  return manualPeriod() || hint;
+}
+async function fetchHint() {
   const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),2000);
   try {
     const {data}=await getJson('/api/v1/market/period-default',{signal:controller.signal,maxAgeMs:60000});

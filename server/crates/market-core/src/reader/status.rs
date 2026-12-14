@@ -70,8 +70,24 @@ struct Icon {
     item_id: u32,
     w: usize,
     h: usize,
-    /// (offset, [r, g, b]) of the opaque pixels.
-    px: Vec<(usize, [f32; 3])>,
+    /// Opaque pixels in row-major order for clipping at the count.
+    px: Vec<(usize, usize, Colour)>,
+}
+
+// Each pixel participates in thousands of placements. Sum its three
+// channels and their squares once, outside the correlation loop.
+#[derive(Clone, Copy)]
+struct Colour {
+    rgb: [f64; 3],
+    sum: f64,
+    squares: f64,
+}
+
+impl Colour {
+    fn new(rgb: [f64; 3]) -> Self {
+        let [r, g, b] = rgb;
+        Self { rgb, sum: r + g + b, squares: r * r + g * g + b * b }
+    }
 }
 
 #[derive(Clone)]
@@ -136,7 +152,10 @@ fn templates() -> &'static Templates {
                     .chunks_exact(4)
                     .enumerate()
                     .filter(|(_, p)| p[3] >= 160)
-                    .map(|(i, p)| (i, [p[0] as f32, p[1] as f32, p[2] as f32]))
+                    .map(|(i, p)| {
+                        let rgb = Colour::new([p[0] as f64, p[1] as f64, p[2] as f64]);
+                        (i % v.w, i / v.w, rgb)
+                    })
                     .collect();
                 Some(Icon { item_id: k.parse().ok()?, w: v.w, h: v.h, px })
             })
@@ -303,6 +322,8 @@ pub enum Miss {
 #[derive(Default)]
 pub struct StatusCache {
     last: Option<Label>,
+    // Relative to EXP. The stored digit verifies the anchor. All digits are read anew.
+    level_anchor: Option<(i64, i64, f64, u8)>,
     /// Which part of the frame the next search looks at (see `strip_tops`).
     probe: usize,
     miss: Option<Miss>,
@@ -394,9 +415,12 @@ fn blank(frame: &Rgba) -> bool {
             let v = luma601(frame.data[i], frame.data[i + 1], frame.data[i + 2]);
             lo = lo.min(v);
             hi = hi.max(v);
+            if hi - lo >= 12.0 {
+                return false;
+            }
         }
     }
-    hi - lo < 12.0
+    true
 }
 
 /// The "EXP." label at full size near (x, y) for scales around `s`.
@@ -425,11 +449,38 @@ fn refine(g: &Searchable, cache: &mut StatusCache, x: f64, y: f64, s: f64, reach
     best.filter(|b| b.score >= LABEL_MIN)
 }
 
+/// The bottom HUD is centred horizontally. Its EXP label starts 39 game
+/// pixels right of centre, about 32 above the bottom. Try native pixels and
+/// a fitted 768-high viewport. A title bar, letterboxing, or a desktop share
+/// can invalidate both guesses. Require an independent HP anchor and a
+/// readable percentage before bypassing the general multiscale search.
+fn centred_hud(full: &Searchable, cache: &mut StatusCache, height: usize) -> Option<Label> {
+    let fit = (height as f64 / 768.0 * 100.0).round() / 100.0;
+    for scale in [1.0, fit] {
+        if !(SCALE_MIN..=SCALE_MAX).contains(&scale) {
+            continue;
+        }
+        let x = full.w as f64 * 0.5 + 39.0 * scale;
+        let y = full.h as f64 - 32.0 * scale;
+        if let Some(label) = refine(full, cache, x, y, scale, 5.0) {
+            if let Some(exact) = exact_scale(full, cache, label) {
+                let checked = Label { scale: exact, ..label };
+                if read_text(full, cache, checked).is_some() {
+                    return Some(label);
+                }
+            }
+        }
+        if fit == 1.0 {
+            break;
+        }
+    }
+    None
+}
+
 /// The label anywhere in the band: each scale on the band shrunk to 1x, then the best few
 /// at full size.
-fn search(g: &Gray, cache: &mut StatusCache) -> Option<Label> {
+fn search(g: &Gray, full: &Searchable, cache: &mut StatusCache) -> Option<Label> {
     let t = templates();
-    let full = Searchable::of(g);
     let mut coarse: Vec<(f64, f64, usize, usize)> = Vec::new();
     let mut s = SCALE_MIN;
     while s <= SCALE_MAX + 1e-9 {
@@ -448,7 +499,7 @@ fn search(g: &Gray, cache: &mut StatusCache) -> Option<Label> {
     coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut found: Option<Label> = None;
     for &(_, s, x, y) in coarse.iter().take(4) {
-        if let Some(l) = refine(&full, cache, x as f64 * s, y as f64 * s, s, 1.5 * s + 1.0) {
+        if let Some(l) = refine(full, cache, x as f64 * s, y as f64 * s, s, 1.5 * s + 1.0) {
             if found.is_none_or(|f| l.score > f.score) {
                 found = Some(l);
             }
@@ -703,6 +754,16 @@ pub fn read_quickslot(frame: &Rgba, label: Label) -> Option<Quickslot> {
 /// best over the slot put back to 1x, leaving out its count (from 22 game px down) and key letter
 /// (top left 10 x 10). None unless one fits well and clearly better than any other.
 pub fn identify_slot(frame: &Rgba, label: Label, slot: usize) -> Option<u32> {
+    identify_cached(frame, label, slot, &mut IconCache::default())
+}
+
+#[derive(Default)]
+pub(super) struct IconCache {
+    pixels: Vec<[f32; 3]>,
+    item: Option<u32>,
+}
+
+pub(super) fn identify_cached(frame: &Rgba, label: Label, slot: usize, cache: &mut IconCache) -> Option<u32> {
     let s = label.scale;
     const PAD: f64 = 4.0;
     let (bw, bh) = (QS_W / 4.0, QS_H / 2.0);
@@ -722,7 +783,28 @@ pub fn identify_slot(frame: &Rgba, label: Label, slot: usize) -> Option<u32> {
     };
     let rgb = [channel(0), channel(1), channel(2)];
     let p = PAD as usize;
-    let usable = |x: usize, y: usize| y < p + 22 && !(x < p + 10 && y < p + 10);
+    // Match the classifier's exact input, including at non-native scales.
+    // A changed count or key alone does not invalidate the icon.
+    let mut pixels = Vec::with_capacity(nw * (p + 22));
+    for y in 0..p + 22 {
+        for x in 0..nw {
+            let i = y * nw + x;
+            pixels.push(if y < p + 10 && x < p + 10 {
+                [0.0; 3]
+            } else {
+                [rgb[0][i], rgb[1][i], rgb[2][i]]
+            });
+        }
+    }
+    if cache.pixels != pixels {
+        cache.item = classify_icon(&pixels, nw, nh, p);
+        cache.pixels = pixels;
+    }
+    cache.item
+}
+
+fn classify_icon(pixels: &[[f32; 3]], nw: usize, nh: usize, p: usize) -> Option<u32> {
+    let image: Vec<_> = pixels.iter().map(|c| Colour::new(c.map(f64::from))).collect();
     let mut fits: Vec<(f64, u32)> = Vec::new();
     for icon in &templates().icons {
         if icon.w > nw || icon.h > nh {
@@ -732,21 +814,23 @@ pub fn identify_slot(frame: &Rgba, label: Label, slot: usize) -> Option<u32> {
         for oy in 0..=(nh - icon.h) {
             for ox in 0..=(nw - icon.w) {
                 let (mut n, mut sa, mut sb, mut saa, mut sbb, mut sab) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-                for &(i, c) in &icon.px {
-                    let (x, y) = (ox + i % icon.w, oy + i / icon.w);
-                    if !usable(x, y) {
+                for (dx, dy, b) in &icon.px {
+                    let (x, y) = (ox + dx, oy + dy);
+                    if y >= p + 22 {
+                        break;
+                    }
+                    if x < p + 10 && y < p + 10 {
                         continue;
                     }
-                    for k in 0..3 {
-                        let a = rgb[k][y * nw + x] as f64;
-                        let b = c[k] as f64;
-                        n += 1.0;
-                        sa += a;
-                        sb += b;
-                        saa += a * a;
-                        sbb += b * b;
-                        sab += a * b;
-                    }
+                    let a = &image[y * nw + x];
+                    n += 3.0;
+                    sa += a.sum;
+                    sb += b.sum;
+                    saa += a.squares;
+                    sbb += b.squares;
+                    sab += a.rgb[0] * b.rgb[0];
+                    sab += a.rgb[1] * b.rgb[1];
+                    sab += a.rgb[2] * b.rgb[2];
                 }
                 if n < 150.0 {
                     continue;
@@ -773,6 +857,7 @@ const ICON_MARGIN: f64 = 0.05;
 /// The level boxes left of the label, on the same bar.
 fn read_level(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<u16> {
     let s = label.scale;
+    let previous = cache.level_anchor.take();
     let set = cache.set(s);
     let x0 = label.x as f64 - 620.0 * s;
     let x1 = label.x as f64 - 60.0 * s;
@@ -796,29 +881,44 @@ fn read_level(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<u
         }
         best.map(|(d, v, x, y)| (d, v, x, y, second))
     };
-    // Any box first (on the whole stretch every 2 px, then exactly around it).
-    let mut any: Option<(u8, f64, usize, usize)> = None;
-    for (d, t) in &set.level {
-        if let Some(hit) = g.best_stepped(t, x0 as i64, x1 as i64, y0 as i64, y1 as i64, 2) {
-            if any.is_none_or(|a| hit.v > a.1) {
-                any = Some((*d, hit.v, hit.x, hit.y));
+    // Once found, check the anchor again with every digit template. A
+    // weak match, a resize or an obscured digit requires a full search.
+    let nearby = previous.and_then(|(dx, dy, scale, digit)| {
+        if (s - scale).abs() > 0.01 {
+            return None;
+        }
+        let x = (label.x as i64 + dx) as f64;
+        let y = (label.y as i64 + dy) as f64;
+        let hit = fit(x - 1.0, x + 1.0, y - 1.0, y + 1.0)?;
+        (hit.0 == digit && hit.1 >= BOX_MIN && hit.1 - hit.4 >= 0.02).then_some(hit)
+    });
+    let (d, v, ax, ay, second) = if let Some(hit) = nearby {
+        hit
+    } else {
+        // Any box first (on the whole stretch every 2 px, then exactly around it).
+        let mut any: Option<(u8, f64, usize, usize)> = None;
+        for (d, t) in &set.level {
+            if let Some(hit) = g.best_stepped(t, x0 as i64, x1 as i64, y0 as i64, y1 as i64, 2) {
+                if any.is_none_or(|a| hit.v > a.1) {
+                    any = Some((*d, hit.v, hit.x, hit.y));
+                }
             }
         }
-    }
-    // A pair of identical thin digits (77) can both fall between the
-    // 2px probes. Search the standard level box at full resolution too.
-    let lx = label.x as f64 - 393.0 * s;
-    let ly = label.y as f64 + 8.0 * s;
-    if let Some((d, v, x, y, _)) = fit(lx - 20.0 * s, lx + 28.0 * s, ly - 5.0 * s, ly + 5.0 * s) {
-        if any.is_none_or(|a| v > a.1) {
-            any = Some((d, v, x, y));
+        // A pair of identical thin digits (77) can both fall between the
+        // 2px probes. Search the standard level box at full resolution too.
+        let lx = label.x as f64 - 393.0 * s;
+        let ly = label.y as f64 + 8.0 * s;
+        if let Some((d, v, x, y, _)) = fit(lx - 20.0 * s, lx + 28.0 * s, ly - 5.0 * s, ly + 5.0 * s) {
+            if any.is_none_or(|a| v > a.1) {
+                any = Some((d, v, x, y));
+            }
         }
-    }
-    let (_, v, ax, ay) = any?;
-    if v < BOX_MIN {
-        return None;
-    }
-    let (d, v, ax, ay, second) = fit(ax as f64 - 1.0, ax as f64 + 1.0, ay as f64 - 1.0, ay as f64 + 1.0)?;
+        let (_, v, ax, ay) = any?;
+        if v < BOX_MIN {
+            return None;
+        }
+        fit(ax as f64 - 1.0, ax as f64 + 1.0, ay as f64 - 1.0, ay as f64 + 1.0)?
+    };
     if v < BOX_MIN || v - second < 0.02 {
         return None;
     }
@@ -845,7 +945,9 @@ fn read_level(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<u
     }
     digits.sort_by_key(|(x, _)| *x);
     let level = digits.iter().fold(0u16, |n, (_, d)| n * 10 + *d as u16);
-    (1..=250).contains(&level).then_some(level)
+    let level = (1..=250).contains(&level).then_some(level)?;
+    cache.level_anchor = Some((ax as i64 - label.x as i64, ay as i64 - label.y as i64, s, d));
+    Some(level)
 }
 
 /// The status bar in a frame, if read. `cache` keeps the label's place, so later frames
@@ -863,37 +965,49 @@ pub fn read_status(frame: &Rgba, cache: &mut StatusCache) -> Option<StatusRead> 
         Some(l) => (l.y + 80).saturating_sub(bh).min(h - bh),
         None => h - bh,
     };
-    let mut found = None;
-    if let Some(l) = cache.last {
-        let g = rows(frame, home, bh);
+    if let Some(l) = cache.last.filter(|l| l.y < h && l.x < frame.width) {
+        // A tracked frame only needs the gauge row and the level search
+        // (14 px above, 16 below plus the glyph height). Include the local
+        // position and scale refinement margins. Keep full-frame coordinates
+        // for the other readers and fall back to the original band on a miss.
+        let scale = l.scale + 0.15;
+        let top = home.max(l.y.saturating_sub((20.0 * scale).ceil() as usize + 4));
+        let end = (home + bh).min(l.y + (36.0 * scale).ceil() as usize + 5);
+        let g = rows(frame, top, end - top);
         let full = Searchable::of(&g);
-        if let Some(label) = refine(&full, cache, l.x as f64, (l.y - home) as f64, l.scale, 3.0) {
-            found = Some((g, home, label));
+        if let Some(label) = refine(&full, cache, l.x as f64, (l.y - top) as f64, l.scale, 3.0) {
+            return read_found(&full, cache, top, label);
         }
     }
-    if found.is_none() {
-        let tops = strip_tops(h, bh, home);
-        let top = tops[cache.probe % tops.len()];
-        cache.probe += 1;
-        let g = rows(frame, top, bh);
-        if let Some(label) = search(&g, cache) {
-            found = Some((g, top, label));
-        }
-    }
-    let Some((g, top, label)) = found else {
+    let tops = strip_tops(h, bh, home);
+    let top = tops[cache.probe % tops.len()];
+    cache.probe += 1;
+    let g = rows(frame, top, bh);
+    let full = Searchable::of(&g);
+    let guess = if top + bh == h {
+        centred_hud(&full, cache, h)
+    } else {
+        None
+    };
+    let Some(label) = guess.or_else(|| search(&g, &full, cache)) else {
         cache.miss = Some(Miss::Label);
         return None;
     };
-    let full = Searchable::of(&g);
+    read_found(&full, cache, top, label)
+}
+
+// Reuse the integral images used for localization instead of building them
+// a second time for the level, HP, MP and EXP fields.
+fn read_found(full: &Searchable, cache: &mut StatusCache, top: usize, label: Label) -> Option<StatusRead> {
     let label = Label {
-        scale: exact_scale(&full, cache, label).unwrap_or(label.scale),
+        scale: exact_scale(full, cache, label).unwrap_or(label.scale),
         ..label
     };
     cache.last = Some(Label {
         y: label.y + top,
         ..label
     });
-    let Some((text, exp_percent)) = read_text(&full, cache, label) else {
+    let Some((text, exp_percent)) = read_text(full, cache, label) else {
         cache.miss = Some(Miss::Text);
         cache.text_misses += 1;
         if cache.text_misses > TEXT_MISSES {
@@ -904,9 +1018,9 @@ pub fn read_status(frame: &Rgba, cache: &mut StatusCache) -> Option<StatusRead> 
     };
     cache.probe = 0;
     cache.text_misses = 0;
-    let level = read_level(&full, cache, label);
-    let hp = read_pair(&full, cache, label, true);
-    let mp = read_pair(&full, cache, label, false);
+    let level = read_level(full, cache, label);
+    let hp = read_pair(full, cache, label, true);
+    let mp = read_pair(full, cache, label, false);
     Some(StatusRead {
         level,
         exp_percent,

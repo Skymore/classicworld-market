@@ -73,10 +73,10 @@ def frames(case, root):
         raise ValueError(mode)
 
 
-def decode(case, root):
+def decode(case, root, profile=False):
     script = Path(__file__).with_name('grind_screen_replay.mjs')
     with tempfile.TemporaryFile() as result, subprocess.Popen(
-            ['node', script, '--trace'], stdin=subprocess.PIPE, stdout=result) as proc:
+            ['node', script, '--trace'] + (['--profile'] if profile else []), stdin=subprocess.PIPE, stdout=result) as proc:
         last = None
         with proc.stdin:
             for stamp, im in frames(case, root):
@@ -158,7 +158,7 @@ def score(case, data, catalogue):
         extra.extend([t, *key] for t in q)
     blocked = sum(1 for _, _, flag in data['trace'] if flag)
     return dict(counts=dict(counts), misses=misses, extra=extra, resolved=resolved,
-                blocked_frames=blocked, summary={k:v for k,v in data.items() if k != 'trace'})
+                blocked_frames=blocked, summary={k:v for k,v in data.items() if k not in ('trace', 'profile')})
 
 
 def passed(case, report, strict=False):
@@ -180,6 +180,7 @@ def main():
     parser.add_argument('suite', type=Path)
     parser.add_argument('--case', action='append')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--profile', action='store_true', help='Report per-frame WASM time, memory and output digest')
     parser.add_argument('--strict', action='store_true', help='Require 99.9%% including occluded events')
     args = parser.parse_args()
     cv2.setNumThreads(1)
@@ -193,7 +194,11 @@ def main():
     for case in cases:
         if args.case and case['name'] not in args.case:
             continue
-        result = score(case, decode(case, root), catalogue)
+        decoded = decode(case, root, args.profile)
+        result = score(case, decoded, catalogue)
+        if args.profile:
+            result['profile'] = decoded['profile']
+            print(case['name'], result['profile'], flush=True)
         success = passed(case, result, args.strict)
         ok &= success
         print(case['name'], 'PASS' if success else 'FAIL', result['counts'], flush=True)

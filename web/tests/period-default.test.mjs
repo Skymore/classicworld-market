@@ -41,3 +41,20 @@ test('blocked browser storage still allows an in-memory automatic decision',asyn
 test('decision request failure falls back to 72h without blocking the page',async t=>{
   const p=await setup(t,{failure:true});assert.equal(await p.resolvePeriod(),'72');
 });
+test('preload and selector share a request and respect a manual change during loading',async t=>{
+  const p=await setup(t);
+  const preload=p.resolvePeriod(), selector=p.resolvePeriod();
+  assert.equal(p.calls(),1);
+  p.savePeriod('72');
+  assert.deepEqual(await Promise.all([preload,selector]),['72','72']);
+  p.savePeriod('auto');
+  assert.equal(await p.resolvePeriod(),'all');
+  assert.equal(p.calls(),1);
+});
+test('concurrent failures do not pin the fallback for subsequent attempts',async t=>{
+  const p=await setup(t,{failure:true});
+  assert.deepEqual(await Promise.all([p.resolvePeriod(),p.resolvePeriod()]),['72','72']);
+  assert.equal(p.calls(),1);
+  assert.equal(await p.resolvePeriod(),'72');
+  assert.equal(p.calls(),2);
+});

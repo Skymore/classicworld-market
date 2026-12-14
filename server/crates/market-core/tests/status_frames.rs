@@ -166,6 +166,22 @@ fn drawn_at_many_scales() {
 }
 
 #[test]
+fn tracked_level_is_read_again_after_level_up_resize_and_blank() {
+    let mut cache = StatusCache::default();
+    for (level, scale) in [("77", 1.), ("78", 1.), ("99", 1.5), ("100", 1.5), ("101", 1.), ("8", 1.)] {
+        let (g, w, h) = native_bar(level, "[0.15%]");
+        let frame = scale_frame(&g, w, h, scale);
+        let reading = (0..12).find_map(|_| read_status(&frame.view(), &mut cache)).unwrap();
+        assert_eq!(reading.level, level.parse().ok());
+        assert_eq!(read_status(&frame.view(), &mut cache).unwrap().level, reading.level);
+        if level == "100" {
+            let blank = rgba(&[0; 32 * 32], 32, 32);
+            assert!(read_status(&blank.view(), &mut cache).is_none());
+        }
+    }
+}
+
+#[test]
 fn numeric_counter_before_exp_percentage() {
     for (text, pct) in [("12345[8.02%]", 8.02), ("968471[37.92%]", 37.92), ("12345678[91.56%]", 91.56)] {
         let (g, w, h) = native_bar("74", text);
