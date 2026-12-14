@@ -35,6 +35,21 @@ async fn account_totals_deduplicate_on_write_and_do_not_read_device_history() {
         .await
         .unwrap();
     let cookie = [("cookie", format!("cwm_account={}", credentials.token))];
+    let mut totals = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK contribution_account_shops IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *totals)
+        .await
+        .unwrap();
+    let identity = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        request(&state, "GET", "/api/v1/account?stats=0", Value::Null, &cookie),
+    ).await.expect("reading the session must not wait for totals");
+    assert_eq!(identity.0, StatusCode::OK);
+    assert_eq!(identity.2["public_id"], "rollup-owner");
+    assert_eq!(identity.2["signed_in"], true);
+    assert!(identity.2["csrf"].is_string());
+    assert!(identity.2["stats"].is_null());
+    totals.rollback().await.unwrap();
     let mut history = db.pool.begin().await.unwrap();
     sqlx::query("LOCK contribution_states IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *history)

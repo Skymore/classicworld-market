@@ -217,7 +217,7 @@ export function useAccount() {
         const initial = await initialAccount;
         if (initial && Date.now() - initialAccountAt < 30_000) return initial;
       }
-      const response = await fetch("/api/v1/account", {
+      const response = await fetch("/api/v1/account?stats=0", {
         credentials: "same-origin",
         cache: "no-store",
         signal,

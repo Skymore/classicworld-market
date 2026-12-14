@@ -7,7 +7,7 @@
 //      {type: "snapshot"}  (the last frame read, as PNG: only when the player presses 上传画面)
 // Out: {type: "ready"} | {type: "step", step, ms, size, buffer} | {type: "error", message, buffer?}
 //      | {type: "snapshot", blob}
-const READER_VERSION = '20261214-reader-fade';
+const READER_VERSION = '20261214-frame-clock';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))
@@ -79,16 +79,15 @@ async function record({ width, height, ts }, bytes, extra = false) {
 let canvas = null;
 /** Reads the track's frames as they come; one every `every` ms goes to the reader. */
 async function pump(readable, every) {
-  await ready;
+  const [{ frameSampler }] = await Promise.all([import('./frame-clock.js?v=20261214'), ready]);
+  const sample = frameSampler(every);
   const reader = readable.getReader();
-  let next = 0;
   for (;;) {
     const { value: frame, done } = await reader.read();
     if (done) break;
     const ts = frame.timestamp / 1000;
-    const extra = ts < next;
+    const extra = !sample(ts);
     if ((extra && !recording) || !wasm) { frame.close(); continue; }
-    if (!extra) next = ts + every;
     const width = frame.displayWidth, height = frame.displayHeight;
     if (!canvas || canvas.width !== width || canvas.height !== height) canvas = new OffscreenCanvas(width, height);
     const g = canvas.getContext('2d', { willReadFrequently: true });

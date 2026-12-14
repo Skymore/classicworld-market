@@ -1,7 +1,8 @@
 // Node 24+. Input: RGBA frames from grind_screen_parity.py, in capture order.
 import { createHash } from 'node:crypto';
 import { readFileSync, readSync } from 'node:fs';
-import { startRun, addReading, addEvents, addQuickslot, addMapTitle, summary } from '../frontend/src/lib/grind-screen.ts';
+import { frameSampler } from '../web/grind/frame-clock.js';
+import { FRAME_MS, startRun, addReading, addEvents, addQuickslot, addMapTitle, summary } from '../frontend/src/lib/grind-screen.ts';
 
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL('../web/grind/reader.wasm', import.meta.url)))).exports;
 function fill(buf) {
@@ -13,6 +14,8 @@ function fill(buf) {
   }
 }
 const header = Buffer.alloc(16);
+const sample = process.argv.includes('--simulate-live') ? frameSampler(FRAME_MS) : null;
+let inputFrames = 0, longGaps = 0, previous;
 const profile = process.argv.includes('--profile');
 const digest = profile ? createHash('sha256') : null;
 const readings = profile ? createHash('sha256') : null;
@@ -37,6 +40,13 @@ while (true) {
   const size = width * height * 4;
   const ptr = wasm.frame_buffer(size);
   fill(Buffer.from(wasm.memory.buffer, ptr, size));
+  if (sample) {
+    inputFrames++;
+    const ms = now * 1000;
+    if (!sample(ms)) continue;
+    if (previous != null && ms - previous > 1.5 * FRAME_MS) longGaps++;
+    previous = ms;
+  }
   const before = profile ? performance.now() : 0;
   const len = wasm.push(width, height, now * 1000);
   const raw = Buffer.from(wasm.memory.buffer, wasm.result(), len);
@@ -62,5 +72,7 @@ while (true) {
   addMapTitle(run, step.map_title);
 }
 const r = summary(run, now);
-console.log(JSON.stringify({ profile: profile ? metrics() : undefined, trace: trace ?? undefined, count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
+const cadence = sample ? { inputFrames, sampled: count, longGaps, everyMs: FRAME_MS } : undefined;
+if (sample) console.error('Cadence', cadence);
+console.log(JSON.stringify({ cadence, profile: profile ? metrics() : undefined, trace: trace ?? undefined, count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
   loot: r.loot, used: r.consumables, vitals: r.vitals }));

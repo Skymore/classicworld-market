@@ -24,7 +24,7 @@ export function renderSiteNavigation(root, active) {
     prefs.append(link);
   }
   accountLabels();
-  if(!accountRequest)accountRequest=fetch('/api/v1/account',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(data=>{if(data)accountState=data;accountLabels();}).catch(()=>{});
+  if(!accountRequest)accountRequest=fetch('/api/v1/account?stats=0',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(data=>{if(data)accountState=data;accountLabels();}).catch(()=>{});
   const path=location.pathname;
   if(active==='alerts')active='tools';
   active=active || (path.startsWith('/agent')?'agent':path.startsWith('/selling')?'selling':path.startsWith('/watch')?'watch':['/tools','/alerts','/collect','/web/download.html'].some(prefix=>path===prefix||path.startsWith(prefix+'/'))?'tools':path==='/'||path.startsWith('/prices')||path.startsWith('/sales')?'home':'dex');

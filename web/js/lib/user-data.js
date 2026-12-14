@@ -177,7 +177,7 @@ export async function refreshIdentity(){
  if(identityBusy)return identityBusy;
  const mine=epoch;
  identityBusy=(async()=>{
-  try{const next=await request('/api/v1/account');if(mine!==epoch)return profile;await adoptAccount(next);if(browser)window.dispatchEvent(new CustomEvent('account-changed',{detail:next}));return next;}
+  try{const next=await request('/api/v1/account?stats=0');if(mine!==epoch)return profile;await adoptAccount(next);if(browser)window.dispatchEvent(new CustomEvent('account-changed',{detail:next}));return next;}
   catch{status=owner?'offline':'guest';notify();return null;}
  })().finally(()=>{identityBusy=null;});return identityBusy;
 }

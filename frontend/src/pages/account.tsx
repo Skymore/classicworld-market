@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Bell, Monitor, Pencil, ArrowUpRight, SlidersHorizontal } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useAccount } from "../lib/query";
+import type { Account } from "../lib/types";
 import { beforeSignOut } from "/web/js/lib/user-data.js";
 import { isLocalGateway, releasePushForSignOut } from "../lib/push";
 import { embedded } from "../lib/embed";
@@ -103,6 +105,23 @@ export default function AccountPage() {
   const words = useWords();
   const account = useAccount();
   const profile = account.data;
+  const owner = profile?.public_id;
+  const totals = useQuery({
+    queryKey: ["account", "contributions", owner],
+    enabled: Boolean(profile?.signed_in && owner && !profile.stats),
+    staleTime: 30_000,
+    retry: 1,
+    queryFn: async ({ signal }) => {
+      const response = await fetch("/api/v1/account", {
+        credentials: "same-origin", cache: "no-store", signal,
+      });
+      if (!response.ok) throw Error("unavailable");
+      const detail: Account = await response.json();
+      // The session can change in another tab while the counts are loading.
+      return detail.signed_in && detail.public_id === owner ? detail.stats ?? null : null;
+    },
+  });
+  const stats = profile?.stats ?? totals.data;
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const link = params.get("link");
@@ -276,11 +295,11 @@ export default function AccountPage() {
               </div>
               <div className="contributor-stats">
                 <div>
-                  <strong><Count n={profile.stats?.shops || 0} /></strong>
+                  <strong>{stats ? <Count n={stats.shops} /> : "—"}</strong>
                   <span>{words("累计采集摊位", "Shops contributed")}</span>
                 </div>
                 <div>
-                  <strong><Count n={profile.stats?.quotes || 0} /></strong>
+                  <strong>{stats ? <Count n={stats.quotes} /> : "—"}</strong>
                   <span>{words("有效报价条目", "Distinct offers")}</span>
                 </div>
               </div>

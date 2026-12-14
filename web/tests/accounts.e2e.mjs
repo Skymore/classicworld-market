@@ -34,7 +34,7 @@ const server=createServer(async(req,res)=>{
   }
   return json(res,{ok:true});
  }
- if(url.pathname==='/api/v1/account'){if(!user)return json(res,{signed_in:false,google_enabled:true});const {password,records,...publicProfile}=user;return json(res,publicProfile);}
+ if(url.pathname==='/api/v1/account'){if(!user)return json(res,{signed_in:false,google_enabled:true});const {password,records,...publicProfile}=user;return json(res,{...publicProfile,stats:url.searchParams.get("stats")==="0"?null:{shops:37,quotes:152}});}
  if(url.pathname==='/api/v1/account/data')return user?json(res,{records:user.records}):json(res,{error:'login_required'},401);
  if(url.pathname.startsWith('/api/'))return json(res,{});
  const file=url.pathname.startsWith('/web/')?path.resolve(root,'.'+decodeURIComponent(url.pathname.slice(4))):path.join(root,'index.html');
@@ -75,6 +75,23 @@ try{
  assert.deepEqual((await state(pageA)).ids,[4010001]);await pageA.locator('[data-dismiss-recovery]').click();
  assert.equal(await getPref(pageA,filterKey),'{"hours":"1"}','explicit guest import includes per-product filters');
  assert(await pageA.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'mobile account overflows');
+ await pageA.locator('.contributor-stats').getByText('152',{exact:true}).waitFor();
+ // A blocked stats endpoint must not hide the session or delay guest controls.
+ const other=await a.newPage();
+ const reads=[];
+ await other.route('**/api/v1/account*',route=>{
+  const url=new URL(route.request().url());
+  if(url.pathname==='/api/v1/account'){
+   reads.push(url.search);
+   if(!url.searchParams.has('stats'))return route.abort();
+  }
+  return route.continue();
+ });
+ await other.goto(origin+'/account?lang=zh');
+ await other.locator('[data-edit-profile]').waitFor();
+ assert.deepEqual(await other.locator('.contributor-stats strong').allTextContents(),['—','—']);
+ assert(reads.includes('?stats=0'));
+ await other.close();
  await pageA.screenshot({path:path.join(output,'account-mobile.png'),fullPage:true});
  const b=await browser.newContext({viewport:{width:1280,height:900}}),pageB=await b.newPage();pageB.on('pageerror',e=>errors.push(e.message));
  await auth(pageB,'maple_one');assert.deepEqual((await state(pageB)).ids,[4010001]);

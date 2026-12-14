@@ -73,10 +73,14 @@ def frames(case, root):
         raise ValueError(mode)
 
 
-def decode(case, root, profile=False):
+def decode(case, root, profile=False, simulate_live=False):
     script = Path(__file__).with_name('grind_screen_replay.mjs')
-    with tempfile.TemporaryFile() as result, subprocess.Popen(
-            ['node', script, '--trace'] + (['--profile'] if profile else []), stdin=subprocess.PIPE, stdout=result) as proc:
+    cmd = ['node', script, '--trace']
+    if profile:
+        cmd.append('--profile')
+    if simulate_live:
+        cmd.append('--simulate-live')
+    with tempfile.TemporaryFile() as result, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=result) as proc:
         last = None
         with proc.stdin:
             for stamp, im in frames(case, root):
@@ -90,8 +94,9 @@ def decode(case, root, profile=False):
             raise RuntimeError('WASM replay failed')
         result.seek(0)
         data = json.load(result)
-    if data['count'] != case['frames'] or not data['count']:
-        raise ValueError(f"Expected {case['frames']} frames, decoded {data['count']}")
+    inputs = data['cadence']['inputFrames'] if simulate_live else data['count']
+    if inputs != case['frames'] or not data['count']:
+        raise ValueError(f"Expected {case['frames']} frames, received {inputs}, decoded {data['count']}")
     return data
 
 def distance(a, b):
@@ -180,6 +185,8 @@ def main():
     parser.add_argument('suite', type=Path)
     parser.add_argument('--case', action='append')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--simulate-live', action='store_true',
+                        help='Apply the current browser cadence to a complete PNG recording')
     parser.add_argument('--profile', action='store_true', help='Report per-frame WASM time, memory and output digest')
     parser.add_argument('--strict', action='store_true', help='Require 99.9%% including occluded events')
     args = parser.parse_args()
@@ -189,12 +196,15 @@ def main():
     catalogue = [s.lower() for s in json.loads((root / 'items.json').read_text(encoding='utf8')).values() if s]
     if not cases or (args.case and set(args.case) - {c['name'] for c in cases}):
         parser.error('Empty suite or unknown case')
+    if args.simulate_live and any(c['mode'] != 'png' or c.get('sampled') for c in cases
+                                  if not args.case or c['name'] in args.case):
+        parser.error('--simulate-live requires a full PNG recording, e.g. --case dec14')
     args.out.mkdir(parents=True, exist_ok=True)
     ok = True
     for case in cases:
         if args.case and case['name'] not in args.case:
             continue
-        decoded = decode(case, root, args.profile)
+        decoded = decode(case, root, args.profile, args.simulate_live)
         result = score(case, decoded, catalogue)
         if args.profile:
             result['profile'] = decoded['profile']

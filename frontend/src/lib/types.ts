@@ -55,7 +55,7 @@ export interface Account {
   collectors?: number;
   google_enabled?: boolean;
   csrf?: string;
-  stats?: { shops: number; quotes: number };
+  stats?: { shops: number; quotes: number } | null;
 }
 export type Language = "zh" | "en" | "ko";
 export type Theme = "dark" | "light";

@@ -185,7 +185,16 @@ fn nickname(value: &str) -> Option<String> {
         .all(|c| c.is_alphanumeric() || " _-.".contains(c))
         .then(|| name.to_string())
 }
-async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct AccountView {
+    stats: Option<String>,
+}
+
+async fn me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(view): Query<AccountView>,
+) -> Response {
     let s = match session(&state, &headers).await {
         Ok(s) => s,
         Err(e) => return e,
@@ -203,13 +212,16 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
             Ok(n) => n,
             Err(e) => return internal(e),
         };
-    let stats = match state
-        .market_lists
-        .personal_stats(&state.db, Some(s.id), None)
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => return internal(e),
+    // Authentication, CSRF and preferences must remain available while the
+    // historical contribution tables are cold. Existing clients get totals
+    // by default. The site requests them separately on the account page.
+    let stats = if view.stats.as_deref() == Some("0") {
+        None
+    } else {
+        match state.market_lists.personal_stats(&state.db, Some(s.id), None).await {
+            Ok(stats) => Some(stats),
+            Err(e) => return internal(e),
+        }
     };
     let admin = match is_admin(&state, s.id).await {
         Ok(a) => a,
