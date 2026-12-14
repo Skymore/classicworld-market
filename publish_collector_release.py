@@ -60,6 +60,7 @@ def publish(archive, root, download_base=update.DOWNLOAD_BASES[0], activate=True
     (target/'SHA256SUMS.txt').write_text(digest+'  '+archive.name+'\n', encoding='utf-8')
     (target/'release-notes.txt').write_text(
         '一根蕉 '+tag+' — 扫描与采集\n\n'
+        'v0.8.31：修复批量报价上传提前超时的问题，减少重复提交。包含下方 v0.8.30 的全部修复。\n'
         'v0.8.30：恢复 12 月 9 日更新后的店铺报价、店主和房间名单识别，支持扩展现金栏位和换行店名。历史扫描改在后台运行，已停止重试的冲突不再计入待传。\n'
         'v0.8.29：减少历史店主信息补录时的磁盘读取和卡顿。旧记录分批核对，新的上传直接进入待处理队列。\n'
         'v0.8.28：刷图悬浮窗和网页小组件统一使用「一根蕉·蕉记」标题，修复香蕉图标偶尔不显示的问题。\n'

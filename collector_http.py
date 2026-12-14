@@ -69,11 +69,14 @@ def _request_loop(pipe):
         pipe.close()
 
 
-def _perform(pipe, url, payload, headers):
+def _perform(pipe, url, payload, headers, timeout):
     try:
         from shared_client import upload_opener
         request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers=headers)
-        with upload_opener().open(request, timeout=3) as response:
+        # A batch may commit after several seconds of database work. An
+        # independent shorter socket timeout would make the client retry
+        # successful uploads. The parent still enforces the total deadline.
+        with upload_opener().open(request, timeout=timeout) as response:
             raw = response.read(2 * 1024 * 1024 + 1)
             if len(raw) > 2 * 1024 * 1024:
                 raise ValueError('Oversized service response')
@@ -159,7 +162,7 @@ class RequestSession:
             send_error = []
             def send():
                 try:
-                    parent.send((url, payload, headers))
+                    parent.send((url, payload, headers, timeout))
                 except (OSError, EOFError) as error:
                     send_error.append(error)
             sender = threading.Thread(target=send, daemon=True, name='request-body')
@@ -230,7 +233,7 @@ def request_json(url, payload, headers, *, stop=None, timeout=6, worker=_request
         child.close()
         def send():
             try:
-                parent.send((url, payload, headers))
+                parent.send((url, payload, headers, timeout))
             except (OSError, EOFError) as error:
                 send_error.append(error)
         # A worker that wedges before recv must not wedge a large body write

@@ -7,6 +7,17 @@ from collector_http import network_diagnostic, request_json
 
 
 class RequestTests(unittest.TestCase):
+    def test_network_worker_respects_batch_and_short_deadlines(self):
+        from collector_http import _perform
+        pipe = Mock()
+        with patch('shared_client.upload_opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = b'{"ok":true}'
+            for timeout in (30, 6, 0.5):
+                _perform(pipe, 'https://example.invalid/batch', {}, {}, timeout)
+                self.assertEqual(opener.return_value.open.call_args.kwargs['timeout'], timeout)
+                pipe.send.assert_called_with(('ok', {'ok': True}))
+
     def test_reply_arriving_at_process_exit_is_consumed(self):
         parent, child, process = Mock(), Mock(), Mock()
         parent.poll.side_effect = [False, True]
@@ -19,6 +30,7 @@ class RequestTests(unittest.TestCase):
         context.Process.return_value = process
         with patch('collector_http.multiprocessing.get_context', return_value=context):
             self.assertEqual(request_json('unused', {}, {}), {'ttl_seconds': 30})
+        parent.send.assert_called_once_with(('unused', {}, {}, 6))
         process.terminate.assert_not_called()
 
     def test_early_worker_exit_reports_exit_code_and_stage(self):
@@ -55,11 +67,11 @@ def _echo_loop(pipe):
         message = pipe.recv()
         if message is None:
             return
-        url, payload, headers = message
+        url, payload, headers, timeout = message
         if payload.get('hang'):
             import time
             time.sleep(30)
-        pipe.send(('ok', {'pid': os.getpid(), 'n': payload.get('n')}))
+        pipe.send(('ok', {'pid': os.getpid(), 'n': payload.get('n'), 'timeout': timeout}))
 
 
 class SessionTests(unittest.TestCase):
@@ -67,7 +79,8 @@ class SessionTests(unittest.TestCase):
         from collector_http import RequestSession
         with RequestSession(worker=_echo_loop) as session:
             first = request_json('unused', {'n': 1}, {}, session=session)
-            second = request_json('unused', {'n': 2}, {}, session=session)
+            second = request_json('unused', {'n': 2}, {}, session=session, timeout=30)
+            self.assertEqual((first['timeout'], second['timeout']), (6, 30))
             self.assertEqual(first['pid'], second['pid'])
             self.assertEqual(second['n'], 2)
             with self.assertRaises(TimeoutError):
