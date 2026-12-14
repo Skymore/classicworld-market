@@ -26,6 +26,23 @@ class BridgeTests(unittest.TestCase):
         with urllib.request.urlopen(request,timeout=5) as response:
             return json.load(response)
 
+    def test_removed_cozy_item_is_deferred_but_auth_still_stops_the_batch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from cozy_sync import DETAIL, LIST, allowed_url as cozy_allowed, item_export
+        from mesowatch_bridge import MissingExport
+        self.reader.allowed = cozy_allowed
+        self.reader.item_export = item_export
+        self.reader.delay = 0
+        detail = DETAIL.format(cozy_id=1245)
+        self.assertFalse(item_export(LIST.format(page=1)))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for status, error in [(404, MissingExport), (401, BrowserBlocked), (429, BrowserBlocked)]:
+                result = pool.submit(self.reader.get, detail)
+                job = self.request('/next')
+                self.request('/result', dict(id=job['id'], status=status, type='application/json', text='{}'))
+                with self.assertRaises(error):
+                    result.result(timeout=5)
+
     def test_delivers_matching_result_and_rejects_replay(self):
         values = []
         worker = threading.Thread(target=lambda: values.append(self.reader.get(LIST_URL)))

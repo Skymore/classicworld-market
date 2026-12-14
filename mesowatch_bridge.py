@@ -62,12 +62,14 @@ def prepare_extension(home, source, *, port=PORT):
 
 
 class BridgeReader:
-    def __init__(self, home, *, delay=2.0, timeout=180, config=None, allowed=allowed_url):
+    def __init__(self, home, *, delay=2.0, timeout=180, config=None, allowed=allowed_url,
+                 item_export=ITEM_RE.fullmatch):
         self.home = Path(home)
         self.config = config or json.loads((self.home / 'bridge.json').read_text(encoding='utf-8'))
         self.delay = max(1, delay)
         self.timeout = timeout
         self.allowed = allowed
+        self.item_export = item_export
         self.condition = threading.Condition()
         self.job = self.result = None
         self.last_request = self.last_browser_seen = 0.0
@@ -182,7 +184,7 @@ class BridgeReader:
             self.result = None
         if response.get('error'):
             raise BrowserBlocked('Chrome could not read the market page; check its sync tab')
-        if response.get('status') == 404 and ITEM_RE.fullmatch(url):
+        if response.get('status') == 404 and self.item_export(url):
             raise MissingExport('Item export not found')
         if response.get('status') in (401, 403, 429) or 'json' not in response.get('type', ''):
             raise BrowserBlocked(f"Browser access requires attention (HTTP {response.get('status')})")

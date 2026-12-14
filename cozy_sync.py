@@ -14,7 +14,7 @@ from mesowatch_bridge import BridgeReader, prepare_extension
 from mesowatch_sync import read_json, write_json, worker_lock
 from mesowatch_convert import normalized_name
 from cozy_points import points
-from mesowatch_bridge import BrowserBlocked
+from mesowatch_bridge import BrowserBlocked, MissingExport
 
 ROOT = Path(__file__).resolve().parent
 HOME = ROOT / 'shared_data/cozy-sync'
@@ -33,6 +33,10 @@ def allowed_url(url):
             and not parsed.fragment
             and all(key in {'page', 'size', 'sort', 'dir', 'within', 'group', 'show', 'shop', 'chart'}
                     for key, _ in parse_qsl(parsed.query, keep_blank_values=True)))
+
+
+def item_export(url):
+    return re.fullmatch(r'https://cozy\.markets/api/items/[0-9]+(?:/sightings)?\?.+', url) is not None
 
 
 def catalogue(root):
@@ -74,7 +78,9 @@ class IncompleteSightings(ValueError):
 def scan_item(reader, cozy_id, name, local):
     detail = reader.get(DETAIL.format(cozy_id=cozy_id))
     if detail.get('id') != cozy_id or detail.get('name') != name:
-        raise ValueError('Item details changed during download')
+        # The frozen list can outlive a rename or a removed item. Preserve
+        # its old receipt and let the remaining items finish before retry.
+        raise IncompleteSightings('Item details changed during download')
     item = mapped_item(detail, local)
     if item is None:
         return None
@@ -123,10 +129,12 @@ def sync_once(root, reader, *, max_items=30):
             state['items'][key] = cached
         snapshot = home / 'snapshot' / f'{cozy_id}.json'
         doc = read_json(snapshot) if cached.get('downloaded_last_at') == row['last_at'] else None
+        if doc is not None and (doc.get('cozy_id') != cozy_id or doc.get('name_en') != row['name']):
+            doc = None
         if doc is None:
             try:
                 doc = scan_item(reader, cozy_id, row['name'], local)
-            except IncompleteSightings:
+            except (IncompleteSightings, MissingExport):
                 deferred[key] = time.time()
                 write_json(state_path, state)
                 continue
@@ -195,7 +203,7 @@ def main():
         print(json.dumps({'folder':str(folder),'extension_id':extension_id}))
         return
     if args.browser_only:
-        with BridgeReader(home, allowed=allowed_url) as reader:
+        with BridgeReader(home, allowed=allowed_url, item_export=item_export) as reader:
             details = reader.get(ORIGIN + '/api/items/175?chart=1')
             sightings = reader.get(SIGHTINGS)
         if not isinstance(sightings.get('rows'), list) or not sightings['rows']:
@@ -207,7 +215,7 @@ def main():
                           'pages':sightings.get('pages')},ensure_ascii=False))
         return
     if args.once or args.loop:
-        with worker_lock(home), BridgeReader(home, allowed=allowed_url) as reader:
+        with worker_lock(home), BridgeReader(home, allowed=allowed_url, item_export=item_export) as reader:
             while True:
                 native = read_json(root / 'shared_data/native-runtime.json', {})
                 settings = native.get('cozy', {})
