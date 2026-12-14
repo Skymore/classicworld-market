@@ -1090,7 +1090,7 @@ pub fn new_lines(last: &[String], now: &[String]) -> usize {
         .unwrap_or(now.len())
 }
 
-// On a native-size game window the six baselines are fixed relative to EXP.
+// In the game coordinate system the six baselines are fixed relative to EXP.
 // Only follow the bright part of each line's life. A fading message becoming
 // legible again must never be interpreted as the tray scrolling.
 #[derive(Default)]
@@ -1100,6 +1100,9 @@ pub struct Tray {
     previous: Option<f64>,
     locked: bool,
     empty_since: Option<f64>,
+    blocked_until: Option<f64>,
+    last_contrast: u8,
+    geometry: Option<(usize, usize, bool)>,
 }
 
 struct TrayLine {
@@ -1108,15 +1111,105 @@ struct TrayLine {
     counted: bool,
 }
 
-fn bright_rows(frame: &Rgba, label: Label) -> Vec<String> {
+// In a full-window share use independent axis ratios. The rounded status
+// scale alone can drift several screen pixels by the right edge.
+fn scaled_rows(frame: &Rgba, label: Label, strong: &mut [bool; 6], clipped: &mut bool) -> Option<Vec<String>> {
+    // Native 1366x768 HUD geometry. Only normalize a full canvas whose
+    // detected EXP label agrees. Window borders/cropping use the general reader.
+    const EXP_X: f64 = 722.0;
+    const EXP_Y: f64 = 736.0;
+    let sx = frame.width as f64 / 1366.0;
+    let sy = frame.height as f64 / 768.0;
+    if sx < 1.2
+        || (sx - label.scale).abs() > 0.012
+        || (sy - label.scale).abs() > 0.012
+        || (label.x as f64 - EXP_X * sx).abs() > 1.5
+        || (label.y as f64 - EXP_Y * sy).abs() > 1.5
+    {
+        return None;
+    }
+    let mut out = vec![];
+    for base in (0..6).map(|i| 140 - 14 * i) {
+        let mut pixels = [[0u8; 278]; 13];
+        for (j, row) in pixels.iter_mut().enumerate() {
+            let y = ((EXP_Y + DY0 + 0.5 + (base - 9) as f64 + j as f64) * sy) as usize;
+            for (i, val) in row.iter_mut().enumerate() {
+                let x = ((EXP_X + DX0 + 0.5 + i as f64) * sx) as usize;
+                let (r, g, _) = frame.rgb(x, y);
+                *val = r.min(g);
+            }
+        }
+        // Use the stroke population rather than a single peak (cursor or scenery).
+        let mut levels = [[0u8; 176]; 13];
+        for (level, row) in levels.iter_mut().zip(&pixels) {
+            level.copy_from_slice(&row[99..275]);
+        }
+        let brightness = *levels.as_flattened_mut().select_nth_unstable(13 * 176 - 100).1;
+        if brightness < 160 {
+            break;
+        }
+        let ink = |x: i64, y: i64| {
+            pixels
+                .get((y - base + 9) as usize)
+                .and_then(|r| r.get(x as usize))
+                .is_some_and(|&v| v >= brightness / 2)
+        };
+        let col = |x| (base - 9..=base + 3).any(|y| ink(x, y));
+        if !(LINE_END - 1..=LINE_END).any(col) {
+            *clipped |= (90..240)
+                .filter(|&x| (base - 9..base + 3).any(|y| ink(x, y) && !ink(x + 1, y + 1)))
+                .count()
+                > 65;
+            break;
+        }
+        let mut left = LINE_END;
+        for x in (0..=LINE_END).rev() {
+            if left - x > 10 {
+                break;
+            }
+            if col(x) {
+                left = x;
+            }
+        }
+        if left > LINE_END - 60 {
+            break;
+        }
+        let read = |threshold: u8| {
+            let ink = |x: i64, y: i64| {
+                pixels
+                    .get((y - base + 9) as usize)
+                    .and_then(|r| r.get(x as usize))
+                    .is_some_and(|&v| v >= threshold)
+            };
+            fuzzy_line(font(), &ink, left, LINE_END + 1, base)
+                .map(|v| tidy(&v))
+                .unwrap_or_default()
+        };
+        let text = read(brightness / 2);
+        // A burst can evict a row between samples. Require a stable decode
+        // across two binarizations before accepting it on its first frame.
+        strong[out.len()] = parse(&text).is_some()
+            && (read(brightness / 2 + brightness / 12) == text || read(brightness / 2 - brightness / 12) == text);
+        out.push(text);
+    }
+    Some(out)
+}
+
+fn bright_rows(frame: &Rgba, label: Label, clipped: &mut bool, contrast: &mut [u8; 6]) -> Vec<String> {
     let f = font();
     let mut out = Vec::new();
     let lum = |x: i64, y: i64| {
         let x = (label.x as i64 + DX0 as i64 + x) as usize;
         let y = (label.y as i64 + DY0 as i64 + y) as usize;
-        if x >= frame.width || y >= frame.height { return 0; }
+        if x >= frame.width || y >= frame.height {
+            return 0;
+        }
         let (r, g, b) = frame.rgb(x, y);
-        if b < 80 && r.min(g) > 180 { r.min(g) as i64 } else { (r as i64 + g as i64 + b as i64) / 3 }
+        if b < 80 && r.min(g) > 180 {
+            r.min(g) as i64
+        } else {
+            (r as i64 + g as i64 + b as i64) / 3
+        }
     };
     for base in (0..6).map(|i| 140 - 14 * i) {
         let sure = |x: i64, y: i64| {
@@ -1124,17 +1217,67 @@ fn bright_rows(frame: &Rgba, label: Label) -> Vec<String> {
             let shadow = lum(x + 1, y + 1);
             v - shadow > 182
         };
-        let strokes = (base - 9..=base + 3).flat_map(|y| (90..276).map(move |x| (x, y)))
-            .filter(|&(x, y)| sure(x, y)).count();
-        if strokes < 145 { break; }
+        let mut strengths = [0u8; 13 * 186];
+        let mut strokes = 0;
+        for y in base - 9..=base + 3 {
+            for x in 90..276 {
+                let diff = lum(x, y) - lum(x + 1, y + 1);
+                if diff > 182 {
+                    strengths[strokes] = diff as u8;
+                    strokes += 1;
+                }
+            }
+        }
+        // A cropped number can still fit a shorter number. Require actual
+        // shadow strokes from the final parenthesis at the fixed right edge.
+        let end_strokes = (base - 9..=base + 3)
+            .filter(|&y| (LINE_END - 3..=LINE_END).any(|x| sure(x, y)))
+            .count();
+        // The edge of a floating window can cut through the top half of
+        // a row while leaving several lower strokes of the parenthesis.
+        let upper_arc = (base - 8..=base - 5).any(|y| (LINE_END - 2..=LINE_END).any(|x| sure(x, y)));
+        if (!upper_arc || end_strokes < 4) && strokes >= 90 {
+            // Never parse a truncated number. Alert only for a fresh bottom
+            // row so fading text and stray scenery do not retrigger the UI.
+            if out.is_empty() && strengths[..strokes].iter().filter(|&&d| d >= 220).count() >= 90 {
+                // High-contrast scenery alone should not trigger a warning.
+                let allowed = |x: i64, y: i64| lum(x, y) > 213;
+                *clipped = wild_line(f, &sure, &allowed, 0, LINE_END + 1, base, true)
+                    .is_some_and(|(text, _)| {
+                        text.contains("You ") || text.contains("EXP") || text.contains("mesos")
+                            || text.contains(" x") || text.contains("earned")
+                    });
+            }
+            // Keep the fallback tracker from interpreting a clipped line.
+            out.push(String::new());
+            break;
+        }
+        if strokes < 145 {
+            break;
+        }
+        contrast[out.len()] = *strengths[..strokes].select_nth_unstable(strokes - 100).1;
         let allowed = |x: i64, y: i64| lum(x, y) > 213;
+        // Reject edges from the map itself by using the row's own opacity.
+        let clean = |x: i64, y: i64| lum(x, y) - lum(x + 1, y + 1) >= (contrast[out.len()] as i64 - 12).max(183);
         let mut left = LINE_END;
         for x in (0..=LINE_END).rev() {
-            if left - x > 10 { break; }
-            if (base - 9..=base + 3).any(|y| sure(x, y)) { left = x; }
+            if left - x > 10 {
+                break;
+            }
+            if (base - 9..=base + 3).any(|y| clean(x, y)) {
+                left = x;
+            }
         }
         let text = known_line(f, &sure, base).or_else(|| {
-            wild_line(f, &sure, &allowed, left - 1, LINE_END + 1, base, true).map(|v| snap_item(&fix_il(&v.0)))
+            let read = |mask: &dyn Fn(i64, i64) -> bool| {
+                wild_line(f, mask, &allowed, left - 1, LINE_END + 1, base, true).map(|v| snap_item(&fix_il(&v.0)))
+            };
+            let raw = read(&sure);
+            if raw.as_ref().is_some_and(|s| parse(s).is_some() && !s.contains('?')) {
+                raw
+            } else {
+                read(&clean).or(raw)
+            }
         });
         out.push(text.unwrap_or_default());
     }
@@ -1142,42 +1285,97 @@ fn bright_rows(frame: &Rgba, label: Label) -> Vec<String> {
 }
 
 fn overlap(a: &str, b: &str) -> i32 {
-    if a == b { return 3; }
+    if a == b && !a.is_empty() {
+        return 5;
+    }
     match (parse(a), parse(b)) {
-        (Some(Event::Item { .. }), Some(Event::Item { .. })) => 2,
+        (Some(Event::Item { .. }), Some(Event::Item { .. })) => -2,
         (None, _) | (_, None) => 1,
         _ => -4,
     }
 }
 
+fn best_shift(lines: &[TrayLine], rows: &[String], shifts: std::ops::RangeInclusive<usize>) -> usize {
+    // Prefer the longer scroll on a tie: [A] -> [A, A] is one new event.
+    shifts
+        .max_by_key(|&n| {
+            lines
+                .iter()
+                .zip(&rows[n..])
+                .map(|(line, text)| overlap(&line.first, text))
+                .sum::<i32>()
+        })
+        .unwrap_or(0)
+}
+
 impl Tray {
+    pub fn blocked(&self, now: f64) -> bool {
+        self.blocked_until.is_some_and(|until| now <= until)
+    }
+
     pub fn push(&mut self, frame: &Rgba, label: Label, now: f64) -> Option<Vec<String>> {
-        if label.scale != 1.0 {
+        let geometry = (frame.width, frame.height, label.scale == 1.0);
+        if self.geometry != Some(geometry) || self.previous.is_some_and(|t| now < t) {
+            *self = Self {
+                geometry: Some(geometry),
+                ..Self::default()
+            };
+        }
+        let mut contrast = [0; 6];
+        let mut strong = [false; 6];
+        let mut clipped = false;
+        let rows = if label.scale == 1.0 {
+            bright_rows(frame, label, &mut clipped, &mut contrast)
+        } else if let Some(rows) = scaled_rows(frame, label, &mut strong, &mut clipped) {
+            rows
+        } else {
             *self = Self::default();
             return None;
+        };
+        if clipped {
+            self.blocked_until = Some(now + 3000.0);
+            self.locked = true;
         }
-        let rows = bright_rows(frame, label);
+        let elapsed = self.previous.map_or(0., |prev| now - prev);
         let initial = self.previous.replace(now).is_none_or(|t| now - t > 2000.0 || t > now);
         if initial {
             self.lines.clear();
-            self.locked = false;
+            self.locked = clipped;
         }
         if rows.is_empty() {
-            if now - *self.empty_since.get_or_insert(now) > 180.0 { self.lines.clear(); }
+            if label.scale > 1.0 || now - *self.empty_since.get_or_insert(now) > 180.0 {
+                self.lines.clear();
+            }
             return self.locked.then(Vec::new);
         }
         self.empty_since = None;
-        self.locked |= rows.iter().any(|text| parse(text).is_some());
+        self.locked |= rows.iter().any(|text| parse(text).is_some() || text.is_empty());
         // Messages enter from below. Align the entire tray, preserving
         // multiplicity even when two identical amounts arrive together.
-        let shift = (0..=rows.len()).max_by_key(|&n| {
-            self.lines.iter().zip(&rows[n..]).map(|(line, text)| overlap(&line.first, text)).sum::<i32>()
-        }).unwrap_or(0);
+        // Native strokes and their shadows fade together over six seconds.
+        // A faded row that changes spelling cannot have arrived since the last sample.
+        let mut lower = 0;
+        let mut upper = rows.len();
+        if label.scale == 1.0 {
+            let floor = 255.0 - (elapsed + 200.0) * 255.0 / 6000.0;
+            upper = contrast[..rows.len()]
+                .iter()
+                .take_while(|&&c| c as f64 >= floor)
+                .count();
+            upper = upper.max(rows.len().saturating_sub(self.lines.len()));
+            if contrast[0] > self.last_contrast.saturating_add(8) && upper > 0 {
+                lower = 1;
+            }
+            self.last_contrast = contrast[0];
+        }
+        let shift = best_shift(&self.lines, &rows, lower..=upper);
         let mut old = std::mem::take(&mut self.lines).into_iter();
         let mut events = Vec::new();
         for (i, text) in rows.into_iter().enumerate() {
             let mut line = if i >= shift { old.next() } else { None }.unwrap_or_else(|| TrayLine {
-                first: text.clone(), votes: vec![], counted: initial || i >= shift,
+                first: text.clone(),
+                votes: vec![],
+                counted: initial || i >= shift,
             });
             if !line.counted {
                 let mut candidate = text;
@@ -1188,8 +1386,11 @@ impl Tray {
                     }
                 }
                 if !candidate.contains('?') && parse(&candidate).is_some() {
-                    if line.votes.contains(&candidate) {
-                        if partial_item(&candidate) && !self.learned.contains(&candidate) && self.learned.len() < 256 {
+                    if line.votes.contains(&candidate) || strong[i] {
+                        if partial_item(&candidate)
+                            && !self.learned.contains(&candidate)
+                            && self.learned.len() < 256
+                        {
                             self.learned.push(candidate.clone());
                         }
                         events.push(candidate);
@@ -1206,10 +1407,93 @@ impl Tray {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_amounts_are_distinct_rows() {
+        let a = "You have gained mesos (+852)".to_string();
+        let b = "You received EXP (+48)".to_string();
+        let line = |text: &String| TrayLine {
+            first: text.clone(),
+            counted: true,
+            votes: vec![],
+        };
+        let rows = vec![a.clone(), a.clone(), b.clone()];
+        assert_eq!(best_shift(&[line(&a)], &rows[..2], 0..=2), 1);
+        assert_eq!(best_shift(&[line(&b)], &rows, 0..=3), 2);
+        assert_eq!(best_shift(&[line(&a), line(&a), line(&b)], &rows, 0..=3), 0);
+        assert_eq!(best_shift(&[line(&a)], &[b], 0..=0), 0);
+    }
+
+    #[test]
+    fn repeated_rows_at_multiple_scale_factors() {
+        let msg = "You have gained mesos (+852)";
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            let w = (1366.0 * scale).round() as usize;
+            let h = (768.0 * scale).round() as usize;
+            let mut frame = super::super::RgbaBuf::filled(w, h, [0; 3]);
+            let label = Label {
+                x: (722.0 * scale).round() as usize,
+                y: (736.0 * scale).round() as usize,
+                scale,
+                score: 1.0,
+            };
+            let mut tray = Tray::default();
+            tray.push(&frame.view(), label, 0.);
+            for base in [140, 126] {
+                for (glyph, x) in layout(font(), msg, LINE_END).unwrap() {
+                    for (j,row) in glyph.iter().enumerate() {
+                        for (i,c) in row.bytes().enumerate() {
+                            if c == b'#' {
+                                let u = 1084 + x as usize + i;
+                                let v = 474 + base - font().above + j;
+                                for py in (v*h+384)/768..((v+1)*h+384)/768 {
+                                    for px in (u*w+683)/1366..((u+1)*w+683)/1366 {
+                                        let p = (py*w + px)*4;
+                                        frame.data[p..p+3].fill(255);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let events: Vec<_> = (1..=5).flat_map(|i|
+                tray.push(&frame.view(), label, i as f64 * 100.0).unwrap_or_default()
+            ).collect();
+            assert_eq!(events, [msg,msg], "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn clipped_tail_is_not_a_smaller_amount() {
+        let mut frame = super::super::RgbaBuf::filled(1366, 768, [0; 3]);
+        let label = Label {
+            x: 722,
+            y: 736,
+            scale: 1.0,
+            score: 1.0,
+        };
+        let mut tray = Tray::default();
+        for (glyph, x) in layout(font(), "You have gained mesos (+9876)", LINE_END).unwrap() {
+            for (j, row) in glyph.iter().enumerate() {
+                for (i, c) in row.bytes().enumerate() {
+                    let u = x as usize + i;
+                    if u < 249 && c == b'#' {
+                        let p = ((474 + 140 - font().above + j) * 1366 + 1084 + u) * 4;
+                        frame.data[p..p + 3].fill(255);
+                    }
+                }
+            }
+        }
+        for i in 0..4 {
+            assert_eq!(tray.push(&frame.view(), label, i as f64 * 100.0), Some(vec![]));
+        }
+        assert!(tray.blocked(300.));
+        assert!(!tray.blocked(4000.));
+    }
 
     #[test]
     fn messages() {

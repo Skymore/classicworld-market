@@ -12,6 +12,7 @@ function fill(buf) {
   }
 }
 const header = Buffer.alloc(16);
+const trace = process.argv.includes("--trace") ? [] : null;
 let run, now, count = 0, readable = 0;
 while (true) {
   fill(header);
@@ -24,6 +25,7 @@ while (true) {
   fill(Buffer.from(wasm.memory.buffer, ptr, size));
   const len = wasm.push(width, height, now * 1000);
   const step = JSON.parse(Buffer.from(wasm.memory.buffer, wasm.result(), len).toString());
+  if (trace && (step.events.length || step.blocked)) trace.push([now, step.events, !!step.blocked]);
   count++;
   if (step.status) readable++;
   addReading(run, step.status, now);
@@ -32,5 +34,5 @@ while (true) {
   addMapTitle(run, step.map_title);
 }
 const r = summary(run, now);
-console.log(JSON.stringify({ count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
+console.log(JSON.stringify({ trace: trace ?? undefined, count, readable, level: r.level, maps: r.map_titles, exp: r.exp, mesos: r.mesos,
   loot: r.loot, used: r.consumables, vitals: r.vitals }));

@@ -410,7 +410,7 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-tray-2", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-tray-3", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {

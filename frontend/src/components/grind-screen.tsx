@@ -422,11 +422,11 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
       {s.on && s.upload?.id && <p data-screen-uploaded>{words("画面已上传，编号", "Frame uploaded, id")} {s.upload.id}</p>}
       {s.on && s.upload?.failed && <p className="error">{words("画面上传失败，请稍后再试。", "Couldn't upload the frame; try again later.")}</p>}
       {s.on && live?.consumables.some(c => c.estimated) && <p>{words("非快捷栏柠檬用量根据 MP 恢复估算。", "Off-bar lemon use estimated from MP recovery.")}</p>}
-      {s.on && s.blocked && <p className="error" data-screen-blocked>{words("鼠标挡住了右侧的拾取消息，请把鼠标移开。", "The mouse is over the pickup messages on the right; move it away.")}</p>}
+      {s.on && s.blocked && <p className="error" data-screen-blocked>{words("拾取消息被遮挡，请移开悬浮窗或鼠标。", "Move the widget or pointer away from the pickup messages.")}</p>}
       {s.error_kind === "save" && <p className="error">{words("没能保存这一场；网站会在 15 分钟后按最后一次同步保存。", "Couldn't save the run; the site keeps its last synced state after 15 minutes.")}</p>}
       {s.error_kind === "reader" && <p className="error">{s.error}</p>}
       {s.error_kind === "widget" && <p className="error">{words("打不开小组件，请允许浏览器弹出窗口后重试。", "Couldn't open the widget; allow pop-ups and try again.")}</p>}
-      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("鼠标挡住了拾取消息，请移开", "Move the mouse off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void end() : toggle())} />}
+      {s.widget && !s.widget.closed && <GrindWidget win={s.widget} live={overlayLive} settings={settings} notice={s.blocked ? words("拾取消息被挡，请移开窗口或鼠标", "Move the widget or pointer off the messages") : null} buffs={board.list()} command={(action) => (action === "end" ? void end() : toggle())} />}
     </div>
   );
 }

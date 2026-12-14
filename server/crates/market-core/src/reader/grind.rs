@@ -75,7 +75,8 @@ impl GrindSession {
         };
         let label = status.label;
         let tray = self.tray.push(frame, label, ts_ms);
-        let confirmed = tray.is_some();
+        step.blocked = self.tray.blocked(ts_ms);
+        let confirmed = tray.is_some() && label.scale == 1.0;
         let fresh = tray.unwrap_or_else(|| {
             let rows = self.notices.push(&read_notices(frame, label));
             step.blocked = self.notices.blocked();
