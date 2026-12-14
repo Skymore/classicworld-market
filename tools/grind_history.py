@@ -109,12 +109,20 @@ def distance(a, b):
     return row[-1]
 
 
-def resolve(name, catalogue):
+def resolve(name, catalogue, tab=None):
     # Same unique-nearest rule as grind_runs.rs. Never derive candidates from truth.
     name = name.lower()
-    if name in catalogue or '?' in name:
+    if name in catalogue.values() or '?' in name:
         return name
-    scores = sorted((distance(name, c), c) for c in catalogue
+    if name.endswith('...'):
+        prefix = name[:-3]
+        if sum(c.isalnum() for c in prefix) < 4:
+            return name
+        category = {'Equip': 1, 'Use': 2, 'Setup': 3, 'Etc': 4, 'Cash': 5}.get(tab)
+        matches = [c for item, c in catalogue.items() if len(c) > len(prefix)
+                   and c.startswith(prefix) and (not category or item // 1_000_000 == category)]
+        return matches[0] if len(matches) == 1 else name
+    scores = sorted((distance(name, c), c) for c in catalogue.values()
                     if c[:2] == name[:2] and abs(len(c) - len(name)) <= 2)
     if scores and scores[0][0] <= 2 and (len(scores) == 1 or scores[0][0] < scores[1][0]):
         return scores[0][1]
@@ -133,7 +141,7 @@ def score(case, data, catalogue):
         for e in events:
             kind = e['kind']
             if kind == 'item':
-                name = resolve(e['name'], catalogue)
+                name = resolve(e['name'], catalogue, e.get('tab'))
                 if name != e['name'].lower():
                     resolved.append([t, e['name'], name])
                 key = ('loot', name, e['quantity'])
@@ -193,7 +201,7 @@ def main():
     cv2.setNumThreads(1)
     root = args.suite.parent
     cases = json.loads(args.suite.read_text(encoding='utf8'))
-    catalogue = [s.lower() for s in json.loads((root / 'items.json').read_text(encoding='utf8')).values() if s]
+    catalogue = {int(k): s.lower() for k, s in json.loads((root / 'items.json').read_text(encoding='utf8')).items() if s}
     if not cases or (args.case and set(args.case) - {c['name'] for c in cases}):
         parser.error('Empty suite or unknown case')
     if args.simulate_live and any(c['mode'] != 'png' or c.get('sampled') for c in cases

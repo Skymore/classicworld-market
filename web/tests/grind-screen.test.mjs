@@ -87,6 +87,17 @@ test('mesos and pickups add up from the messages; before the first reading nothi
   assert.deepEqual(s.loot.map((r) => [r.name, r.quantity]), [['Pelvic Bone', 3]]);
 });
 
+test('shortened item labels stay separate by bag tab and summaries are snapshots', () => {
+  const run = feed(startRun(0, 'f'.repeat(32)), 0, 75, 10);
+  const item = { kind: 'item', name: 'Ancient Fairy...', quantity: 1 };
+  addEvents(run, [{ ...item, tab: 'Equip' }, { ...item, tab: 'Etc' }], 2);
+  const first = summary(run, 2);
+  addEvents(run, [{ ...item, tab: 'Etc' }], 3);
+  assert.deepEqual(first.loot.map(r => [r.tab, r.quantity]), [['Equip', 1], ['Etc', 1]]);
+  assert.deepEqual(summary(run, 3).loot.map(r => [r.name, r.tab, r.quantity]),
+    [[item.name, 'Equip', 1], [item.name, 'Etc', 2]]);
+});
+
 test('quickslot: a count read twice counts; down is used, up is restocked, another item starts over', () => {
   const run = feed(startRun(0, 'f'.repeat(32)), 0, 75, 10);
   const slots = (c6, c7, id7 = 2010005) => Array.from({ length: 8 }, (_, i) =>

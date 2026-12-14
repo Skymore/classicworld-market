@@ -28,7 +28,7 @@ export function frameSampler(every) {
   };
 }
 
-const READER_VERSION = '20261214-frame-clock'; // WASM bytes unchanged
+const READER_VERSION = '20261214-tray-v2';
 let wasm = null;
 
 async function initialize() {

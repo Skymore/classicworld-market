@@ -1264,7 +1264,125 @@ fn scaled_rows(frame: &Rgba, label: Label, strong: &mut [bool; 6], clipped: &mut
     Some(out)
 }
 
-fn bright_rows(frame: &Rgba, label: Label, clipped: &mut bool, contrast: &mut [u8; 6]) -> Vec<String> {
+// All digits advance seven columns, including the side bearing of "1".
+// Build the possible suffixes once instead of laying out five strings
+// twice per pickup per frame.
+struct PickupSuffixes {
+    by_length: [Vec<(&'static str, Shape)>; 4],
+    digits: [&'static GlyphMask; 10],
+    left: i64,
+    right: i64,
+    anchor: i64,
+}
+
+fn pickup_suffixes() -> &'static PickupSuffixes {
+    static SUFFIXES: OnceLock<PickupSuffixes> = OnceLock::new();
+    SUFFIXES.get_or_init(|| {
+        let masks = glyph_masks();
+        let mut left = LINE_END;
+        let mut right = 0;
+        let mut anchor = 0;
+        let by_length = std::array::from_fn(|i| {
+            let qty = "0".repeat(i + 1);
+            TABS.iter().map(|&tab| {
+                let text = format!("x{qty} earned. ({tab})");
+                let shape: Shape = layout(font(), &text, LINE_END).expect("known pickup suffix")
+                    .into_iter().take(i + 5).map(|(k, x)| (&masks[k], x)).collect();
+                let (last, x) = shape[i + 4]; // r in earned
+                left = left.min(shape[0].1 - 2);
+                right = right.max(x + last.ink.len() as i64 + 1);
+                anchor = anchor.max(shape[i + 3].1); // a in earned
+                (tab, shape)
+            }).collect()
+        });
+        let digits = std::array::from_fn(|i| {
+            let text = i.to_string();
+            masks.iter().find(|m| m.text == text).expect("known digit")
+        });
+        PickupSuffixes { by_length, digits, left, right, anchor }
+    })
+}
+
+// A window covering the right edge hides the tab. The game right-aligns
+// the fixed suffix, so the location of "x<n> ear" constrains the possible
+// tabs. Require the actual shadow of each digit. Never complete a number.
+fn clipped_item(text: &str, sure: &dyn Fn(i64, i64) -> bool, base: i64) -> Option<String> {
+    let (head, tail) = text.rsplit_once(" x")?;
+    let (qty, verb) = tail.split_once(' ')?;
+    if head.contains('?') || head.chars().filter(|c| c.is_alphanumeric()).count() < 3
+        || !(1..=4).contains(&qty.len()) || !qty.bytes().all(|b| b.is_ascii_digit())
+        || qty.starts_with('0') || !(verb.starts_with("earn") || verb.starts_with("eam"))
+    {
+        return None;
+    }
+    let f = font();
+    let suffixes = pickup_suffixes();
+    let pixels = columns(suffixes.left, suffixes.right, base - f.above as i64, f.band(), sure);
+    let mut fits = suffixes.by_length[qty.len() - 1].iter().filter(|(_, shape)| {
+        let matches = |i: usize, shift: i64| {
+            let (mut mask, x) = shape[i];
+            if (1..=qty.len()).contains(&i) {
+                mask = suffixes.digits[(qty.as_bytes()[i - 1] - b'0') as usize];
+            }
+            let pos = (x + shift - suffixes.left) as usize;
+            pixels.get(pos..pos + mask.ink.len()).is_some_and(|p| mask.cost(p) == 0)
+        };
+        // The font's word spacing may vary by one column.
+        (-1..=1).any(|dx| {
+            (1..shape.len()).all(|i| matches(i, dx)) && (-1..=1).any(|d| matches(0, dx + d))
+        })
+    });
+    let (tab, _) = fits.next()?;
+    let tab = if fits.next().is_some() { "Unknown" } else { tab };
+    Some(format!("{head} x{qty} earned. ({tab})"))
+}
+
+// (text for alignment, confirmed by both masks, looks like a game message)
+fn clipped_row(lum: &dyn Fn(i64, i64) -> i64, base: i64, level: i64) -> (String, bool, bool) {
+    let f = font();
+    // Require the contrast of a row's own ink and shadow. A second
+    // segmentation with a wider contrast range confirms a pickup
+    // even if a burst scrolls it out before the next frame.
+    let read = |delta: i64| {
+        let clean = |x: i64, y: i64| (lum(x, y) - lum(x + 1, y + 1) - level).abs() <= delta;
+        let allowed = |x, y| lum(x, y) >= level - delta;
+        let mut left = pickup_suffixes().anchor;
+        for x in (0..=left).rev() {
+            if left - x > 10 { break; }
+            if (base - 9..=base + 3).any(|y| clean(x, y)) { left = x; }
+        }
+        let raw = wild_line(f, &clean, &allowed, left - 1, LINE_END + 1, base, true)
+            .map(|(text, _)| fix_il(&text)).unwrap_or_default();
+        let item = clipped_item(&raw, &clean, base);
+        (raw, item)
+    };
+    let (raw, mut item) = read(6);
+    let message_like = |s: &str| ["You ", "EXP", "mesos", " x", "earned"].iter().any(|part| s.contains(part));
+    let mut message = message_like(&raw);
+    let mut strong = false;
+    if item.is_some() || !message || raw.contains(" x") {
+        let (plain, other) = read(32);
+        let same_label = |a: &str, b: &str| {
+            a.split_once(" earn").zip(b.split_once(" earn")).is_some_and(|((left, _), (right, _))| {
+                left == right || (is_partial(left) && partial_ok(left) && fits_partial(left, right))
+            })
+        };
+        strong = (item.is_some() && item == other)
+            || same_label(&raw, &plain) || same_label(&plain, &raw);
+        item = item.or(other);
+        message |= message_like(&plain);
+    }
+    let key = if raw.contains("You rec") || raw.contains("received") {
+        "EXP"
+    } else if raw.contains("You hav") || raw.contains("gained") {
+        "mesos"
+    } else {
+        ""
+    };
+    (item.unwrap_or_else(|| key.to_string()), strong, message)
+}
+
+fn bright_rows(frame: &Rgba, label: Label, clipped: &mut bool, contrast: &mut [u8; 6], strong: &mut [bool; 6]) -> Vec<String> {
     let f = font();
     let mut out = Vec::new();
     let lum = |x: i64, y: i64| {
@@ -1306,20 +1424,21 @@ fn bright_rows(frame: &Rgba, label: Label, clipped: &mut bool, contrast: &mut [u
         // a row while leaving several lower strokes of the parenthesis.
         let upper_arc = (base - 8..=base - 5).any(|y| (LINE_END - 2..=LINE_END).any(|x| sure(x, y)));
         if (!upper_arc || end_strokes < 4) && strokes >= 90 {
-            // Never parse a truncated number. Alert only for a fresh bottom
-            // row so fading text and stray scenery do not retrigger the UI.
-            if out.is_empty() && strengths[..strokes].iter().filter(|&&d| d >= 220).count() >= 90 {
-                // High-contrast scenery alone should not trigger a warning.
-                let allowed = |x: i64, y: i64| lum(x, y) > 213;
-                *clipped = wild_line(f, &sure, &allowed, 0, LINE_END + 1, base, true)
-                    .is_some_and(|(text, _)| {
-                        text.contains("You ") || text.contains("EXP") || text.contains("mesos")
-                            || text.contains(" x") || text.contains("earned")
-                    });
+            let level = *strengths[..strokes].select_nth_unstable(strokes - 90).1;
+            if level < 220 {
+                out.push(String::new());
+                break;
             }
-            // Keep the fallback tracker from interpreting a clipped line.
-            out.push(String::new());
-            break;
+            let (text, confirmed, message) = clipped_row(&lum, base, level as i64);
+            if !message && out.is_empty() {
+                out.push(String::new());
+                break;
+            }
+            *clipped |= out.is_empty();
+            contrast[out.len()] = level;
+            strong[out.len()] = confirmed;
+            out.push(text);
+            continue;
         }
         if strokes < 145 {
             break;
@@ -1355,24 +1474,57 @@ fn bright_rows(frame: &Rgba, label: Label, clipped: &mut bool, contrast: &mut [u
 
 fn overlap(a: &str, b: &str) -> i32 {
     if a == b && !a.is_empty() {
-        return 5;
+        return if a == "EXP" || a == "mesos" { 2 } else { 5 };
+    }
+    if a.is_empty() || b.is_empty() {
+        return 1;
+    }
+    if a == "EXP" || a == "mesos" || b == "EXP" || b == "mesos" {
+        // A disappearing overlay changes the visible prefix into a
+        // complete amount. This is still the same row, with weaker evidence.
+        let compatible = |prefix, line: &str| match prefix {
+            "EXP" => line.starts_with("You received EXP"),
+            "mesos" => line.starts_with("You have gained mesos"),
+            _ => false,
+        };
+        return if compatible(a, b) || compatible(b, a) { 2 } else { -3 };
     }
     match (parse(a), parse(b)) {
-        (Some(Event::Item { .. }), Some(Event::Item { .. })) => -2,
+        (Some(Event::Item { name: x, quantity: n, .. }), Some(Event::Item { name: y, quantity: m, .. })) => {
+            if x == y && n == m {
+                5
+            } else if n == m && x.len().min(y.len()) >= 6 && distance(&x, &y) <= 2 {
+                2
+            } else {
+                -2
+            }
+        }
         (None, _) | (_, None) => 1,
         _ => -4,
     }
 }
 
-fn best_shift(lines: &[TrayLine], rows: &[String], shifts: std::ops::RangeInclusive<usize>) -> usize {
+fn best_shift(
+    lines: &[TrayLine],
+    rows: &[String],
+    shifts: std::ops::RangeInclusive<usize>,
+    previous: u8,
+    contrast: &[u8],
+) -> usize {
     // Prefer the longer scroll on a tie: [A] -> [A, A] is one new event.
     shifts
         .max_by_key(|&n| {
-            lines
-                .iter()
-                .zip(&rows[n..])
+            let matches = lines.iter().zip(&rows[n..])
                 .map(|(line, text)| overlap(&line.first, text))
-                .sum::<i32>()
+                .sum::<i32>();
+            // A blank under a cover could align with either of two equal
+            // rewards. Prefer the one with the same fade as the last row.
+            let fade = if previous != 0 && lines.first().is_some_and(|l| l.first.is_empty()) {
+                contrast.get(n).filter(|&&v| v > 0).map_or(0, |&v| 255 - v.abs_diff(previous))
+            } else {
+                0
+            };
+            (matches, fade)
         })
         .unwrap_or(0)
 }
@@ -1394,7 +1546,7 @@ impl Tray {
         let mut strong = [false; 6];
         let mut clipped = false;
         let rows = if label.scale == 1.0 {
-            bright_rows(frame, label, &mut clipped, &mut contrast)
+            bright_rows(frame, label, &mut clipped, &mut contrast, &mut strong)
         } else if let Some(rows) = scaled_rows(frame, label, &mut strong, &mut clipped) {
             rows
         } else {
@@ -1426,18 +1578,28 @@ impl Tray {
         let mut lower = 0;
         let mut upper = rows.len();
         if label.scale == 1.0 {
-            let floor = 255.0 - (elapsed + 200.0) * 255.0 / 6000.0;
+            let floor = if clipped {
+                (255.0 - (elapsed + 100.0) * 255.0 / 3000.0).floor()
+            } else {
+                255.0 - (elapsed + 200.0) * 255.0 / 6000.0
+            };
             upper = contrast[..rows.len()]
                 .iter()
                 .take_while(|&&c| c as f64 >= floor)
                 .count();
-            upper = upper.max(rows.len().saturating_sub(self.lines.len()));
-            if contrast[0] > self.last_contrast.saturating_add(8) && upper > 0 {
-                lower = 1;
+            // Lifting a cover can expose old upper rows without any new
+            // message. A faded bottom row cannot have just arrived.
+            if !self.blocked(now) || self.lines.is_empty() {
+                upper = upper.max(rows.len().saturating_sub(self.lines.len()));
             }
-            self.last_contrast = contrast[0];
+            if contrast[0] > self.last_contrast.saturating_add(8) && upper > 0 {
+                lower = if clipped {
+                    contrast[..upper].iter().take_while(|&&level| level > self.last_contrast.saturating_add(8)).count()
+                } else { 1 };
+            }
         }
-        let shift = best_shift(&self.lines, &rows, lower..=upper);
+        let shift = best_shift(&self.lines, &rows, lower..=upper, self.last_contrast, &contrast[..rows.len()]);
+        self.last_contrast = contrast[0];
         let mut old = std::mem::take(&mut self.lines).into_iter();
         let mut events = Vec::new();
         for (i, text) in rows.into_iter().enumerate() {
@@ -1446,6 +1608,11 @@ impl Tray {
                 votes: vec![],
                 counted: initial || i >= shift,
             });
+            // The first view may have been behind the pointer or a window.
+            // Align subsequent frames against the confirmed spelling.
+            if parse(&line.first).is_none() && !text.contains('?') && parse(&text).is_some() {
+                line.first.clone_from(&text);
+            }
             if !line.counted {
                 let mut candidate = text;
                 if partial_item(&candidate) && candidate.contains('?') {
@@ -1462,6 +1629,7 @@ impl Tray {
                         {
                             self.learned.push(candidate.clone());
                         }
+                        line.first.clone_from(&candidate);
                         events.push(candidate);
                         line.counted = true;
                     } else if line.votes.len() < 10 {
@@ -1556,10 +1724,10 @@ mod tests {
             votes: vec![],
         };
         let rows = vec![a.clone(), a.clone(), b.clone()];
-        assert_eq!(best_shift(&[line(&a)], &rows[..2], 0..=2), 1);
-        assert_eq!(best_shift(&[line(&b)], &rows, 0..=3), 2);
-        assert_eq!(best_shift(&[line(&a), line(&a), line(&b)], &rows, 0..=3), 0);
-        assert_eq!(best_shift(&[line(&a)], &[b], 0..=0), 0);
+        assert_eq!(best_shift(&[line(&a)], &rows[..2], 0..=2, 0, &[]), 1);
+        assert_eq!(best_shift(&[line(&b)], &rows, 0..=3, 0, &[]), 2);
+        assert_eq!(best_shift(&[line(&a), line(&a), line(&b)], &rows, 0..=3, 0, &[]), 0);
+        assert_eq!(best_shift(&[line(&a)], &[b], 0..=0, 0, &[]), 0);
     }
 
     #[test]
@@ -1599,6 +1767,113 @@ mod tests {
                 tray.push(&frame.view(), label, i as f64 * 100.0).unwrap_or_default()
             ).collect();
             assert_eq!(events, [msg,msg], "scale {scale}");
+        }
+    }
+
+    fn clipped_frame(lines: &[&str], end: i64) -> super::super::RgbaBuf {
+        let mut frame = super::super::RgbaBuf::filled(1366, 768, [0; 3]);
+        for (k, line) in lines.iter().enumerate() {
+            for (glyph, x) in layout(font(), line, LINE_END).unwrap() {
+                for (j, row) in font().glyphs[glyph].1.iter().enumerate() {
+                    for (i, v) in row.bytes().enumerate() {
+                        let u = x + i as i64;
+                        if (0..end).contains(&u) && v == b'#' {
+                            let y = 474 + 140 - 14 * k - font().above + j;
+                            frame.set(1084 + u as usize, y, [255; 3]);
+                        }
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn pickup_suffix_cache_preserves_digit_bearings_for_all_tabs() {
+        let cache = pickup_suffixes();
+        for qty in ["1", "9", "12", "301", "4567", "1891"] {
+            for (tab, shape) in &cache.by_length[qty.len() - 1] {
+                let word = format!("x{qty} earned. ({tab})");
+                let expected = layout(font(), &word, LINE_END).unwrap();
+                for (i, &(mask, x)) in shape.iter().enumerate() {
+                    let actual = if i > 0 && i <= qty.len() {
+                        cache.digits[(qty.as_bytes()[i - 1] - b'0') as usize]
+                    } else {
+                        mask
+                    };
+                    assert_eq!((actual.text, x), (glyph_masks()[expected[i].0].text, expected[i].1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncovered_rows_align_by_fade_when_old_amounts_are_equal() {
+        let exp = "You received EXP (+100)".to_string();
+        let old = [TrayLine { first: String::new(), counted: false, votes: vec![] },
+                   TrayLine { first: exp.clone(), counted: true, votes: vec![] }];
+        let rows = ["Tree Branch x1 earned. (Etc)".into(), "You have gained mesos (+150)".into(), exp.clone(), exp];
+        assert_eq!(best_shift(&old, &rows, 0..=2, 247, &[246, 243, 197, 196]), 1);
+    }
+
+    #[test]
+    fn flickering_cover_does_not_replay_a_visible_reward() {
+        let label = Label { x: 722, y: 736, scale: 1., score: 1. };
+        let msgs = ["You received EXP (+123)", "You have gained mesos (+97)", "Blue Potion x3 earned. (Use)"];
+        let full = clipped_frame(&msgs, LINE_END + 1);
+        let partial = clipped_frame(&msgs, 233);
+        let blank = clipped_frame(&[], LINE_END + 1);
+        for period in [1, 5] {
+            let mut tray = Tray::default();
+            tray.push(&blank.view(), label, 0.);
+            let mut events = Vec::new();
+            for i in 0..30 {
+                let frame = if i / period % 2 == 0 { &full } else { &partial };
+                events.extend(tray.push(&frame.view(), label, (i + 1) as f64 * 100.).unwrap_or_default());
+            }
+            events.sort();
+            let mut expected = msgs;
+            expected.sort();
+            assert_eq!(events, expected, "toggle every {period} frames");
+        }
+    }
+
+    #[test]
+    fn a_hidden_tab_does_not_hide_the_quantity_or_create_another_pickup_on_reveal() {
+        let label = Label { x: 722, y: 736, scale: 1., score: 1. };
+        for item in ["Mushroom Spore x1 earned. (Etc)", "Blue Potion x12 earned. (Use)"] {
+            let mut tray = Tray::default();
+            let blank = clipped_frame(&[], LINE_END + 1);
+            tray.push(&blank.view(), label, 0.);
+            let mut events = Vec::new();
+            for (i, end) in [242, 242, 275, 275, 242, 242].into_iter().enumerate() {
+                let frame = clipped_frame(&[item, item], end);
+                events.extend(tray.push(&frame.view(), label, (i + 1) as f64 * 100.).unwrap_or_default());
+                if i == 1 {
+                    assert!(tray.blocked(200.));
+                    assert_eq!(events, [item, item]);
+                }
+            }
+            assert_eq!(events, [item, item]);
+        }
+    }
+
+    #[test]
+    fn never_infer_a_quantity_from_a_clipped_digit_or_credit_a_preexisting_item() {
+        let label = Label { x: 722, y: 736, scale: 1., score: 1. };
+        let item = "Bronze Ore x123 earned. (Etc)";
+        for cut in [185, 192, 197, 200, 205, 209, 216] {
+            let mut tray = Tray::default();
+            tray.push(&clipped_frame(&[], 275).view(), label, 0.);
+            let frame = clipped_frame(&[item], cut);
+            for i in 1..=3 {
+                assert!(tray.push(&frame.view(), label, i as f64 * 100.).unwrap_or_default().is_empty());
+            }
+        }
+        let mut tray = Tray::default();
+        let frame = clipped_frame(&[item], 242);
+        for i in 0..3 {
+            assert!(tray.push(&frame.view(), label, i as f64 * 100.).unwrap_or_default().is_empty());
         }
     }
 

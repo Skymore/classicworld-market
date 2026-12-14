@@ -464,3 +464,32 @@ async fn screen_name_index_tracks_catalog_imports_but_never_caches_prices() {
     assert_eq!(price("Revised Label").await["item_id"], 4000017);
     assert!(price("Pelvic ?one").await["item_id"].is_number());
 }
+
+#[tokio::test]
+async fn identical_abbreviations_in_two_tabs_keep_independent_prices() {
+    let Some(db) = TestDb::new().await else { return };
+    let now = unix_now();
+    sqlx::query("INSERT INTO items(id,name_en,name_zh,category) VALUES
+        (4000300,'Ancient Fairy Dust','粉末','其他'), (1000300,'Ancient Fairy Hat','帽子','装备')")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO item_stats(item_id,typical,sample_size,as_of) VALUES
+        (4000300,250,10,now()), (1000300,400,10,now())").execute(&db.pool).await.unwrap();
+    let mut run = grind_runs::screen_run_value(&json!({
+        "id": "c".repeat(32), "status": "active", "started_at": now - 90.0,
+        "active_seconds": 90, "level": 50, "exp": 20,
+        "loot": [
+            {"name":"Ancient Fairy...", "tab":"Etc", "quantity":2},
+            {"name":"Ancient Fairy...", "tab":"Equip", "quantity":1},
+            {"name":"Ancient Fairy...", "tab":"Unknown", "quantity":3},
+            {"name":"Ancient Fairy...", "tab":"Use", "quantity":1}
+        ]
+    })).unwrap();
+    assert!(run["loot"][2].get("tab").is_none());
+    grind_runs::price_screen_run(&db.pool, &mut run, now).await.unwrap();
+    let loot = &run["loot"];
+    assert_eq!(loot[0]["item_id"], 4000300);
+    assert_eq!(loot[0]["value"], 500.0);
+    assert_eq!(loot[1]["item_id"], 1000300);
+    assert!(loot[2]["item_id"].is_null());
+    assert!(loot[3]["item_id"].is_null());
+}

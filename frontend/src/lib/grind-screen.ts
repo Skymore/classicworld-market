@@ -46,7 +46,7 @@ export type ScreenRun = {
   ended_at: number | null;
   mesos: number;
   /** Picked up, by item name as the message reads. */
-  loot: Record<string, { quantity: number; t: number }>;
+  loot: Record<string, { name: string; tab?: string; quantity: number; t: number }>;
   /** Quickslot: the confirmed count and item per slot, and a count waiting to be read again. */
   slots: { item_id: number | null; count: number | null; pending: number | null }[];
   /** Used up, by item (or by slot when the item is not known). */
@@ -203,7 +203,10 @@ export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: 
     if (e.kind === "exp" && e.amount > 0) run.noticeExp += e.amount;
     else if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
     else if (e.kind === "item" && e.quantity > 0 && e.quantity < 10_000) {
-      const row = (run.loot[e.name] ||= { quantity: 0, t: now });
+      // The same shortened label can refer to both gear and a monster drop.
+      const tab = e.name.endsWith("...") ? e.tab : undefined;
+      const key = JSON.stringify([e.name, tab]);
+      const row = (run.loot[key] ||= { name: e.name, ...(tab ? { tab } : {}), quantity: 0, t: now });
       row.quantity += e.quantity;
       row.t = now;
     }
@@ -334,7 +337,7 @@ export function summary(run: ScreenRun, now: number) {
     eta_seconds: need && current != null && speed ? ((need - current) / speed) * 3600 : null,
     rate_history: run.history,
     mesos: run.mesos,
-    loot: Object.entries(run.loot).map(([name, row]) => ({ name, quantity: row.quantity, t: row.t })),
+    loot: Object.values(run.loot).map(row => ({ ...row })),
     consumables: [
       ...Object.values(run.used).filter((row) => row.used > 0)
         .map((row) => ({ item_id: row.item_id, slot: row.slot, used: row.used, remaining: row.remaining, estimated: false })),
@@ -415,7 +418,7 @@ export class ScreenCapture {
     if (this.stream !== stream || track?.readyState === "ended") {
       throw new DOMException("Screen sharing ended", "NotAllowedError");
     }
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-direct-frame", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-tray-v2", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.type === "recorded") {

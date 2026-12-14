@@ -761,8 +761,16 @@ pub fn screen_run_value(run: &Value) -> Option<Value> {
         .filter_map(|row| {
             let name = row.get("name")?.as_str()?.trim();
             let quantity = bounded(row.get("quantity"), 100_000.0)?;
-            (!name.is_empty() && name.len() <= 60 && quantity >= 1.0)
-                .then(|| json!({"name": name, "quantity": quantity.round(), "t": bounded(row.get("t"), 1e11)}))
+            if name.is_empty() || name.len() > 60 || quantity < 1.0 {
+                return None;
+            }
+            let mut loot = json!({"name": name, "quantity": quantity.round(), "t": bounded(row.get("t"), 1e11)});
+            if name.ends_with("...") {
+                if let Some(tab) = row.get("tab").and_then(Value::as_str).filter(|s| tab_category(s).is_some()) {
+                    loot["tab"] = json!(tab);
+                }
+            }
+            Some(loot)
         })
         .collect();
     let used: Vec<Value> = fields
@@ -854,14 +862,48 @@ impl ScreenNames {
     }
 }
 
+fn tab_category(tab: &str) -> Option<i32> {
+    match tab {
+        "Equip" => Some(1),
+        "Use" => Some(2),
+        "Setup" => Some(3),
+        "Etc" => Some(4),
+        "Cash" => Some(5),
+        _ => None,
+    }
+}
+
+// Ellipses are drawn by the game. A prefix shared by two items must not
+// silently inherit the price of whichever happens to come first.
+fn unique_prefix(items: &[(i32, String)], prefix: &str, tab: Option<&str>) -> Option<i32> {
+    if prefix.contains('?') || prefix.chars().filter(|c| c.is_alphanumeric()).count() < 4 {
+        return None;
+    }
+    let category = tab.and_then(tab_category);
+    let mut hits = items.iter().filter(|(id, en)| {
+        category.is_none_or(|n| id / 1_000_000 == n)
+            && en.len() > prefix.len()
+            && en.get(..prefix.len()).is_some_and(|start| prefix.eq_ignore_ascii_case(start))
+    });
+    let id = hits.next()?.0;
+    hits.next().is_none().then_some(id)
+}
+
 /// Exact name first, otherwise search only the same two-letter prefix.
 /// Missing glyphs may include the prefix itself, so they still use ILIKE.
-async fn item_ids(db: &PgPool, index: &ScreenNames, names: &[String]) -> sqlx::Result<HashMap<String, i32>> {
+async fn item_ids(db: &PgPool, index: &ScreenNames, loot: &[Value]) -> sqlx::Result<HashMap<usize, i32>> {
     let mut out = HashMap::new();
-    for name in names {
+    for (i, row) in loot.iter().enumerate() {
+        let Some(name) = row["name"].as_str() else { continue };
         let candidates = index.items.get(&name_prefix(name)).map_or(&[][..], Vec::as_slice);
         if let Some((id, _)) = candidates.iter().find(|(_, en)| name.eq_ignore_ascii_case(en)) {
-            out.insert(name.clone(), *id);
+            out.insert(i, *id);
+            continue;
+        }
+        if let Some(prefix) = name.strip_suffix("...") {
+            if let Some(id) = unique_prefix(candidates, prefix, row["tab"].as_str()) {
+                out.insert(i, id);
+            }
             continue;
         }
         // Read from the screen with glyphs that did not read ("Pum?kin Piece", "?elvic Bone"):
@@ -880,7 +922,7 @@ async fn item_ids(db: &PgPool, index: &ScreenNames, names: &[String]) -> sqlx::R
                 .fetch_all(db)
                 .await?;
             if let [(id,)] = fits[..] {
-                out.insert(name.clone(), id);
+                out.insert(i, id);
             }
             continue;
         }
@@ -894,7 +936,7 @@ async fn item_ids(db: &PgPool, index: &ScreenNames, names: &[String]) -> sqlx::R
         close.sort();
         if let Some(&(d, id)) = close.first() {
             if close.get(1).is_none_or(|next| next.0 > d) {
-                out.insert(name.clone(), id);
+                out.insert(i, id);
             }
         }
     }
@@ -1059,9 +1101,8 @@ pub async fn price_screen_run_cached(
     }
     let loot: Vec<Value> = fields.get("loot").and_then(Value::as_array).cloned().unwrap_or_default();
     let used: Vec<Value> = fields.get("consumables").and_then(Value::as_array).cloned().unwrap_or_default();
-    let names: Vec<String> = loot.iter().filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string)).collect();
     let ids = match index {
-        Some(index) => item_ids(db, &index, &names).await?,
+        Some(index) => item_ids(db, &index, &loot).await?,
         None => HashMap::new(),
     };
     let mut all: Vec<i32> = ids.values().copied().collect();
@@ -1078,10 +1119,11 @@ pub async fn price_screen_run_cached(
     let mut item_value = 0f64;
     let loot_rows: Vec<Value> = loot
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(i, row)| {
             let name = row["name"].as_str().unwrap_or_default();
             let quantity = row["quantity"].as_f64().unwrap_or(0.0);
-            let Some(&id) = ids.get(name) else {
+            let Some(&id) = ids.get(&i) else {
                 return json!({"t": row["t"], "kind": "loot", "item_id": null, "name": name, "quantity": quantity,
                     "unit": 0, "basis": null, "value": 0, "priced": false, "notable": false});
             };
@@ -1754,6 +1796,18 @@ mod tests {
         assert_eq!(screen_loot_price(4000156, Some(80.0), None).0, 80.0);
         assert_eq!(screen_cost(Some(2000003), Some(160.0), Some(200.0)), 160.0);
         assert_eq!(screen_cost(Some(2020027), None, None), 750.0);
+    }
+
+    #[test]
+    fn short_labels_need_one_matching_item_in_the_right_bag() {
+        let mut items = vec![(1000300, "Ancient Fairy Hat".into()), (4000300, "Ancient Fairy Dust".into())];
+        assert_eq!(unique_prefix(&items, "Ancient Fairy", None), None);
+        assert_eq!(unique_prefix(&items, "ancient fairy", Some("Etc")), Some(4000300));
+        assert_eq!(unique_prefix(&items, "Ancient Fairy", Some("Equip")), Some(1000300));
+        assert_eq!(unique_prefix(&items, "Ancient Fairy", Some("Use")), None);
+        assert_eq!(unique_prefix(&items, "Anc", Some("Etc")), None);
+        items.push((4000301, "Ancient Fairy Wing".into()));
+        assert_eq!(unique_prefix(&items, "Ancient Fairy", Some("Etc")), None);
     }
 
     #[test]
