@@ -34,5 +34,18 @@ async fn listing_history_deduplicates_scans_and_never_creates_sales() {
     assert!(page.market.listing_days[..6]
         .iter()
         .all(|d| d.median.is_none()));
+    // A day without observations should not cache an empty lower bound.
+    let tomorrow = now + 86400.;
+    let page = item_page(&db.pool, 4000019, tomorrow).await.unwrap().unwrap();
+    assert_eq!(page.market.listing_days.last().unwrap().count, 0);
+    sqlx::query("INSERT INTO observations(id,observation_id,collector_id,shop_id,source,observed_at,fingerprint,visit_key)
+        VALUES(5,'e',1,1,'packet','2026-10-26 04:00Z','e','e'),(6,'f',1,2,'packet','2026-10-26 01:00Z','f','f')")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO observation_rows(observation_id,slot,item_id,price,bundle,stock,position)
+        VALUES(5,1,4000019,500,1,2,0),(6,1,4000019,700,1,3,0)")
+        .execute(&db.pool).await.unwrap();
+    let page = item_page(&db.pool, 4000019, tomorrow).await.unwrap().unwrap();
+    let day = page.market.listing_days.last().unwrap();
+    assert_eq!((day.count, day.median), (2, Some(600.)));
     db.close().await;
 }

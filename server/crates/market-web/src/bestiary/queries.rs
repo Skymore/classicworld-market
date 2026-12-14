@@ -1050,29 +1050,36 @@ fn database(db: &PgPool) -> String {
 static FIRST_OBSERVATION: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, NaiveDate), i64>>> =
     std::sync::LazyLock::new(Default::default);
 
-async fn first_observation_since(db: &PgPool, day: NaiveDate) -> sqlx::Result<i64> {
+async fn first_observation_since(db: &PgPool, day: NaiveDate) -> sqlx::Result<Option<i64>> {
     if let Some(id) = FIRST_OBSERVATION
         .lock()
         .expect("observation bound")
         .get(&(database(db), day))
     {
-        return Ok(*id);
+        return Ok(Some(*id));
     }
+    // Keep the time predicate inside the subquery. Otherwise PostgreSQL
+    // optimizes min(id) into walking the primary key from the oldest row,
+    // filtering years of observations to find a single recent match.
+    // Uploads can arrive out of order, so we still need the minimum id.
     let found: Option<i64> = sqlx::query_scalar(
-        "SELECT min(id) FROM observations WHERE observed_at >= ($1::date)::timestamp AT TIME ZONE 'UTC'",
+        "SELECT min(id) FROM (
+            SELECT id FROM observations
+            WHERE observed_at >= ($1::date)::timestamp AT TIME ZONE 'UTC' OFFSET 0
+         ) recent",
     )
     .bind(day)
     .fetch_one(db)
     .await?;
     let Some(id) = found else {
-        return Ok(i64::MAX);
+        return Ok(None);
     };
     let mut bounds = FIRST_OBSERVATION.lock().expect("observation bound");
     if bounds.len() >= 32 {
         bounds.clear();
     }
     bounds.insert((database(db), day), id);
-    Ok(id)
+    Ok(Some(id))
 }
 
 async fn listing_day_rows(
@@ -1082,7 +1089,9 @@ async fn listing_day_rows(
     until: f64,
     variant_ids: Option<&[i64]>,
 ) -> sqlx::Result<Vec<ListingDayRow>> {
-    let bound = first_observation_since(db, from).await?;
+    let Some(bound) = first_observation_since(db, from).await? else {
+        return Ok(Vec::new());
+    };
     sqlx::query_as(LISTING_DAYS_SQL)
         .bind(id)
         .bind(from)
