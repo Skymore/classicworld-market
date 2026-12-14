@@ -69,6 +69,9 @@ export class BuffBoard {
   private icons = new Map<number, string>();
   private started: number | null = null;
   private now = 0;
+  // All icons have the same spoken phrase. Group nearby expiries, including
+  // an icon reacquired under a different id.
+  private lastVoice = -Infinity;
   /** Called once per cast when a buff falls under the warning line. */
   onWarn: ((buff: BuffView) => void) | null = null;
 
@@ -80,7 +83,7 @@ export class BuffBoard {
   }
 
   /** One frame's tray at wall time `now` (seconds); null when the tray was not read. */
-  push(reads: BuffRead[] | null | undefined, now: number) {
+  push(reads: BuffRead[] | null | undefined, now: number, fighting = true) {
     this.now = now;
     if (reads === null) {
       // Not read: those on stay on (counting down) until they would have run out.
@@ -100,7 +103,7 @@ export class BuffBoard {
       }
       b.seen = now;
       const read = r.seconds != null ? { kind: "s" as const, n: r.seconds } : r.minutes != null ? { kind: "m" as const, n: r.minutes } : null;
-      if (!read) continue;
+      if (!read) { b.pending = null; continue; }
       const same = (a: { kind: string; n: number } | null) => !!a && a.kind === read.kind && a.n === read.n;
       if (same(b.value)) { b.value!.last = now; b.pending = null; continue; }
       if (!same(b.pending)) { b.pending = read; continue; }
@@ -127,9 +130,15 @@ export class BuffBoard {
       else if (b.cast === null) b.total = Math.max(b.total ?? 0, b.left);
       if (now - b.seen > GONE_S) continue;
       const view = this.view(b);
-      if (view.warn && !b.warned) {
+      // A hidden tray can keep counting down visually, but cannot trigger
+      // speech. Require a current icon and a timer backed by seconds or a tick.
+      if (view.warn && !b.warned && fighting && reads?.some(r => r.id === id)
+          && (b.value.kind === "s" || (b.tick && b.tick.at >= b.value.at))) {
         b.warned = true;
-        this.onWarn?.(view);
+        if (now - this.lastVoice >= 10) {
+          this.lastVoice = now;
+          this.onWarn?.(view);
+        }
       }
     }
   }
@@ -150,7 +159,7 @@ export class BuffBoard {
     return {
       id: b.id, icon: this.icons.get(b.id) ?? null, left: b.left, total,
       share: total ? Math.min(1, Math.max(0, b.left / total)) : null,
-      warn: !!b.value && b.left <= this.warnSeconds(),
+      warn: !!b.value && b.left > 0 && b.left <= this.warnSeconds(),
     };
   }
 

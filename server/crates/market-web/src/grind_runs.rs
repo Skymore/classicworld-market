@@ -909,16 +909,31 @@ async fn map_list(db: &PgPool) -> sqlx::Result<Vec<MapRow>> {
 
 fn match_map(maps: &[MapRow], street: &str, name: &str) -> Option<(i32, String)> {
     let share = |a: &str, b: &str| name_distance(a, b) as f64 / a.chars().count().max(b.chars().count()).max(1) as f64;
-    let mut scored: Vec<(f64, i32, &str, &str)> = maps
+    let mut scored: Vec<(f64, i32, &str, &str, &str)> = maps
         .iter()
-        .map(|(id, en, st, zh)| (share(name, en) + share(street, st), *id, en.as_str(), zh.as_str()))
+        .map(|(id, en, st, zh)| (share(name, en) + share(street, st), *id, en.as_str(), zh.as_str(), st.as_str()))
         .collect();
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let &(best, id, en, zh) = scored.first()?;
+    let &(best, id, en, zh, road) = scored.first()?;
     // Maps of one name and street (instances) are one map here: the margin counts other names.
     let other = scored.iter().find(|s| s.2 != en).map_or(f64::MAX, |s| s.0);
-    // Maps a digit apart (Camp 2, Camp 3) differ by about 0.17 when read right.
-    (best <= 0.75 && other - best >= 0.1).then(|| (id, zh.to_string()))
+    // A single numeral in a long map title contributes less than 0.1.
+    // Keep an explicitly read Roman suffix when it breaks a close tie
+    // between siblings with the same base name and street.
+    fn roman(text: &str) -> Option<(&str, &str)> {
+        let (base, n) = text.trim_end_matches(|c: char| !c.is_alphanumeric()).rsplit_once(' ')?;
+        matches!(n, "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII" | "IX" | "X").then_some((base, n))
+    }
+    let numbered = || {
+        let Some((base, suffix)) = roman(en) else { return false };
+        if roman(name).map(|(_, n)| n) != Some(suffix) {
+            return false;
+        }
+        scored.iter().filter(|s| s.2 != en && s.0 - best < 0.1).all(|s| {
+            s.4 == road && roman(s.2).is_some_and(|(b, n)| b == base && n != suffix)
+        })
+    };
+    (best <= 0.75 && other > best && (other - best >= 0.1 || numbered())).then(|| (id, zh.to_string()))
 }
 
 /// Prices a screen run's raw counts like the client prices its runs: loot at its market price
@@ -1613,6 +1628,14 @@ async fn share_page(State(state): State<AppState>, Path(code): Path<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roman_map_suffix_disambiguates_long_titles() {
+        let maps: Vec<MapRow> = ["I", "II", "III", "IV"].iter().enumerate()
+            .map(|(i, n)| (i as i32, format!("Remains <Tomb> {n}"), "Victoria Road".into(), "遗迹".into())).collect();
+        assert_eq!(match_map(&maps, "victoria RoaJ", "Remains -TomI< IV !").unwrap().0, 3);
+        assert!(match_map(&maps, "Victoria Road", "Remains <Tomb> ?").is_none());
+    }
 
     #[test]
     fn shares_hide_name_and_money_when_asked() {

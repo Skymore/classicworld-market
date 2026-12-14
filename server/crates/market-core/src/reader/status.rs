@@ -800,6 +800,15 @@ fn read_level(g: &Searchable, cache: &mut StatusCache, label: Label) -> Option<u
             }
         }
     }
+    // A pair of identical thin digits (77) can both fall between the
+    // 2px probes. Search the standard level box at full resolution too.
+    let lx = label.x as f64 - 393.0 * s;
+    let ly = label.y as f64 + 8.0 * s;
+    if let Some((d, v, x, y, _)) = fit(lx - 20.0 * s, lx + 28.0 * s, ly - 5.0 * s, ly + 5.0 * s) {
+        if any.is_none_or(|a| v > a.1) {
+            any = Some((d, v, x, y));
+        }
+    }
     let (_, v, ax, ay) = any?;
     if v < BOX_MIN {
         return None;

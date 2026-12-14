@@ -352,7 +352,83 @@ pub fn read_notices(frame: &Rgba, label: Label) -> Vec<Notice> {
     };
     let dark = read_lines(&g, &g, label, 0.0, false);
     let light = read_lines(&shadowed, &g, label, LIGHT_FLOOR, std::env::var("FUZZY").is_ok());
-    if letters(&light) > letters(&dark) { light } else { dark }
+    let best = if letters(&light) > letters(&dark) { light } else { dark };
+    if label.scale == 1.0 && g.w > 1 && g.h > 1 {
+        let mut faded = read_lines(&contrast(&g), &g, label, FADED_FLOOR, false);
+        complete_neighbours(&mut faded);
+        faded.retain(|n| parse(&n.text).is_some());
+        // Prefer the normal pass unless we recover additional economic
+        // events. Extra faded EXP lines alone must not move the tracker.
+        let pickups = |rows: &[Notice]| rows.iter()
+            .filter(|n| matches!(parse(&n.text), Some(Event::Item { .. } | Event::Mesos { .. })))
+            .count();
+        if pickups(&faded) > pickups(&best) && letters(&faded) > letters(&best) {
+            return faded;
+        }
+    }
+    best
+}
+
+// Only fill complementary single gaps in two otherwise matching long item
+// names. Both rows must independently have a legible count and category.
+fn complete_neighbours(lines: &mut [Notice]) {
+    for i in 1..lines.len() {
+        let a = &lines[i - 1].text;
+        let b = &lines[i].text;
+        if !a.is_ascii() || !b.is_ascii() || a.len() != b.len() || a == b {
+            continue;
+        }
+        let Some((name, suffix)) = a.rsplit_once(" x") else { continue };
+        if name.len() < 10 || !name.contains('?') || !b.rsplit_once(" x").is_some_and(|(n, t)| n.contains('?') && t == suffix) || !partial_item(a) || !partial_item(b)
+            || a.matches('?').count() != 1 || b.matches('?').count() != 1 {
+            continue;
+        }
+        let full: String = a.chars().zip(b.chars()).map(|(x, y)| if x == '?' { y } else { x }).collect();
+        if !full.contains('?') && fits_partial(a, &full) && fits_partial(b, &full) {
+            for row in &mut lines[i - 1..=i] {
+                row.text.clone_from(&full);
+                row.unknown = 0;
+            }
+        }
+    }
+}
+
+// On a fading message, the difference between a stroke and its diagonal
+// shadow is nearly constant across the line, even over a bright cloud.
+// Estimate it locally, since older lines above have a different opacity.
+const FADED_FLOOR: f32 = 2.0;
+
+fn contrast(g: &Gray) -> Gray {
+    let mut mask = Gray::new(g.w, g.h, vec![0.0; g.w * g.h]);
+    for y in 0..g.h - 1 {
+        let delta = |x: usize, y: usize| (g.at(x, y) - g.at(x + 1, y + 1)).max(0.) as usize;
+        let mut hist = [0u32; 256];
+        for yy in y.saturating_sub(3)..=(y + 3).min(g.h - 2) {
+            for x in g.w.saturating_sub(175)..g.w - 1 {
+                let d = delta(x, yy);
+                if d >= 35 {
+                    hist[d] += 1;
+                }
+            }
+        }
+        let Some((mode, &n)) = hist.iter().enumerate().max_by_key(|(_, n)| **n) else { continue };
+        if n < 5 {
+            continue;
+        }
+        for x in 0..g.w - 1 {
+            if delta(x, y).abs_diff(mode) <= 20 && g.at(x, y) >= 90.0 {
+                mask.d[y * g.w + x] = CERTAIN;
+                for k in 1..=x.min(y).min(10) {
+                    if (g.at(x - k, y - k) - g.at(x, y)).abs() > 35.0 {
+                        break;
+                    }
+                    let a = (y - k) * g.w + x - k;
+                    mask.d[a] = mask.d[a].max(ALLOWED);
+                }
+            }
+        }
+    }
+    mask
 }
 
 /// A new message is white, nearly opaque: its pixels are light and grey whatever the map.
@@ -432,7 +508,7 @@ fn read_lines(g: &Gray, plain: &Gray, label: Label, floor: f32, fuzzy: bool) -> 
             if let Some(text) = known_line(f, &certain, base) {
                 return Some(Notice { text, unknown: 0, fresh });
             }
-            let line = wild_line(f, &certain, &allowed, left, w, base)?;
+            let line = wild_line(f, &certain, &allowed, left, w, base, floor == FADED_FLOOR)?;
             return Some(Notice { text: snap_item(&fix_il(&line.0)), unknown: line.1, fresh });
         }
         let fresh = lit(left, base, &ink);
@@ -447,7 +523,7 @@ fn read_lines(g: &Gray, plain: &Gray, label: Label, floor: f32, fuzzy: bool) -> 
     // Baselines: the bottom row of most letters, so a row with many bright pixels over a much
     // darker one (descenders are few). Every candidate is read; lines are then picked from the
     // bottom up at least 12 rows apart.
-    let lit_row = |y: i64| (0..w).filter(|&x| at(x, y) > floor.max(110.0)).count();
+    let lit_row = |y: i64| (0..w).filter(|&x| at(x, y) > if floor == FADED_FLOOR { 190.0 } else { 110.0 }).count();
     let profile: Vec<usize> = (0..h).map(lit_row).collect();
     let mut read_at: Vec<(i64, Notice)> = Vec::new();
     for base in (above..h - below).rev() {
@@ -655,7 +731,7 @@ const KNOWN_MARGIN: f64 = 0.08;
 /// broken by one such column inside a glyph, "X" at its crossing, is joined back), each run
 /// spelled by glyphs covering every certain pixel and only allowed ones; touching glyphs and
 /// gaps of up to 2 columns inside a run are tried. Text and runs that did not spell.
-fn wild_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, x0: i64, x1: i64, base: i64) -> Option<(String, usize)> {
+fn wild_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, x0: i64, x1: i64, base: i64, faded: bool) -> Option<(String, usize)> {
     let top = base - f.above as i64;
     let band = f.band() as i64;
     let sure = |x: i64| (top..top + band).any(|y| certain(x, y));
@@ -691,7 +767,8 @@ fn wild_line(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64,
     let mut unknown = 0;
     let mut last: Option<(i64, String)> = None;
     for (a, b) in runs {
-        let (ch, sa, sb) = wild_split(f, certain, allowed, a, b, top).unwrap_or_else(|| {
+        let (ch, sa, sb) = wild_split(f, certain, allowed, a, b, top, false)
+            .or_else(|| faded.then(|| wild_split(f, certain, allowed, a, b, top, true)).flatten()).unwrap_or_else(|| {
             unknown += 1;
             ("?".to_string(), a, b)
         });
@@ -715,7 +792,7 @@ const WILD_GLYPH: usize = 3;
 /// only allowed costs one (the map as white as the text fills gaps), a blank column (no certain
 /// pixel) between or around glyphs costs one too.
 /// The text and the first and last columns its glyphs cover.
-fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, a: i64, b: i64, top: i64) -> Option<(String, i64, i64)> {
+fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64, i64) -> bool, a: i64, b: i64, top: i64, relaxed: bool) -> Option<(String, i64, i64)> {
     let n = (b - a) as usize;
     let blank = |x: i64| (0..f.band() as i64).all(|r| !certain(x, top + r));
     type Best = Option<(usize, String, Option<(i64, i64)>)>;
@@ -736,6 +813,13 @@ fn wild_split(f: &Font, certain: &dyn Fn(i64, i64) -> bool, allowed: &dyn Fn(i64
             let gw = g[0].len();
             if i + gw > n {
                 continue;
+            }
+            if relaxed {
+                let (err, casts) = glyph_cost(g, x, top, certain);
+                if err <= 3 && casts >= 6 && err * 4 <= casts {
+                    let sp = Some((span.map_or(x, |s| s.0), x + gw as i64));
+                    offer(i + gw, err * 6 + WILD_GLYPH, format!("{text}{ch}"), sp);
+                }
             }
             let (mut sure, mut maybe, mut ok) = (0usize, 0usize, true);
             'rows: for (r, row) in g.iter().enumerate() {
@@ -865,6 +949,7 @@ impl NoticeTracker {
         if now.is_empty() {
             self.empty += 1;
             if self.empty >= CLEAR_AFTER {
+                self.started = true;
                 self.last.clear();
                 self.hidden = 0;
             }
@@ -905,6 +990,9 @@ impl NoticeTracker {
         let before: Vec<String> = self.last.iter().map(|(t, _)| t.clone()).collect();
         let ages: Vec<u32> = matched.iter().map(|m| m.map_or(1, |j| self.ages.get(j).copied().unwrap_or(0) + 1)).collect();
         let mut out = Vec::new();
+        // Compare against earlier frames only. Two identical lines that
+        // arrive together represent two pickups, even above a newer line.
+        let previous = self.recent.len();
         // Oldest first.
         for (i, (text, seen)) in next.iter_mut().enumerate().rev() {
             // A pickup whose name will not read whole (a glyph that never reads over this map) is
@@ -915,11 +1003,11 @@ impl NoticeTracker {
             }
             // Above a line matched to the last frame: an old line of the same box.
             let old = matched[..i].iter().any(Option::is_some);
-            let counted = self.recent.iter().any(|(r, _)| r == text);
+            let counted = self.recent[..previous].iter().any(|(r, _)| r == text);
             // A faded line a digit off one counted in the last seconds is that line misread; a
             // fresh one only just after (two pickups in a row often differ by a digit).
             let fresh = lines.get(i).is_some_and(|n| n.fresh);
-            let reread = self.recent.iter().any(|(r, at)| (frame - at <= NEAR_RECENT || !fresh) && near_reread(r, text))
+            let reread = self.recent[..previous].iter().any(|(r, at)| (frame - at <= NEAR_RECENT || !fresh) && near_reread(r, text))
                 || (old && before.iter().any(|r| near_reread(r, text)));
             // A newer line below it: not the latest message. If it reads as one counted lately
             // (exactly, or a digit off just now), it is that line back after a frame it did not

@@ -87,3 +87,28 @@ test('time left reads like the game', () => {
   assert.equal(buffClock(185), '3:05');
   assert.equal(buffClock(41.2), '42s');
 });
+
+test('voice is silent out of combat, at zero, on missing frames and at expiry', () => {
+  let threshold = 0;
+  const board = new BuffBoard(() => threshold, noIcon);
+  const warned = [];
+  board.onWarn = b => warned.push(b.id);
+  feed(board, 0, 0.5, { seconds: 3 });
+  threshold = 3;
+  board.push([{ id: 1, seconds: 3 }], 0.6, false);
+  board.push(null, 1);
+  board.push([], 2);
+  board.push([{ id: 1, seconds: 3 }], 4);
+  assert.deepEqual(warned, []);
+});
+
+test('simultaneous and rediscovered icons do not queue identical voice lines', () => {
+  const board = board3(), warned = [];
+  board.onWarn = b => warned.push(b.id);
+  feed(board, 0, 1, { seconds: 3 }, [{ id: 2, seconds: 2 }]);
+  for (const t of [1, 1.1]) board.push([{ id: 3, seconds: 1 }], t);
+  assert.deepEqual(warned, [1]);
+  feed(board, 12, 14, { seconds: 35 });
+  feed(board, 44, 45, { seconds: 3 });
+  assert.deepEqual(warned, [1, 1]);
+});

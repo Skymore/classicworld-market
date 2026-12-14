@@ -44,3 +44,20 @@ fn reads_known_lines_over_white_cloud() {
     assert_eq!(got[..2], ["You have gained mesos (+147)", "You have gained mesos (+130)"]);
     assert!(got.contains(&"You received EXP (+390)".to_string()), "{got:?}");
 }
+
+#[test]
+fn fading_messages_and_two_identical_pickups() {
+    use market_core::reader::notices::NoticeTracker;
+    let rows = read_notices(&frame("notices-fading.rgb").view(), LABEL);
+    let expected = [
+        "You have gained mesos (+146)", "You have gained mesos (+165)",
+        "Horse Skull x1 earned. (Etc)", "Horse Skull x1 earned. (Etc)",
+        "You have gained mesos (+143)", "You received EXP (+390)",
+    ];
+    let mut tracker = NoticeTracker::default();
+    for _ in 0..30 {
+        tracker.push(&[]);
+    }
+    assert_eq!(tracker.push(&rows), expected);
+    assert!(tracker.push(&rows).is_empty());
+}

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一根蕉 · 本机读屏回测</title>
+<style>
+body{background:#171614;color:#f4efe2;font:16px/1.6 system-ui;max-width:760px;margin:8vh auto;padding:1rem}
+button{background:#ffca59;color:#241b08;font:inherit;font-weight:600;border:none;border-radius:8px;padding:9px 18px;cursor:pointer}
+button:disabled{opacity:.45}p{color:#cdc5b5}pre{white-space:pre-wrap}#status{color:#80d4a5}
+</style>
+<h2>一根蕉 · 本机读屏回测</h2>
+<p>选择本地目录，然后只共享游戏窗口。保存全部收到的 PNG，约 1–2 GB/分钟，不上传。停止后等写盘完成再关闭。</p>
+<button id="folder">选择保存目录</button> <button id="start" disabled>共享游戏并录帧</button> <button id="stop" disabled>停止</button>
+<p id="status">未录制</p><div id="stats"></div><pre id="events"></pre>
+<script type="module">
+const el = id => document.getElementById(id);
+let dir, stream, worker, count = 0;
+const status = text => el('status').textContent = text;
+el('folder').onclick = async () => {
+  try {
+    dir = await showDirectoryPicker({mode:'readwrite'});
+    el('start').disabled = false;
+    status('已选 ' + dir.name);
+  } catch (e) { status(e.message); }
+};
+function stop() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  el('stop').disabled = true;
+  status('正在写盘…');
+  worker?.postMessage({type:'finish'});
+}
+function done(text) {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  worker?.terminate();
+  worker = null;
+  el('stop').disabled = true;
+  el('start').disabled = el('folder').disabled = false;
+  status(text);
+}
+el('stop').onclick = stop;
+el('start').onclick = async () => {
+  el('start').disabled = el('folder').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({video:{displaySurface:'window',frameRate:{ideal:10,max:15}},audio:false,selfBrowserSurface:'exclude',surfaceSwitching:'exclude'});
+    const track = stream.getVideoTracks()[0];
+    const name = 'grind-' + Date.now() + '-' + crypto.randomUUID();
+    const out = await dir.getDirectoryHandle(name, {create:true});
+    const {readable} = new MediaStreamTrackProcessor({track});
+    if (track.readyState === 'ended') throw Error('共享已停止');
+    track.onended = stop;
+    worker = new Worker('/reader-worker.js',{type:'module'});
+    count = 0;
+    el('events').textContent = '';
+    worker.onerror = e => done(e.message);
+    worker.onmessage = ({data:m}) => {
+      if (m.type === 'recorded') done((m.failed ? '录制中断，检查磁盘速度与空间。' : '已完成。') + '已保存 ' + m.count + ' 帧 · ' + name);
+      if (m.type === 'error') { el('events').textContent = m.message; stop(); }
+      if (m.type !== 'step') return;
+      const s = m.step.status;
+      el('stats').textContent = '已分析 ' + (++count) + ' 帧 · ' + (s ? 'Lv.' + s.level + ' · ' + s.exp_percent + '% · HP ' + s.hp + ' · MP ' + s.mp : '未读到状态栏');
+      for (const event of m.step.events) el('events').textContent = (new Date().toLocaleTimeString() + ' ' + JSON.stringify(event) + '\n' + el('events').textContent).slice(0,1600);
+    };
+    worker.postMessage({type:'record',dir:out});
+    worker.postMessage({type:'track',readable,every:100},[readable]);
+    el('stop').disabled = false;
+    status('正在录制 · ' + name);
+  } catch (e) { done(e.message); }
+};
+window.onbeforeunload = e => { if (worker) e.preventDefault(); };
+</script></html>

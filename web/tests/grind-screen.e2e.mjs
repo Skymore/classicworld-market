@@ -81,6 +81,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message));
   await page.clock.install();
   await page.addInitScript(({ bars }) => {
+    window.showDirectoryPicker = () => navigator.storage.getDirectory();
     // The "game window": a busy picture with the status bar strip at the bottom.
     const canvas = document.createElement('canvas');
     canvas.width = 1600; canvas.height = 900;
@@ -134,8 +135,32 @@ try {
   };
   await until(/Lv 75\s*59\.89%/, 'first reading');
   await until(/HP 1468\/2124/, 'HP from the status bar');
+  await page.locator('[data-screen-record]').click();
+  await page.locator('[data-screen-record]', { hasText: '停止录帧' }).waitFor();
   await page.evaluate(() => window.__showBar('b'));
   await until(/60\.64%/, 'the EXP went up');
+  await page.locator('[data-screen-record]').click();
+  await page.locator('[data-screen-saved]').waitFor();
+  const frames = await page.evaluate(async () => {
+    const files = [];
+    for await (const dir of (await navigator.storage.getDirectory()).values()) {
+      if (!dir.name.startsWith('grind-')) continue;
+      for await (const handle of dir.values()) {
+        const file = await handle.getFile();
+        const img = await createImageBitmap(file);
+        files.push([handle.name, img.width, img.height]);
+        img.close();
+      }
+    }
+    return files.sort();
+  });
+  assert.ok(frames.length > 0);
+  frames.forEach(([name, w, h], i) => {
+    assert.match(name, /^\d{8}_\d+\.png$/);
+    assert.equal(Number(name.split('_')[0]), i);
+    assert.deepEqual([w, h], [1600, 900]);
+  });
+  assert.equal(debugs.length, 0);
   // 上传画面: the frame shared now as PNG, the reader's state alongside.
   await page.locator('[data-screen-debug]').click();
   await page.locator('[data-screen-uploaded]').waitFor();

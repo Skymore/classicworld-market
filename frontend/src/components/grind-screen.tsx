@@ -10,7 +10,7 @@ import { big, signed, span } from "./grind-run";
 import { SiteLink } from "./shell";
 import { GrindWidget, openWidget } from "./grind-widget";
 import { useAccountGrindSettings } from "../lib/grind-settings";
-import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, summary, type Miss, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
+import { ScreenCapture, addEvents, addMapTitle, addQuickslot, addReading, endRun, holdRun, startRun, screenFighting, summary, type Miss, type ScreenRun, type ScreenSummary } from "../lib/grind-screen";
 import type { Live, LootRow, RunSummary } from "../../desktop/grind";
 import { BuffBoard, buffClock, type BuffView } from "../lib/grind-buffs";
 import "./grind-screen.css";
@@ -27,6 +27,7 @@ const GUIDED = "grind.screen.guided";
 /** The site's pricing of a run (grind_runs::price_screen_run): loot in the order sent. */
 type Priced = Partial<Omit<RunSummary, "loot">> & { loot?: { item_id: number | null; name: string | null; quantity: number; value?: number; basis?: string | null }[] };
 type State = {
+  frames?: "picking" | "writing" | "saving" | "failed" | number;
   on: boolean; busy: boolean; readable: boolean | null; error: string | null; error_kind: "save" | "reader" | "widget" | null;
   tick: number; widget: Window | null; finished: Priced | null; blocked: boolean; miss: Miss | null;
   /** 上传画面: sending, sent (its id) or failed. */
@@ -59,12 +60,13 @@ function warnBuff(lang: string) {
     setTimeout(() => audio.close(), 700);
   } catch { /* no audio device */ }
   const speech = window.speechSynthesis;
-  if (!speech) return;
+  if (!speech || speech.speaking || speech.pending) return;
   const zh = lang !== "en";
   const say = new SpeechSynthesisUtterance(zh ? "BUFF 快结束了" : "Buff ending");
   say.lang = zh ? "zh-CN" : "en-US";
   setTimeout(() => speech.speak(say), 350);
 }
+let idleSeconds = 90;
 let voiceLang = "zh";
 const listeners = new Set<() => void>();
 
@@ -110,6 +112,7 @@ async function end() {
 /** 停止共享 (or the browser's own stop): the share closes and the open run is saved. The widget stays. */
 async function stop() {
   const current = run;
+  finishFrames();
   capture?.stop();
   capture = null;
   run = null;
@@ -161,14 +164,16 @@ async function start() {
     onStep: (step) => {
       if (!run) return;
       const now = Date.now() / 1000;
+      run.idleSeconds = idleSeconds;
       addReading(run, step.reading, now);
       addEvents(run, step.events, now);
       addQuickslot(run, step.quickslot, now);
       addMapTitle(run, step.map_title);
-      board.push(step.reading ? step.buffs ?? [] : null, now);
+      board.push(step.reading ? step.buffs ?? [] : null, now, screenFighting(run, now));
       set({ readable: !!step.reading, miss: step.reading ? null : step.miss ?? null, blocked: !!step.blocked, tick: state.tick + 1 });
     },
     onEnded: () => void stop(),
+    onRecorded: (count, failed) => set({ frames: failed ? "failed" : count }),
     onError: (message) => set({ error: message, error_kind: "reader" }),
   });
   try {
@@ -214,8 +219,34 @@ async function uploadFrame() {
   }
 }
 
+const picker = (globalThis as typeof globalThis & { showDirectoryPicker?: (options: { mode: "readwrite" }) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
+
+function finishFrames() {
+  if (state.frames === "writing") {
+    set({ frames: "saving" });
+    capture?.finish();
+  } else if (state.frames === "picking") set({ frames: undefined });
+}
+
+async function recordFrames() {
+  const session = capture;
+  if (!session || !picker || run?.held) return;
+  if (state.frames === "writing") return finishFrames();
+  set({ frames: "picking" });
+  try {
+    const root = await picker.call(window, { mode: "readwrite" });
+    const dir = await root.getDirectoryHandle("grind-" + Date.now() + "-" + crypto.randomUUID(), { create: true });
+    if (session !== capture || state.frames !== "picking") return;
+    session.record(dir);
+    set({ frames: "writing" });
+  } catch (e) {
+    if (session === capture) set({ frames: (e as Error).name === "AbortError" ? undefined : "failed" });
+  }
+}
+
 function toggle() {
   if (!run) return;
+  finishFrames();
   holdRun(run, !run.held);
   set({ tick: state.tick + 1 });
 }
@@ -255,7 +286,7 @@ export function overlayRun(local: ScreenSummary, p: Priced | null, deaths = 0, e
   return {
     ...local, status: local.status as RunSummary["status"],
     character: { key: null, name: null, level: local.level, job: null }, job_name: null,
-    map_id: p?.map_id ?? null, map_name: p?.map_name ?? null, in_combat: local.status === "active",
+    map_id: p?.map_id ?? null, map_name: p?.map_name ?? null, in_combat: local.status === "active" && !!run && screenFighting(run, Date.now() / 1000),
     kills: 0, kills_per_hour: null, kills_estimated: false, deaths, exp_lost, gaps: 0,
     item_value, consume_cost, mesos_spent: 0, net, net_per_hour, net_per_hour_1m: null, cash_per_hour: null, pending_prices: 0,
     rate_history: local.rate_history.map((point) => ({ ...point, net: net_per_hour ?? 0 })),
@@ -315,7 +346,8 @@ function Guide({ close }: { close(): void }) {
 export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string; signedIn: boolean }) {
   const words = useWords(), { language } = usePreferences(), en = language === "en";
   const [settings] = useAccountGrindSettings();
-  warnSeconds = Math.max(1, settings.buff_warn_seconds ?? 3);
+  idleSeconds = settings.idle_seconds ?? 90;
+  warnSeconds = Math.max(0, settings.buff_warn_seconds ?? 3);
   buffSound = settings.buff_sound !== false;
   voiceLang = en ? "en" : "zh";
   queries = useQueryClient();
@@ -330,7 +362,7 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
   const live = run ? summary(run, now) : null;
   const held = !!run?.held;
   const missing = s.miss === "blank" ? words("画面是黑的", "Blank picture") : s.miss === "text" ? words("读不出经验", "EXP not read") : words("找不到状态栏", "No status bar");
-  const status = held ? words("已暂停", "Paused") : s.readable === false ? missing : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
+  const status = held || run?.idle ? words("已暂停", "Paused") : s.readable === false ? missing : live?.level == null ? words("读取中", "Reading") : words("记录中", "Recording");
   const card = s.widget && !s.widget.closed && live && live.level != null ? overlayRun(live, priced, run?.deaths, run?.exp_lost) : null;
   const overlayLive: Live = { alive_at: now, stale: false, runs: card ? [card] : [], finished: [], recording: true, calibration: [], characters: [] };
   const done = s.finished;
@@ -363,6 +395,9 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
             <button className="btn" onClick={toggle} data-screen-pause>{held ? words("继续", "Resume") : words("暂停", "Pause")}</button>
             <button className="btn" onClick={() => void end()} data-screen-end>{words("结束本场", "End run")}</button>
             <button className="btn" onClick={() => void stop()} data-screen-stop>{words("停止共享", "Stop sharing")}</button>
+            {picker && <button className="btn" data-screen-record disabled={held || s.frames === "picking" || s.frames === "saving"} onClick={() => void recordFrames()}>
+              {s.frames === "writing" ? words("停止录帧", "Stop frames") : words("本地无损录帧", "Save PNG frames")}
+            </button>}
             <button className="btn" disabled={!!s.upload?.busy} onClick={() => void uploadFrame()} data-screen-debug>{s.upload?.busy ? words("上传中…", "Uploading…") : words("上传画面", "Upload frame")}</button>
           </>
         ) : (
@@ -380,6 +415,10 @@ export function ScreenTracker({ csrf: token, signedIn: account }: { csrf: string
         </p>
       )}
       {s.on && s.readable === false && s.miss === "blank" && !held && <p className="error" data-screen-blank>{words("共享到的画面是黑的：游戏请改成窗口模式，或改为共享整个屏幕。", "The shared picture is blank: run the game windowed, or share the whole screen.")}</p>}
+      {s.frames === "writing" && <p>{words("正在保存共享画面到本机，约 1 GB/分钟。", "Saving shared frames locally, about 1 GB/min.")}</p>}
+      {s.frames === "saving" && <p>{words("正在写入剩余画面…", "Finishing frames…")}</p>}
+      {s.frames === "failed" && <p className="error">{words("录帧中断，请检查目录权限、磁盘空间和写入速度。", "Recording interrupted. Check permissions, free space and disk speed.")}</p>}
+      {typeof s.frames === "number" && <p data-screen-saved>{words("本地已保存", "Frames saved locally")} {s.frames}</p>}
       {s.on && s.upload?.id && <p data-screen-uploaded>{words("画面已上传，编号", "Frame uploaded, id")} {s.upload.id}</p>}
       {s.on && s.upload?.failed && <p className="error">{words("画面上传失败，请稍后再试。", "Couldn't upload the frame; try again later.")}</p>}
       {s.on && s.blocked && <p className="error" data-screen-blocked>{words("鼠标挡住了右侧的拾取消息，请把鼠标移开。", "The mouse is over the pickup messages on the right; move it away.")}</p>}

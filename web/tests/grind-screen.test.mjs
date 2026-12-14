@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { startRun, addReading, addEvents, addQuickslot, addMapTitle, endRun, summary, GAP_SECONDS } from '../../frontend/src/lib/grind-screen.ts';
+import { startRun, addReading, addEvents, addQuickslot, addMapTitle, endRun, summary, GAP_SECONDS, holdRun, screenFighting } from '../../frontend/src/lib/grind-screen.ts';
 import { EXP_TO_NEXT, expToNext } from '../../frontend/src/lib/exp-table.ts';
 
 const feed = (run, t, level, exp_percent, times = 2) => {
@@ -117,4 +117,27 @@ test('minimap titles: each spelling counted, most read first, at most 8', () => 
   addMapTitle(run, null);
   const titles = summary(run, 1).map_titles;
   assert.deepEqual(titles.map((t) => [t.name, t.count]), [['Dilapidated Tomb', 4], ['Camp 2', 3], ['Canqr 2', 2]]);
+});
+
+test('screen combat follows confirmed EXP and clears on pause', () => {
+  const run = feed(startRun(0, 'f'.repeat(32)), 0, 77, 42.45);
+  assert.equal(screenFighting(run, 1), false);
+  feed(run, 1, 77, 42.46);
+  assert.equal(screenFighting(run, 11.5), true);
+  assert.equal(screenFighting(run, 11.6), false);
+  holdRun(run, true);
+  holdRun(run, false);
+  assert.equal(screenFighting(run, 2), false);
+});
+
+test('idle timeout credits only ten seconds after gain and resumes on confirmed EXP', () => {
+  const r = feed(startRun(0), 0, 77, 42.45);
+  r.idleSeconds = 60;
+  feed(r, 10, 77, 42.46);
+  for (let t = 11; t <= 450; t++) feed(r, t, 77, 42.46);
+  assert.equal(summary(r, 451).pause_reason, 'idle');
+  assert.equal(summary(r, 451).active_seconds, 20);
+  feed(r, 452, 77, 42.47);
+  assert.equal(summary(r, 453).status, 'active');
+  assert.equal(summary(r, 453).active_seconds, 20);
 });

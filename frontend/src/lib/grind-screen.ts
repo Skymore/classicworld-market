@@ -52,6 +52,12 @@ export type ScreenRun = {
   maps: Record<string, number>;
   /** Paused by the user: readings only move the starting point, nothing counts. */
   held: boolean;
+  /** The screen cannot see attack packets. Use confirmed EXP gains for combat. */
+  lastGainAt: number | null;
+  idleSeconds: number;
+  idle: boolean;
+  clockAtGain: number;
+  idleFrom: number;
 };
 
 export function newRunId() {
@@ -63,7 +69,7 @@ export function newRunId() {
 export function startRun(now: number, id = newRunId()): ScreenRun {
   return { id, started_at: now, level: null, level_start: null, exp_percent: null, seen_at: null, last_at: now, active: 0,
     gains: [], exp: 0, exp_lost: 0, deaths: 0, pending: null, history: [], next_point: HISTORY_STEP, ended_at: null,
-    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {}, held: false };
+    mesos: 0, loot: {}, slots: Array.from({ length: 8 }, () => ({ item_id: null, count: null, pending: null })), used: {}, vitals: null, maps: {}, held: false, lastGainAt: null, idleSeconds: 90, idle: false, clockAtGain: 0, idleFrom: now };
 }
 
 const same = (a: Reading, b: Reading) => a.level === b.level && a.exp_percent === b.exp_percent;
@@ -105,7 +111,15 @@ export function addReading(run: ScreenRun, reading: Reading | null, now: number)
   if (!reading) return run;
   if (reading.hp) run.vitals = { hp: reading.hp[0], max_hp: reading.hp[1], mp: reading.mp?.[0] ?? null, max_mp: reading.mp?.[1] ?? null };
   const gap = now - run.last_at;
-  if (gap > 0 && gap <= GAP_SECONDS && run.seen_at != null && !run.held) run.active += gap;
+  // Like grind_tracker.pause("idle"), only keep ten seconds after the
+  // last gain once the account's inactivity threshold has elapsed.
+  if (!run.held && !run.idle && now - run.idleFrom > run.idleSeconds) {
+    run.idle = true;
+    run.active = Math.min(run.active, run.clockAtGain + 10);
+    run.history = run.history.filter(p => p.t <= run.started_at + run.active);
+    run.next_point = (Math.floor(run.active / HISTORY_STEP) + 1) * HISTORY_STEP;
+  }
+  if (!run.idle && gap > 0 && gap <= GAP_SECONDS && run.seen_at != null && !run.held) run.active += gap;
   run.last_at = now;
   const level = reading.level ?? run.level;
   if (level == null) return run;
@@ -141,6 +155,9 @@ export function addReading(run: ScreenRun, reading: Reading | null, now: number)
     const gain = gainBetween(current, read);
     if (gain != null && gain > 0) {
       run.exp += gain;
+      run.lastGainAt = run.idleFrom = now;
+      run.clockAtGain = run.active;
+      run.idle = false;
       run.gains.push({ a: run.active, exp: gain });
     } else if (gain != null && gain < 0) {
       run.exp_lost += -gain;
@@ -165,7 +182,7 @@ const MAX_USE_STEP = 200;
 
 /** Mesos and pickups first seen on a frame (only while the run reads the status bar). */
 export function addEvents(run: ScreenRun, events: GameEvent[] | undefined, now: number): ScreenRun {
-  if (run.ended_at != null || run.held || run.level == null || !events?.length) return run;
+  if (run.ended_at != null || run.held || run.idle || run.level == null || !events?.length) return run;
   for (const e of events) {
     if (e.kind === "mesos" && e.amount > 0 && e.amount < 100_000_000) run.mesos += e.amount;
     else if (e.kind === "item" && e.quantity > 0 && e.quantity < 10_000) {
@@ -201,7 +218,7 @@ export function addQuickslot(run: ScreenRun, slots: Slot[] | undefined, now: num
     const key = slot.item_id != null ? String(slot.item_id) : `slot${i}`;
     const row = (run.used[key] ||= { item_id: slot.item_id, slot: i, used: 0, remaining: null });
     row.remaining = read.count;
-    if (before != null && read.count < before && before - read.count <= MAX_USE_STEP) row.used += before - read.count;
+    if (!run.idle && before != null && read.count < before && before - read.count <= MAX_USE_STEP) row.used += before - read.count;
   });
   return run;
 }
@@ -231,9 +248,18 @@ export function mapTitles(run: ScreenRun): (MapTitle & { count: number })[] {
 export function holdRun(run: ScreenRun, held: boolean): ScreenRun {
   if (run.ended_at != null || run.held === held) return run;
   run.held = held;
+  run.lastGainAt = null;
+  run.idle = false;
+  run.idleFrom = run.last_at;
+  run.clockAtGain = run.active;
   run.pending = null;
   if (!held) run.slots.forEach((slot) => { slot.count = slot.pending = null; });
   return run;
+}
+
+export function screenFighting(run: ScreenRun, now: number): boolean {
+  return !run.held && run.ended_at == null && run.lastGainAt != null
+    && now >= run.lastGainAt && now - run.lastGainAt <= 10;
 }
 
 export function endRun(run: ScreenRun, now: number): ScreenRun {
@@ -244,7 +270,7 @@ export function endRun(run: ScreenRun, now: number): ScreenRun {
 /** The run in the client's summary shape (what /api/v1/grind/screen/live and /run take). */
 export function summary(run: ScreenRun, now: number) {
   const ended = run.ended_at != null;
-  const paused = !ended && (run.held || now - run.last_at > GAP_SECONDS);
+  const paused = !ended && (run.held || run.idle || now - run.last_at > GAP_SECONDS);
   const hours = run.active / 3600;
   const average = hours > 0 ? run.exp / hours : null;
   const recent = rate(run, 300);
@@ -254,7 +280,7 @@ export function summary(run: ScreenRun, now: number) {
   return {
     id: run.id,
     status: ended ? "ended" : paused ? "paused" : "active",
-    pause_reason: paused ? (run.held ? "manual" : "screen") : null,
+    pause_reason: paused ? (run.held ? "manual" : run.idle ? "idle" : "screen") : null,
     started_at: run.started_at,
     ended_at: ended ? run.ended_at : null,
     active_seconds: Math.round(run.active),
@@ -297,6 +323,7 @@ export type Step = { reading: Reading | null; miss?: Miss | null; quickslot?: Sl
 export type CaptureEvents = {
   onStep: (step: Step, ms: number) => void;
   onEnded: () => void;
+  onRecorded?: (count: number, failed: boolean) => void;
   onError: (message: string) => void;
 };
 
@@ -307,6 +334,17 @@ export class ScreenCapture {
   private worker: Worker | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = false;
+  private writing = false;
+
+  record(dir: FileSystemDirectoryHandle) {
+    if (!this.worker || this.writing) throw new Error("Recorder unavailable");
+    this.worker.postMessage({ type: "record", dir });
+    this.writing = true;
+  }
+
+  finish() {
+    if (this.writing) this.worker?.postMessage({ type: "finish" });
+  }
   private canvas: HTMLCanvasElement | null = null;
   private events: CaptureEvents;
   private spare: ArrayBuffer | null = null;
@@ -334,9 +372,16 @@ export class ScreenCapture {
     this.stream = stream;
     const track = stream.getVideoTracks()[0];
     track?.addEventListener("ended", () => { this.stop(); this.events.onEnded(); });
-    const worker = new Worker("/web/grind/reader-worker.js?v=20261210-buffs-1", { type: "module" });
+    const worker = new Worker("/web/grind/reader-worker.js?v=20261214-level-1", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
+      if (m.type === "recorded") {
+        this.writing = false;
+        if (!this.stream) worker.terminate();
+        this.events.onRecorded?.(m.count, m.failed);
+        return;
+      }
+      if (worker !== this.worker) return;
       if (m.buffer) this.spare = m.buffer;
       if (m.type === "snapshot") {
         this.shot?.(m.blob ?? null);
@@ -428,7 +473,8 @@ export class ScreenCapture {
     this.timer = null;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
-    this.worker?.terminate();
+    if (this.writing) this.finish();
+    else this.worker?.terminate();
     this.worker = null;
     if (this.video) this.video.srcObject = null;
     this.video = null;

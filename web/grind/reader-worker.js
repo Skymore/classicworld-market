@@ -7,7 +7,7 @@
 //      {type: "snapshot"}  (the last frame read, as PNG: only when the player presses 上传画面)
 // Out: {type: "ready"} | {type: "step", step, ms, size, buffer} | {type: "error", message, buffer?}
 //      | {type: "snapshot", blob}
-const READER_VERSION = '20261210-buffs-1';
+const READER_VERSION = '20261214-level-1';
 let wasm = null;
 
 const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url))
@@ -24,11 +24,56 @@ const ready = fetch(new URL('./reader.wasm?v=' + READER_VERSION, import.meta.url
 
 function read(m) {
   const bytes = new Uint8Array(m.buffer);
+  if (recording) record(m, bytes);
   const ptr = wasm.frame_buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
   const len = wasm.push(m.width, m.height, m.ts);
   const out = new Uint8Array(wasm.memory.buffer, wasm.result(), len);
   return JSON.parse(new TextDecoder().decode(out));
+}
+
+// Only the exact RGBA samples passed to WASM, including unreadable frames.
+// Keep a bounded queue. A slow disk stops recording, never the reader.
+let recording = null;
+function finish(rec, failed = false) {
+  if (recording === rec) recording = null;
+  rec.failed ||= failed;
+  rec.closing = true;
+  if (!rec.pending) postMessage({ type: 'recorded', count: rec.saved, failed: rec.failed });
+}
+async function record({ width, height, ts }, bytes, extra = false) {
+  const rec = recording;
+  if (rec.pending >= 6 || rec.bytes + width * height * 4 > 128 * 1024 * 1024) return finish(rec, true);
+  rec.pending++;
+  const size = width * height * 4;
+  rec.bytes += size;
+  try {
+    const index = String(rec.next++).padStart(8, '0');
+    const name = index + '_' + Math.round((performance.timeOrigin + ts) * 1000) + (extra ? '_extra.png' : '.png');
+    // Snapshot before the next draw or transfer back to the page.
+    let source = canvas;
+    if (!source) {
+      source = new OffscreenCanvas(width, height);
+      source.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer), width, height), 0, 0);
+    }
+    const blob = await source.convertToBlob({ type: 'image/png' });
+    const file = await rec.dir.getFileHandle(name, { create: true });
+    const out = await file.createWritable();
+    try {
+      await out.write(blob);
+      await out.close();
+    } catch (error) {
+      await out.abort().catch(() => {});
+      throw error;
+    }
+    rec.saved++;
+  } catch {
+    finish(rec, true);
+  } finally {
+    rec.pending--;
+    rec.bytes -= size;
+    if (rec.closing && !rec.pending) finish(rec);
+  }
 }
 
 let canvas = null;
@@ -41,13 +86,18 @@ async function pump(readable, every) {
     const { value: frame, done } = await reader.read();
     if (done) break;
     const ts = frame.timestamp / 1000;
-    if (ts < next || !wasm) { frame.close(); continue; }
-    next = ts + every;
+    const extra = ts < next;
+    if ((extra && !recording) || !wasm) { frame.close(); continue; }
+    if (!extra) next = ts + every;
     const width = frame.displayWidth, height = frame.displayHeight;
     if (!canvas || canvas.width !== width || canvas.height !== height) canvas = new OffscreenCanvas(width, height);
     const g = canvas.getContext('2d', { willReadFrequently: true });
     g.drawImage(frame, 0, 0);
     frame.close();
+    if (extra) {
+      record({ width, height, ts: performance.now() }, null, true);
+      continue;
+    }
     const t0 = performance.now();
     try {
       const step = read({ buffer: g.getImageData(0, 0, width, height).data.buffer, width, height, ts: performance.now() });
@@ -60,6 +110,14 @@ async function pump(readable, every) {
 
 onmessage = (ev) => {
   const m = ev.data || {};
+  if (m.type === 'record') {
+    recording = { dir: m.dir, pending: 0, next: 0, saved: 0, bytes: 0, failed: false };
+    return;
+  }
+  if (m.type === 'finish') {
+    if (recording) finish(recording);
+    return;
+  }
   if (m.type === 'track') {
     pump(m.readable, m.every || 500).catch((e) => postMessage({ type: 'error', message: 'track: ' + String((e && e.message) || e) }));
     return;

@@ -231,3 +231,15 @@ fn blank_frames_say_so() {
     assert!(read_status(&rgba(&noise, 640, 480).view(), &mut cache).is_none());
     assert_eq!(cache.miss(), Some(Miss::Label));
 }
+
+#[test]
+fn repeated_sevens_between_stride_probes() {
+    let mut gray = std::fs::read(dir().join("m1x.gray")).unwrap();
+    for y in 130..143 {
+        let x = y * 810 + 50;
+        gray.copy_within(x + 12..x + 23, x);
+    }
+    let img = rgba(&gray, 810, 155);
+    let read = read_status(&img.view(), &mut StatusCache::default()).unwrap();
+    assert_eq!(read.level, Some(77));
+}
