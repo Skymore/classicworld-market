@@ -1,6 +1,9 @@
 //! Win32 desktop. Only the UI thread accesses HWNDs. Work and backpressure
 //! are bounded; stop/close use a cancellation flag and release pending work at shutdown.
-use crate::{wide, Result};
+use crate::{
+    appearance::{self, tr},
+    wide, Result,
+};
 use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
@@ -127,7 +130,7 @@ unsafe fn choose(h: HWND, filter: &str) -> Option<PathBuf> {
     Some(OsString::from_wide(&path[..path.iter().position(|x| *x == 0)?]).into())
 }
 unsafe fn set(h: HWND, id: i32, msg: &str) {
-    SetWindowTextW(GetDlgItem(h, id), wide(msg).as_ptr());
+    SetWindowTextW(GetDlgItem(h, id), wide(tr(msg)).as_ptr());
 }
 fn work(
     id: usize,
@@ -209,6 +212,29 @@ pub fn settings_warning() {
         );
     }
 }
+unsafe fn apply_appearance(h: HWND) {
+    appearance::refresh();
+    SetWindowTextW(h, wide(tr("OneBanana    /    Rust 测试版 0.8.37")).as_ptr());
+    for (i, label) in ACTIONS.iter().enumerate() {
+        set(h, i as i32 + 1, label)
+    }
+    for (id, label) in [
+        (14, "跨房扫描"),
+        (16, "查询物价"),
+        (17, "采集身份"),
+        (18, "回环兼容"),
+        (19, "修复历史"),
+        (20, "设置与估价"),
+    ] {
+        set(h, id, label)
+    }
+    RedrawWindow(
+        h,
+        null(),
+        null_mut(),
+        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+    );
+}
 unsafe fn apply_keys(h: HWND) {
     let s = crate::settings::current();
     for i in 11..=13 {
@@ -223,7 +249,7 @@ unsafe fn apply_keys(h: HWND) {
     .enumerate()
     {
         let id = index as i32 + 11;
-        set(h, id, &format!("{label}  {key}"));
+        set(h, id, &format!("{}  {key}", tr(label)));
         if let Ok(Some((mods, vk))) = crate::settings::binding(key) {
             if RegisterHotKey(h, id, mods | MOD_NOREPEAT, vk) == 0 {
                 set(h, STATUS, "部分热键被占用，请用下方按钮操作。")
@@ -306,10 +332,16 @@ unsafe fn settings_action(h: HWND, id: usize) -> Result<()> {
     use crate::settings::Settings;
     let edit = GetDlgItem(h, OUTPUT);
     if id == 21 {
-        let Some(path) = choose(h, "旧版刷图设置\0*.json\0") else {
+        let Some(path) = choose(h, "旧版刷图或桌面设置\0*.json\0") else {
             return Ok(());
         };
-        let s = Settings::read(&path)?;
+        let len = GetWindowTextLengthW(edit);
+        if !(1..=262144).contains(&len) {
+            return Err("设置长度不合法".into());
+        }
+        let mut data = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(edit, data.as_mut_ptr(), len + 1);
+        let s = Settings::parse(&String::from_utf16(&data[..n as usize])?)?.import(&path)?;
         set(h, OUTPUT, &s.text()?);
         set(h, STATUS, "已预览，保存后才应用到测试版。");
         return Ok(());
@@ -334,6 +366,7 @@ unsafe fn settings_action(h: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         s.save()?;
+        apply_appearance(h);
     }
     let editing = id == 20;
     EDITING.with(|v| v.set(editing));
@@ -364,7 +397,7 @@ unsafe fn settings_action(h: HWND, id: usize) -> Result<()> {
     }
     if editing {
         set(h, TITLE, "设置与估价");
-        set(h, STATUS, "修改 JSON 或导入旧版 grind 下的 settings.json");
+        set(h, STATUS, "编辑 JSON 或导入刷图、桌面设置");
         set(h, OUTPUT, &crate::settings::current().text()?);
         SetFocus(edit);
     } else {
@@ -644,6 +677,7 @@ unsafe fn refresh(h: HWND) {
         if done && MONITORING.with(|v| v.replace(false)) {
             KillTimer(h, 3);
             let _ = crate::settings::init();
+            apply_appearance(h);
             ShowWindow(h, SW_RESTORE);
             apply_keys(h);
             apply_overlay(h);
@@ -736,7 +770,42 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             SetBkColor(w as HDC, 0);
             GetStockObject(BLACK_BRUSH) as isize
         }
-        WM_CTLCOLORSTATIC => {
+        WM_SETTINGCHANGE => {
+            appearance::refresh();
+            RedrawWindow(
+                h,
+                null(),
+                null_mut(),
+                RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+            0
+        }
+        WM_ERASEBKGND if appearance::dark() => {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(h, &mut rect);
+            FillRect(w as HDC, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+            1
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
+            if appearance::dark() && HUD.with(Cell::get) != l as HWND =>
+        {
+            SetTextColor(
+                w as HDC,
+                if GetDlgCtrlID(l as HWND) == TITLE {
+                    0x7be4ff
+                } else {
+                    0xf4f4f4
+                },
+            );
+            SetBkColor(w as HDC, 0);
+            GetStockObject(BLACK_BRUSH) as isize
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
             SetTextColor(
                 dc,
@@ -756,6 +825,7 @@ pub fn run(test: bool) -> Result<()> {
     // SAFETY: class/window, controls and fonts are created on this thread.
     // Windows owns child lifetimes. Fonts are kept alive until WM_DESTROY.
     unsafe {
+        appearance::refresh();
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let scale = |px: i32| MulDivLocal::scale(px);
         let instance = GetModuleHandleW(null());
@@ -774,7 +844,7 @@ pub fn run(test: bool) -> Result<()> {
         let win = CreateWindowExW(
             0,
             cls.as_ptr(),
-            wide("OneBanana    /    Rust 测试版 0.8.37").as_ptr(),
+            wide(tr("OneBanana    /    Rust 测试版 0.8.37")).as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -813,7 +883,7 @@ pub fn run(test: bool) -> Result<()> {
                 let child = CreateWindowExW(
                     0,
                     wide(kind).as_ptr(),
-                    wide(text).as_ptr(),
+                    wide(tr(text)).as_ptr(),
                     WS_CHILD | WS_VISIBLE | style,
                     x,
                     y,

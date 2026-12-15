@@ -19,7 +19,7 @@
 
 ## 设置与估价
 
-在“设置与估价”编辑 JSON，也可以点“导入旧设置”预览原版 grind 下的 settings.json。确认后点“保存设置”，取消则放弃。未指定的字段使用默认值，未知字段不会复制。保存会覆盖测试版设置。请在回放前确认所选口径。
+在“设置与估价”编辑 JSON，也可以点“导入旧设置”预览原版 grind 下的 settings.json。确认后点“保存设置”，取消则放弃。也支持导入 desktop-settings.json。可连续预览两份文件再保存，两个设置组独立合并。theme 支持 light、dark、system，language 支持 zh、en、ko、system。主窗口菜单和导航跟随语言设置，详细统计、警告和确认框仍使用中文。刷图文件中未指定的刷图字段使用默认值，未知字段不会复制。保存会覆盖测试版设置。请在回放前确认所选口径。
 
 - price_basis 可选 typical（行情）、npc（回收价）或 none（不使用参考价）。loot_prices 和 use_prices 分别指定掉落与消耗的单价，键为物品编号。exclude_enabled 打开后，exclude_loot 与 exclude_used 优先排除指定编号。以下是部分字段示例，请按需替换对应字段。
 

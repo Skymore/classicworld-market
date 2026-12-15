@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod alerts;
+mod appearance;
 mod assist;
 mod bindings;
 mod bridge;
@@ -76,7 +77,7 @@ fn main() -> Result<()> {
             println!("OneBanana settings OK")
         }
         Some("--import-settings") => {
-            settings::Settings::read(path()?)?.save()?;
+            settings::current().import(path()?)?.save()?;
             println!("OneBanana settings saved")
         }
         Some("--settings") => println!("{}", settings::current().text()?),

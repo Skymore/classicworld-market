@@ -154,6 +154,8 @@ pub fn binding(s: &str) -> Result<Option<(u32, u32)>> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: String,
+    pub language: String,
     pub price_basis: String,
     pub loot_prices: BTreeMap<u32, f64>,
     pub use_prices: BTreeMap<u32, f64>,
@@ -188,6 +190,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: "system".into(),
+            language: "zh".into(),
             price_basis: "typical".into(),
             loot_prices: Default::default(),
             use_prices: Default::default(),
@@ -257,6 +261,11 @@ impl Settings {
         if v.get("drop_voice").is_none() {
             s.drop_voice = s.buff_sound
         }
+        if !matches!(s.theme.as_str(), "light" | "dark" | "system")
+            || !matches!(s.language.as_str(), "system" | "zh" | "en" | "ko")
+        {
+            return Err("主窗口主题或语言不支持".into());
+        }
         if !matches!(s.price_basis.as_str(), "typical" | "none" | "npc")
             || !(2..=20).contains(&s.start_events)
             || !(1..=3600).contains(&s.start_window)
@@ -319,6 +328,40 @@ impl Settings {
             return Err("设置文件过大".into());
         }
         Self::parse(&fs::read_to_string(path)?)
+    }
+    // Desktop preferences and grind settings used to be separate files.
+    // Import either one without resetting the other, regardless of order.
+    fn merge_import(&self, input: &str) -> Result<Self> {
+        let imported = Self::parse(input)?;
+        let v: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
+        let schema = serde_json::to_value(Self::default())?;
+        let grind = v
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !matches!(k.as_str(), "theme" | "language") && schema.get(k).is_some());
+        let mut next = if grind {
+            imported.clone()
+        } else {
+            self.clone()
+        };
+        next.theme = if v.get("theme").is_some() {
+            imported.theme
+        } else {
+            self.theme.clone()
+        };
+        next.language = if v.get("language").is_some() {
+            imported.language
+        } else {
+            self.language.clone()
+        };
+        Ok(next)
+    }
+    pub fn import(&self, path: &Path) -> Result<Self> {
+        if fs::metadata(path)?.len() > 262144 {
+            return Err("设置文件过大".into());
+        }
+        self.merge_import(&fs::read_to_string(path)?)
     }
     pub fn text(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(self)?.replace('\n', "\r\n"))
@@ -383,6 +426,19 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_import_is_independent() {
+        let a = Settings::default()
+            .merge_import(r#"{"auto_buff":true,"price_basis":"npc"}"#)
+            .unwrap();
+        let b = a
+            .merge_import(r#"{"language":"ko","theme":"dark","other":"unused"}"#)
+            .unwrap();
+        assert!(b.auto_buff && b.price_basis == "npc" && b.theme == "dark" && b.language == "ko");
+        let c = b.merge_import(r#"{"price_basis":"none"}"#).unwrap();
+        assert!(c.theme == "dark" && c.language == "ko" && !c.auto_buff);
+        assert!(c.merge_import(r#"{"language":"bad"}"#).is_err());
+    }
     #[test]
     fn legacy_and_price_priority() {
         let s=Settings::parse(r#"{"buff_warn_seconds":10,"buff_sound":false,"exclude_enabled":true,"exclude_loot":[2,1,1,null,false,-1],"loot_prices":{"1":199,"3":0},"unused_secret":"x"}"#).unwrap();
