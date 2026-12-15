@@ -9,14 +9,14 @@ import time
 import uuid
 from pathlib import Path
 from capture_feed import BACKENDS
-from game_transport import Stream, LIMIT
+from game_transport import Stream, LIMIT, cw_transport
 from receive_source import Sniffer, SNIFF_RECV_ONLY
 from market_frames import Decoder, ClientDecoder
 from market_proxy import Session
 from market_inventory import Inventory
 
 # Shown when the WinDivert copy is unavailable and only native capture runs.
-LOCAL_UNAVAILABLE = '加速器连接不可用'
+LOCAL_UNAVAILABLE = '驱动补充采集不可用，正在使用 Windows 原生采集'
 
 
 def packet(raw):
@@ -366,6 +366,25 @@ class Collector:
             if self.write_status(status,state):self.last_status=now
 
 
+def native_receiver():
+    return cw_transport.Receiver() if cw_transport else None
+
+
+def native_datagram(row):
+    """Resolve headerless IPv6 only against current game-owned endpoints."""
+    raw, local, sender = row
+    if not local:
+        return raw
+    if (len(raw) >= 60 and raw[0] >> 4 == 6 and
+            int.from_bytes(raw[4:6], 'big') + 40 == len(raw)):
+        return raw
+    if len(raw) < 20 or not 20 <= (raw[12] >> 4)*4 <= len(raw):
+        return None
+    from game_transport import connections
+    flows = connections(connecting=True, force=bool(raw[13] & 2))
+    return cw_transport.restore_v6(raw, local, sender, list(flows)) if flows else None
+
+
 class WindowsSniffer:
     """Receive IP copies through Winsock; never bind any send/injection API."""
     mode='windows-raw-receive-only'
@@ -380,35 +399,40 @@ class WindowsSniffer:
         self.sockets=[];self.handle=True;self.accept=accept
         self.received_datagrams=0;self.matched_datagrams=0
         self.tcp_datagrams=0;self.game_outbound_datagrams=0
-        stats=psutil.net_if_stats()
-        for name,addresses in psutil.net_if_addrs().items():
-            if not stats.get(name) or not stats[name].isup:continue
-            for address in addresses:
-                if address.family!=socket.AF_INET:continue
-                ip=ipaddress.ip_address(address.address)
-                if ip.is_loopback or ip.is_link_local or ip.is_unspecified:continue
-                sock=None
-                try:
-                    sock=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_IP)
-                    sock.bind((str(ip),0));sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4*1024*1024)
-                    sock.ioctl(socket.SIO_RCVALL,getattr(socket,'RCVALL_IPLEVEL',3))
-                    self.sockets.append(sock)
-                except OSError:
-                    if sock:sock.close()
-        # Optional IPv6, loopback and newly added interface coverage.
+        self.receiver = native_receiver()
+        self.native_status = None
+        if self.receiver is not None:
+            self.native_status = self.receiver.status()
+        else:
+            # Compatibility for unfrozen Python tools without a compiled extension.
+            stats=psutil.net_if_stats()
+            for name,addresses in psutil.net_if_addrs().items():
+                if not stats.get(name) or not stats[name].isup:continue
+                for address in addresses:
+                    if address.family!=socket.AF_INET:continue
+                    ip=ipaddress.ip_address(address.address)
+                    if ip.is_loopback or ip.is_link_local or ip.is_unspecified:continue
+                    sock=None
+                    try:
+                        sock=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_IP)
+                        sock.bind((str(ip),0));sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4*1024*1024)
+                        sock.ioctl(socket.SIO_RCVALL,getattr(socket,'RCVALL_IPLEVEL',3))
+                        self.sockets.append(sock)
+                    except OSError:
+                        if sock:sock.close()
         self.local_packets=queue.Queue(maxsize=8192)
         self.local_error=None;self.local_sniffer=None;self.degraded=None;self.local_dropped=0
         if native_only:
-            self.mode = 'windows-native-ipv4'
-            if not self.sockets:
-                raise OSError('No active native IPv4 capture interface')
+            self.mode = 'windows-native-dual-stack' if self.receiver is not None else 'windows-native-ipv4'
+            if not self.available():
+                raise OSError('No accessible native IP capture interface')
             return
         try:
             self.local_sniffer=Sniffer('tcp')
         except Exception as error:
             # Antivirus or another WinDivert version can block the driver.
-            # Native receive still covers direct IPv4 game connections.
-            if not self.sockets:
+            # Continue receiving on every interface that accepted a raw binding.
+            if not self.available():
                 self.close()
                 raise
             self.degrade(error)
@@ -430,6 +454,9 @@ class WindowsSniffer:
                 if self.handle is not None:self.local_error=error
         self.local_thread=threading.Thread(target=receive_local,daemon=True)
         self.local_thread.start()
+    def available(self):
+        return bool(self.sockets or self.native_status and sum(self.native_status[:2]))
+
     def degrade(self,error):
         """Stop only the WinDivert copy; native receive keeps running."""
         self.degraded=LOCAL_UNAVAILABLE
@@ -447,24 +474,37 @@ class WindowsSniffer:
         while self.handle is not None:
             if self.local_error:
                 error,self.local_error=self.local_error,None
-                if not self.sockets:raise error
+                if not self.available() and self.receiver is None:raise error
                 self.degrade(error)
             try:
                 raw=self.local_packets.get_nowait()
+                if self.accept is game_packet and raw[1][1] == 'client':
+                    self.game_outbound_datagrams += 1
                 self.received_datagrams+=1
                 self.matched_datagrams+=1
                 self.tcp_datagrams+=1
                 return raw
             except queue.Empty:pass
-            if not self.sockets:
+            receiver = getattr(self, 'receiver', None)
+            if receiver is not None:
+                row = receiver.poll()
+                self.native_status = receiver.status()
+                if row is None:
+                    continue
+                raw = native_datagram(row)
+                if raw is None:
+                    continue
+                datagrams = (raw,)
+            elif self.sockets:
+                ready, _, _ = select.select(self.sockets, [], [], .05)
+                datagrams = (sock.recv(65535) for sock in ready)
+            else:
                 time.sleep(.05)
                 continue
-            ready,_,_=select.select(self.sockets,[],[],0.05)
-            for sock in ready:
-                raw=sock.recv(65535)
+            for raw in datagrams:
                 parsed=None
                 self.received_datagrams+=1
-                if len(raw)>=40 and raw[0]>>4==4 and raw[9]==6:
+                if len(raw)>=40 and ((raw[0]>>4==4 and raw[9]==6) or raw[0]>>4==6):
                     self.tcp_datagrams+=1
                     from game_transport import tcp_packet
                     parsed=tcp_packet(raw)
@@ -482,6 +522,8 @@ class WindowsSniffer:
     def close(self):
         import socket
         self.handle=None
+        # The receive thread holds the final reference only until poll returns.
+        self.receiver=None
         if getattr(self,'local_sniffer',None):self.local_sniffer.close()
         if getattr(self,'local_thread',None):self.local_thread.join(timeout=2)
         for sock in self.sockets:
@@ -600,8 +642,10 @@ def run(folder, seconds=0, backend=BACKENDS[0], stop_event=None, on_event=None, 
             collector.tick()
             if backend!='windivert' and collector.last_status!=previous_status:
                 diagnostic=collector.folder/'native_health.json'
+                status = getattr(sniffer, 'native_status', None)
+                native = dict(zip(('ipv4', 'ipv6', 'loopback', 'bind_failures', 'last_error', 'changes'), status or ()))
                 collector.write_status(diagnostic,dict(time=time.time(),reader_alive=thread.is_alive(),
-                    sockets=len(sniffer.sockets),received_datagrams=sniffer.received_datagrams,
+                    interfaces=native,sockets=sum(status[:2]) if status else len(sniffer.sockets),received_datagrams=sniffer.received_datagrams,
                     matched_datagrams=sniffer.matched_datagrams,tcp_datagrams=sniffer.tcp_datagrams,
                     game_outbound_datagrams=sniffer.game_outbound_datagrams,
                     local_capture='disabled' if backend=='native' else sniffer.degraded or 'ok',local_dropped=sniffer.local_dropped))

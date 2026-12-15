@@ -95,6 +95,7 @@ def build_transport(root, source, output):
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target,
                     '--target-dir', str(crate / 'target')], cwd=crate, env=env, check=True)
     shutil.copy2(crate / 'target' / target / 'release/cw_transport.dll', source / 'cw_transport.pyd')
+    shutil.copy2(crate / 'target' / target / 'release/classicworld-transport.exe', output / 'ClassicWorldProbe.exe')
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target],
         cwd=crate, env=env))
@@ -147,7 +148,7 @@ def python_notices(bundle):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--scanner',type=Path,default=Path(__file__).parent/'scanner')
-    parser.add_argument('--native-preview', action='store_true', help='Isolated IPv4 preview without driver or automatic upgrades')
+    parser.add_argument('--native-preview', action='store_true', help='Isolated dual-stack preview without driver or automatic upgrades')
     parser.add_argument('--windivert',type=Path)
     parser.add_argument('--windivert-source',type=Path)
     args=parser.parse_args()
@@ -196,7 +197,7 @@ def main():
     for name in ('web','tools/market_bot_templates','desktop_ui','assets/sweep'):
         command += ['--add-data',f'{source/name};{name}']
     if args.native_preview:
-        (source/'native-only').write_text('IPv4', encoding='ascii')
+        (source/'native-only').write_text('dual-stack', encoding='ascii')
         command += ['--add-data',f'{source/"native-only"};.']
     else:
         command += ['--add-binary',f'{driver/"WinDivert.dll"};vendor/windivert/WinDivert-2.2.2-A/x64',
@@ -221,6 +222,7 @@ def main():
         shutil.copy2(root/name,bundle/name)
     shutil.copy2(root/'msnet_reference/LICENSE',bundle/'COPYING.msnet')
     shutil.copy2(output/'COPYING.Rust',bundle/'COPYING.Rust')
+    shutil.copy2(output/'ClassicWorldProbe.exe',bundle/'ClassicWorldProbe.exe')
     shutil.copy2(args.scanner/'THIRD_PARTY_NOTICES.md',bundle/'SCANNER_NOTICES.md')
     python_notices(bundle)
     if not args.native_preview:

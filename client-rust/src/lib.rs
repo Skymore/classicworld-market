@@ -1,6 +1,63 @@
 // PyO3 0.22 wrappers convert PyErr into PyErr.
 #![allow(clippy::useless_conversion)]
-//! Receive-only primitives. No sockets, file access, thread creation or callbacks.
+//! Read-only client transport bindings.
+mod facts;
+mod history;
+mod ip;
+#[cfg(windows)]
+mod native;
+mod protocol;
+
+#[cfg(windows)]
+#[pyclass(module = "cw_transport")]
+struct Receiver(native::Source);
+
+#[cfg(windows)]
+#[pymethods]
+impl Receiver {
+    #[new]
+    fn new() -> PyResult<Self> {
+        Ok(Self(native::Source::new()?))
+    }
+    fn status(&self) -> (usize, usize, usize, usize, i32, u64) {
+        let (v4, v6, local) = self.0.counts();
+        (
+            v4,
+            v6,
+            local,
+            self.0.failed,
+            self.0.last_error,
+            self.0.changes,
+        )
+    }
+    fn poll<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<Option<(Bound<'py, PyBytes>, String, String)>> {
+        let Some(d) = py.allow_threads(|| self.0.poll())? else {
+            return Ok(None);
+        };
+        let (local, sender) = if d.local.is_ipv4() {
+            (String::new(), String::new())
+        } else {
+            (d.local.to_string(), d.sender.to_string())
+        };
+        Ok(Some((PyBytes::new_bound(py, &d.data), local, sender)))
+    }
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn restore_v6<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    local: &str,
+    sender: &str,
+    flows: Vec<native::Flow>,
+) -> Option<Bound<'py, PyBytes>> {
+    native::restore_v6(data, local.parse().ok()?, sender.parse().ok()?, &flows)
+        .map(|packet| PyBytes::new_bound(py, &packet))
+}
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -132,34 +189,86 @@ impl Stream {
     }
 }
 
-// IV update adapted from probe_session_crypto.py (MapleLib, GPL-3.0-or-later,
-// Copyright 2009, 2010, 2015 Snow and haha01haha01). See COPYING.MapleLib.
+fn fixed<const N: usize>(input: &[u8]) -> PyResult<&[u8; N]> {
+    input
+        .try_into()
+        .map_err(|_| PyValueError::new_err("Invalid protocol parameter length"))
+}
+
+type Decoded<'a> = (Bound<'a, PyBytes>, Bound<'a, PyBytes>);
+
 #[pyfunction]
 fn decode_server<'py>(
     py: Python<'py>,
     wire: &[u8],
     iv: &[u8],
     shuffle: &[u8],
-) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    if iv.len() != 4 || shuffle.len() != 256 || wire.len() > 65535 {
+) -> PyResult<Decoded<'py>> {
+    if wire.len() > 65535 {
         return Err(PyValueError::new_err("Invalid server frame"));
     }
+    decode_body(py, wire, iv, shuffle, None)
+}
+
+#[pyfunction]
+#[pyo3(signature=(data,iv,shuffle,key=None))]
+fn read_frame<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    iv: &[u8],
+    shuffle: &[u8],
+    key: Option<&[u8]>,
+) -> PyResult<Option<Decoded<'py>>> {
+    let n = protocol::header(data, fixed(iv)?, key.is_some()).ok_or_else(|| {
+        PyValueError::new_err(if key.is_some() {
+            "Client frame/IV mismatch"
+        } else {
+            "Frame/IV mismatch; reconnect required"
+        })
+    })?;
+    data.get(4..4 + n)
+        .map(|wire| decode_body(py, wire, iv, shuffle, key))
+        .transpose()
+}
+
+fn decode_body<'py>(
+    py: Python<'py>,
+    wire: &[u8],
+    iv: &[u8],
+    shuffle: &[u8],
+    key: Option<&[u8]>,
+) -> PyResult<Decoded<'py>> {
+    let iv = fixed(iv)?;
+    let key = key.map(fixed).transpose()?;
+    let next = protocol::advance(iv, fixed(shuffle)?);
     let plain = PyBytes::new_bound_with(py, wire.len(), |out| {
-        for (dst, src) in out.iter_mut().zip(wire) {
-            *dst = src.wrapping_sub(iv[0]);
-        }
+        protocol::decode(out, wire, iv, key);
         Ok(())
     })?;
-    let mut s = [0xf2u8, 0x53, 0x50, 0xc6];
-    for &b in iv {
-        let lookup = shuffle[b as usize];
-        s[0] = s[0].wrapping_add(shuffle[s[1] as usize]).wrapping_sub(b);
-        s[1] = s[1].wrapping_sub(s[2] ^ lookup);
-        s[2] ^= shuffle[s[3] as usize].wrapping_add(b);
-        s[3] = s[3].wrapping_sub(s[0]).wrapping_add(lookup);
-        s = u32::from_le_bytes(s).rotate_left(3).to_le_bytes();
-    }
-    Ok((plain, PyBytes::new_bound(py, &s)))
+    Ok((plain, PyBytes::new_bound(py, &next)))
+}
+
+#[pyfunction]
+#[pyo3(signature=(data,iv,shuffle,client,attempts,start=None))]
+fn alignment<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    iv: &[u8],
+    shuffle: &[u8],
+    client: bool,
+    attempts: usize,
+    start: Option<usize>,
+) -> PyResult<Option<(usize, usize, Bound<'py, PyBytes>)>> {
+    let iv = *fixed(iv)?;
+    let table = fixed(shuffle)?;
+    Ok(py
+        .allow_threads(|| protocol::align(data, iv, table, client, start, attempts))
+        .map(|(at, lost, key)| (at, lost, PyBytes::new_bound(py, &key))))
+}
+
+#[pyfunction]
+fn equipment_ends(body: &[u8], count: usize, capacity: u16) -> Option<Vec<usize>> {
+    protocol::equipment(body, count, capacity)
 }
 
 // Fast path for FrameLog's schema only. Commands, old formats and malformed
@@ -198,7 +307,18 @@ fn frame_record<'py>(py: Python<'py>, line: &[u8]) -> PyResult<Option<Bound<'py,
 
 #[pymodule]
 fn cw_transport(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(windows)]
+    {
+        module.add_class::<Receiver>()?;
+        module.add_function(wrap_pyfunction!(restore_v6, module)?)?;
+    }
+    facts::install(module)?;
+    module.add_class::<history::Recording>()?;
+    module.add_function(wrap_pyfunction!(ip::tcp_header, module)?)?;
     module.add_class::<Stream>()?;
+    module.add_function(wrap_pyfunction!(read_frame, module)?)?;
+    module.add_function(wrap_pyfunction!(alignment, module)?)?;
+    module.add_function(wrap_pyfunction!(equipment_ends, module)?)?;
     module.add_function(wrap_pyfunction!(decode_server, module)?)?;
     module.add_function(wrap_pyfunction!(frame_record, module)?)?;
     Ok(())

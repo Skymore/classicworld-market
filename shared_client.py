@@ -423,6 +423,13 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
             raise RuntimeError('Missing Rust transport')
         if cw_transport is not None:
             from probe_session_crypto import shuffle
+            from classicworld_codec import AES_KEY, frame_header
+            incoming = frame_header(len(plain), iv) + aes_payload(plain, iv)
+            assert cw_transport.read_frame(incoming, iv, shuffle, AES_KEY) == (plain, advance(iv))
+            assert cw_transport.shop_candidates(bytes(8)) == []
+            assert cw_transport.stat_values(bytes(11), {}) is None
+            if sys.platform == 'win32':
+                assert hasattr(cw_transport, 'Receiver')
             stream = Stream(0xffffffff)
             assert stream.feed(0, b'b', 0) == b''
             assert stream.feed(0xffffffff, b'a', 1) == b'ab'

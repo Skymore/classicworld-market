@@ -23,6 +23,14 @@ from pathlib import Path
 
 from character_snapshot import character_shift
 
+try:
+    import cw_transport
+except ModuleNotFoundError as error:
+    if error.name != 'cw_transport':
+        raise
+    cw_transport = None
+
+
 STAT = 0x7E
 MAP_ENTRY = (0x1A6, 0x1A9)
 MESO_BIT = 18
@@ -132,6 +140,8 @@ def parse_stat(data, sizes):
     Exactly the tail must remain; anything else means the sizes are wrong
     for this frame, and nothing is returned.
     """
+    if cw_transport and isinstance(data, bytes) and type(sizes) is dict:
+        return cw_transport.stat_values(data, sizes)
     header = stat_header(data)
     if header is None:
         return None
@@ -259,10 +269,19 @@ def hit_by(data, rule, character_id):
     return u32(data, owner.get('offset', 2))
 
 
+_STANDARD_PICKUP = verified_profile()['pickup']
+
+
 def pickup(data, rule):
     """('item', id, quantity) or ('mesos', amount) from a gained-something message."""
     if not rule.get('confirmed') or opcode(data) != rule.get('opcode'):
         return None
+    if cw_transport and rule == _STANDARD_PICKUP:
+        result = cw_transport.pickup(bytes(data))
+        if result is None:
+            return None
+        value, quantity = result
+        return ('mesos', value) if quantity is None else ('item', value, quantity)
     kind = rule.get('kind_offset', 2)
     if len(data) <= kind or data[kind] != rule.get('kind_value', 0):
         return None
@@ -297,6 +316,8 @@ def consume_request(index, data, rule):
         at = 7
     else:
         return None
+    if cw_transport:
+        return cw_transport.consume(bytes(data), at)
     slot = int.from_bytes(data[at:at+2], 'little')
     item = u32(data, at + 2)
     if 1 <= slot <= 1000 and item // 10000 in (200, 201, 202) and u32(data, at + 6) == 1:
@@ -309,7 +330,10 @@ def experience_message(data, profile):
     rule = profile.get('experience') or {}
     if not rule or opcode(data) != rule.get('opcode') or len(data) < 8 or data[2] != rule.get('kind_value'):
         return None
-    return u32(data, rule.get('gain_offset', 4))
+    offset = rule.get('gain_offset', 4)
+    if cw_transport and type(offset) is int and 0 <= offset < len(data):
+        return cw_transport.gain(bytes(data), offset)
+    return u32(data, offset)
 
 
 def client_action(index, data, rule):
@@ -346,6 +370,8 @@ def drop(data):
     are not in this message: they are known only once it is picked up."""
     # Since the 2026-11-18 game update the message is 11 bytes longer for items (126 or 134)
     # and 3 for mesos (118); every field read here kept its place (game_opcodes).
+    if cw_transport:
+        return cw_transport.ground_drop(bytes(data))
     if opcode(data) != DROP or len(data) not in (115, 123, 118, 126, 134) or data[2] != 0 or data[8] not in (0, 1):
         return None
     mesos = data[8] == 1
@@ -366,6 +392,11 @@ def leave(data):
     each), 2 a character picked it up (its ID at 7; 11 bytes), 5 a character's pet
     did (the owner at 7, then the pet's slot; 15 bytes). Returns dict(object, how,
     taker) with how 'expired', 'gone', 'picked' or 'pet', or None."""
+    if cw_transport:
+        event = cw_transport.ground_leave(bytes(data))
+        if event is None:
+            return None
+        return dict(object=event[0], how=event[1], taker=event[2])
     if opcode(data) != LEAVE or len(data) < 7:
         return None
     how = {(0, 7): 'expired', (1, 7): 'gone', (2, 11): 'picked', (5, 15): 'pet'}.get((data[6], len(data)))
@@ -398,6 +429,8 @@ def parse_buff(data, rule):
     start = rule.get('start', 126)
     if start != 126 or len(data) < 157:
         return None
+    if cw_transport:
+        return cw_transport.buff(bytes(data))
     bits = sum(b.bit_count() for b in data[2:start])
     # Focus, Rage and Haste carry two 36-byte stat records, not adjacent
     # source/duration pairs. The timestamp between them is not a duration.

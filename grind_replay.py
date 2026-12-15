@@ -52,7 +52,7 @@ class ReplayTracker(Tracker):
 # r19: the 2026-12-09 game's numbers (game_opcodes), runs since had no map or character.
 # r21: n=5 recovers December store pairs left unmapped in n=4.
 # r22: Rust frame decoder and recording reader. Same opcode and accounting rules.
-REPLAY_VERSION = 'r22-2026-12-15'
+REPLAY_VERSION = 'r23-2026-12-15'
 
 
 def file_start(path):
@@ -210,6 +210,28 @@ def apply_frame(tracker, inventories, record, session, payload):
     tracker.observe(session, payload, inventory)
 
 
+def replay_rows(path, size):
+    """Yield uncompressed cursor, row (or raw line), and optional decoded payload."""
+    path = current_path(path)
+    if path.name.endswith('.gz'):
+        from grind_frames import frame_record
+        if frame_record is not None:
+            import cw_transport
+            import game_opcodes
+            limit = None if size == float('inf') else size
+            reader = cw_transport.Recording(path, game_opcodes.LATEST, limit)
+            while batch := reader.batch():
+                yield from batch
+            return
+    with open_frames(path) as stream:
+        while stream.tell() < size:
+            line = stream.readline()
+            offset = stream.tell()
+            if offset > size or not line.endswith(b'\n'):
+                break
+            yield offset, line, None
+
+
 def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=()):
     """One stretch, forward, in a fresh tracker: (runs, first, last, frames, repair),
     or None when stopped. `saved`: see ReplayTracker."""
@@ -220,59 +242,56 @@ def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=(
         inventories, first, last = {}, {}, {}
         ticks = count = 0
         for path, size in group:
-            with open_frames(current_path(path)) as stream:
-                while stream.tell() < size:
-                    line = stream.readline()
-                    if stream.tell() > size or not line.endswith(b'\n'):
-                        break
-                    if stop is not None and stop.is_set():
-                        return None
-                    try:
-                        record = parse_record(line)
-                        if record.get('a') in ('pause', 'resume', 'toggle', 'end'):
-                            clock[0] = max(clock[0], float(record['t']))
-                            write_json(Path(temporary) / 'grind/command.json',
-                                       dict(id=f'replay-{frame_name(path)}-{stream.tell()}', action=record['a'], at=clock[0]))
-                            tracker.command(clock[0])
-                            for character in tracker.characters.values():
-                                if character.key:
-                                    last[character.key] = clock[0]
-                            continue
-                        stamp, session = float(record['t']), str(record['s'])
-                        payload = server_payload(record)
-                    except (ValueError, KeyError, TypeError):
-                        continue
-                    if stamp < now - RETENTION_SECONDS:
-                        continue
-                    # Older logs omitted UI commands. Preserve explicit saved
-                    # end boundaries rather than inventing new combined runs.
-                    while boundaries and boundaries[-1][0] <= stamp:
-                        end, start, key = boundaries.pop()
+            for offset, row, payload in replay_rows(path, size):
+                if stop is not None and stop.is_set():
+                    return None
+                try:
+                    record = parse_record(row) if payload is None else row
+                    if record.get('a') in ('pause', 'resume', 'toggle', 'end'):
+                        clock[0] = max(clock[0], float(record['t']))
+                        write_json(Path(temporary) / 'grind/command.json',
+                                   dict(id=f'replay-{frame_name(path)}-{offset}', action=record['a'], at=clock[0]))
+                        tracker.command(clock[0])
                         for character in tracker.characters.values():
-                            run = character.run
-                            if (character.key == key and run
-                                    and min(abs(run.started_at - start), abs((run.chain_started or 0) - start)) <= 5):
-                                clock[0] = end
-                                tracker.end(character, end)
-                    clock[0] = max(clock[0], stamp)
-                    count += 1
-                    if clock[0] - ticks >= 5:
-                        tracker.tick()
-                        ticks = clock[0]
-                    if record.get('c'):
-                        character = tracker.characters.get(session)
-                        if character is None:
-                            continue
-                        if record.get('i') is not None and character.table is None:
-                            character.table = []  # Mapping index was saved with the frame.
-                    apply_frame(tracker, inventories, record, session, payload)
-                    if not record.get('c'):
-                        character = tracker.characters.get(session)
-                        if character and character.character_id:
-                            key = character.key
-                            first.setdefault(key, stamp)
-                            last[key] = stamp
-                    repair.frame(tracker, stamp, session)
+                            if character.key:
+                                last[character.key] = clock[0]
+                        continue
+                    stamp, session = float(record['t']), str(record['s'])
+                    if payload is None:
+                        payload = server_payload(record)
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if stamp < now - RETENTION_SECONDS:
+                    continue
+                # Older logs omitted UI commands. Preserve explicit saved
+                # end boundaries rather than inventing new combined runs.
+                while boundaries and boundaries[-1][0] <= stamp:
+                    end, start, key = boundaries.pop()
+                    for character in tracker.characters.values():
+                        run = character.run
+                        if (character.key == key and run
+                                and min(abs(run.started_at - start), abs((run.chain_started or 0) - start)) <= 5):
+                            clock[0] = end
+                            tracker.end(character, end)
+                clock[0] = max(clock[0], stamp)
+                count += 1
+                if clock[0] - ticks >= 5:
+                    tracker.tick()
+                    ticks = clock[0]
+                if record.get('c'):
+                    character = tracker.characters.get(session)
+                    if character is None:
+                        continue
+                    if record.get('i') is not None and character.table is None:
+                        character.table = []  # Mapping index was saved with the frame.
+                apply_frame(tracker, inventories, record, session, payload)
+                if not record.get('c'):
+                    character = tracker.characters.get(session)
+                    if character and character.character_id:
+                        key = character.key
+                        first.setdefault(key, stamp)
+                        last[key] = stamp
+                repair.frame(tracker, stamp, session)
             # Yield to the real-time capture worker between files.
             time.sleep(.01)
         for character in list(tracker.characters.values()):

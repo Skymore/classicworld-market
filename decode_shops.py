@@ -8,22 +8,33 @@ import csv
 from decode_market import messages, subtract, length_string
 
 
+
+try:
+    import cw_transport
+except ModuleNotFoundError as error:
+    if error.name != 'cw_transport':
+        raise
+    cw_transport = None
+
 def rows(data):
     if len(data)<8 or int.from_bytes(data[:2],'little') not in (0x578,0x57b) or data[2:6]!=bytes(4):
         raise ValueError('Unexpected list header')
     count=int.from_bytes(data[6:8],'little')
-    candidates=[]
-    for pos in range(8,len(data)-26+1):
-        category,slot,stock,bundle,price=struct.unpack_from('<HHIIQ',data,pos)
-        marker,kind=data[pos+20:pos+22]
-        item_id=int.from_bytes(data[pos+22:pos+26],'little')
-        if (1<=category<=6 and 1<=slot<=(999 if category==6 else 200) and stock<=1000000 and 1<=bundle<=1000000
-            and 0<=price<=1000000000000 and marker==1 and kind in (1,2,3)
-            and 1<=item_id//1000000<=5 and (category==6 or item_id//1000000==category)
-            and (kind==1)==(item_id//1000000==1)):
-            candidates.append(dict(offset=pos,category=category,slot=slot,
-                available_quantity_candidate=stock,bundle_quantity_candidate=bundle,
-                price_mesos_candidate=price,item_id=item_id,item_kind=kind))
+    if cw_transport:
+        candidates = cw_transport.shop_candidates(bytes(data))
+    else:
+        candidates=[]
+        for pos in range(8,len(data)-26+1):
+            category,slot,stock,bundle,price=struct.unpack_from('<HHIIQ',data,pos)
+            marker,kind=data[pos+20:pos+22]
+            item_id=int.from_bytes(data[pos+22:pos+26],'little')
+            if (1<=category<=6 and 1<=slot<=(999 if category==6 else 200) and stock<=1000000 and 1<=bundle<=1000000
+                and 0<=price<=1000000000000 and marker==1 and kind in (1,2,3)
+                and 1<=item_id//1000000<=5 and (category==6 or item_id//1000000==category)
+                and (kind==1)==(item_id//1000000==1)):
+                candidates.append(dict(offset=pos,category=category,slot=slot,
+                    available_quantity_candidate=stock,bundle_quantity_candidate=bundle,
+                    price_mesos_candidate=price,item_id=item_id,item_kind=kind))
     if len(candidates)!=count or (count and candidates[0]['offset']!=8):
         raise ValueError(f'Row count mismatch: expected {count}, found {len(candidates)}')
     for i,r in enumerate(candidates):

@@ -4,11 +4,23 @@
 
 | 后端 | 数据源 | 实际覆盖 |
 | --- | --- | --- |
-| `windows`，完整包默认 | Winsock IPv4 加可降级的 WinDivert | 启动时可用的 IPv4 网卡，驱动补充回环、IPv6 和后加入网卡。驱动失败时保留原生源并报告降级。 |
-| `native`，无驱动预览包唯一选项 | Winsock `SIO_RCVALL` | 启动时已启用、可绑定的非回环 IPv4 接口。无可用接口则失败。需要管理员权限和原有防火墙规则。 |
-| `windivert` | 仅只读驱动 | 供旧命令行兼容。独立 scanner 在没有桌面订阅或自定义源时仍用此方式。 |
+| `windows`，完整包默认 | Rust Winsock 加可降级的 WinDivert | 两路并行。驱动失败时保留原生源并报告降级。 |
+| `native`，无驱动预览包唯一选项 | Windows 原生套接字，Rust `SIO_RCVALL` | IPv4 和 IPv6，包括回环和虚拟接口。只能接收操作系统交付给该套接字的包。需要管理员权限。 |
+| `windivert` | 仅只读驱动 | 供旧命令行兼容。独立 scanner 在没有桌面订阅或自定义源时仍使用它。 |
 
-加速器、回环代理、IPv6、虚拟网卡、动态切换网卡、客户端方向可见性都需要实机验证。仅看到下行时，可能丢失消耗请求、按键映射、位置和攻击证据。看不到握手时无法建立解码状态。缺包后仅在原有双帧确认条件成立时恢复。不能据此认为无驱动模式能等价替代所有环境。浏览器画面识别走独立的屏幕共享、Worker 和 WASM 路径。
+### 接口与方向
+
+`client-rust/src/native.rs` 每两秒读取本机单播地址表，按网卡索引、地址和作用域保留现有套接字，关闭已移除地址的套接字，重试绑定失败的地址。网卡切换期间可能漏掉握手，需要重新连接。接收使用非阻塞 WSAPoll 和 IPLEVEL，不开启混杂模式。程序已有的入站防火墙规则仍仅覆盖远端 TCP 8500–8999。不会更改路由、代理配置或新增宽泛规则。普通 Python 开发环境不加载扩展时，旧接口只覆盖启动时的非回环 IPv4。
+
+完整 IP 包由 `ip.rs` 检查长度、分片和扩展头。IPv6 原始套接字可能省略 IP 头。此时使用绑定地址、发送地址和端口查找唯一游戏进程连接，构造仅供内部交接的 IPv6 头，不保留流标签和跳数。无法确定方向的报文跳过。完整包再经相同的进程归属校验。客户端和服务端各自维护 TCP 序号与 IV。原生源没有完整下行握手或上行消息时，可能缺失消耗请求、按键映射、位置和攻击证据。加速器需要在游戏进程一侧保留 Windows 可见的原始 TCP 流。仅外层隧道、加密流或其他进程拥有的连接无法直接解析。回环地址绑定成功不保证本地流量可见。
+
+`native_health.json` 的 interfaces 列出已绑定的 IPv4、IPv6、回环数量、失败数、最近错误和累计变化次数。回环计入相应地址族。game_outbound_datagrams 是两个来源发现的上行副本数，可有重传与重复，不等于应用消息数。local_capture 为驱动补充源的状态。
+
+### 独立验证
+
+在 PowerShell 中执行 `./ClassicWorldProbe.exe`。它以临时端口创建四条本机测试路径，覆盖两种回环地址和两种跨地址族转发。只向自身端点写固定标记，检查首段连接两个方向的套接字副本，输出计数和布尔值。程序不操作游戏、调整防火墙或写入报文。普通权限常见 10013，可在已授权的管理员终端复测。socket_exchange 仅代表连接成功。只有 captured_client 和 captured_server 均为真才说明两向标记可见。退出码 0 表示四条路径均观察到双向标记，2 表示覆盖不足，1 表示程序错误。自检不验证具体加速器、实体网卡切换、游戏协议或防火墙规则。未达到双向覆盖的环境保留完整包。
+
+参考 [SIO_RCVALL](https://learn.microsoft.com/en-us/windows/win32/winsock/sio-rcvall) 和 [Windows 原始套接字](https://learn.microsoft.com/en-us/windows/win32/winsock/tcp-ip-raw-sockets-2)。
 
 桌面进程由 `market_passive.run` 唯一打开采集源。驱动适配器位于 scanner 的 `receive_source.py`，只启用 SNIFF 和 RECV_ONLY。原生和驱动副本都先经过 `game_transport.tcp_packet` 的游戏进程归属过滤。独立的更新助手在进程切换时需要短暂重叠收包，沿用启动后端，仍按旧格式保存原始临时交接记录。
 
@@ -16,9 +28,11 @@
 
 ## 解码和业务
 
-* `client-rust` 是 PyO3 扩展。三个消费者共享 Rust TCP 重组实现，单流待处理上限为 512 段和 1 MiB。快照读写通过 pending 属性复制，清理时须重新赋值。服务端正文和 IV 推进使用 Rust，表仍来自已有常量。握手、帧头、缺口恢复和客户端 AES 由现有实现处理。源代码工具没有扩展时使用 Python，发行包自检要求 Rust 可用。
+* `client-rust` 包含独立 Rust 自检和 PyO3 扩展。三个消费者共享 Rust TCP 重组实现，单流待处理上限为 512 段和 1 MiB。快照读写通过 pending 属性复制，清理时须重新赋值。服务端正文和 IV 推进使用 Rust，表仍来自已有常量。Rust 校验帧头、执行客户端 AES 和双帧重新对齐。Python 维护握手与回调顺序。源代码工具没有扩展时使用 Python，发行包自检要求 Rust 可用。
 * `market_frames` 处理帧边界和恢复。库存快照、刷图单连接库存、市场 Session 各自处理有序消息。市场先落盘再通知，上传、界面和客户端更新各自消费已有接口。界面维护、配置轮询和录像刷新最高每秒 5 次，库存变化即时发布。正常交接强制冲刷录像，突然崩溃可能丢掉最后一批未刷新的录像。
-* 录像的标准行用 serde_json 读取。控制记录和旧格式交给原 JSON 读取器。历史、本场追赶和旧版交接共用 `apply_frame`。保留旧编号映射、缺失客户端 IV 时的背包差量回退、用户排除列表和手动分场。r22 会重新计算，未调整协议常量、价格或统计公式。
+* 录像的标准行用 serde_json 读取。控制记录和旧格式交给原 JSON 读取器。历史、本场追赶和旧版交接共用 `apply_frame`。保留旧编号映射、缺失客户端 IV 时的背包差量回退、用户排除列表和手动分场。r23 重算历史。已关闭的 gzip 录像使用 Rust 批量读取，保留解压后的命令偏移和截止位置。标准映射直接解码，旧映射和命令回退。单行上限 1 MiB，超长行报错。
+* `facts.rs` 实现商品行、店主重复身份、角色属性增量、标准捡取、经验值、地面掉落和消失、用药请求与 Buff 读取。自定义标定仍按原 profile 处理。经验归属、药水确认、分场、角色快照、地图、价格、上传、更新和桌面 UI 仍有 Python 逻辑。浏览器画面识别走原有屏幕共享、Worker 和 WASM。
+* 新推断仅接受完整的同类装备批量新增。每件的属性掩码有 1 至 3 位，尾部标记 0x40001，从尾部标记起 105 字节。逐条校验非现金标识、槽位范围、唯一性、尾部和整包终点。未识别的变化仍使库存失效，等待新快照。未增加新物品掉落或自动入账规则。
 * 该版本仍依赖 Python、cryptography、psutil、OpenCV、WebView 和第三方参考算法与资源。新增依赖和许可证见 `client-rust/Cargo.lock`、包内 COPYING.Rust 和 THIRD_PARTY_NOTICES.md。无驱动包仅移除 WinDivert，并非完全无第三方依赖。
 
 ## 本地回归
@@ -29,6 +43,8 @@
 $env:PYO3_PYTHON = (Get-Command python).Source
 cargo fmt --manifest-path client-rust/Cargo.toml --check
 cargo clippy --locked --manifest-path client-rust/Cargo.toml --all-targets -- -D warnings
+$env:Path = "$(python -c 'import sys; print(sys.base_prefix)');$env:Path"
+cargo test --locked --manifest-path client-rust/Cargo.toml
 cargo build --locked --manifest-path client-rust/Cargo.toml --release
 if ($LASTEXITCODE) { throw 'Rust build failed' }
 Copy-Item client-rust/target/release/cw_transport.dll client-rust/target/release/cw_transport.pyd -Force

@@ -6,8 +6,19 @@ from pathlib import Path
 
 PARSER = 'cw_shop_owner_v1'
 
+try:
+    import cw_transport
+except ModuleNotFoundError as error:
+    if error.name != 'cw_transport':
+        raise
+    cw_transport = None
+
 
 def decode_owner(opened, title=None, shop_id=None):
+    if cw_transport and (title is None or isinstance(title, str)) and (
+            shop_id is None or type(shop_id) is int and 0 <= shop_id <= 0xffffffff):
+        found = cw_transport.shop_owner(bytes(opened), title, shop_id)
+        return dict(character_id=found[0], name=found[1], parser=PARSER) if found else None
     if len(opened) < 20 or int.from_bytes(opened[:2], 'little') not in (0x577, 0x57a):
         return None
     if opened[2:6] != b'\x02\x00\x00\x00':

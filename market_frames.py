@@ -1,8 +1,8 @@
 """Directional frame decoders and gap recovery. No transport, storage or UI."""
 import struct
-from classicworld_codec import advance, aes_payload, frame_header
+from classicworld_codec import AES_KEY, advance, aes_payload, frame_header
 from probe_session_crypto import shuffle
-from game_transport import LIMIT, decode_server
+from game_transport import LIMIT, cw_transport, decode_server
 
 
 class Decoder:
@@ -29,16 +29,27 @@ class Decoder:
         while len(self.buf) >= 4:
             left, right = struct.unpack_from('<HH', self.buf)
             length = left ^ right
-            if length < 2 or self.buf[:4] != frame_header(length, self.iv, self.client):
-                raise ValueError('Client frame/IV mismatch' if self.client else 'Frame/IV mismatch; reconnect required')
-            if len(self.buf) < 4 + length:
-                return
-            wire = bytes(self.buf[4:4+length])
-            if self.client:
-                plain = aes_payload(wire, self.iv)
-                self.iv = advance(self.iv)
+            if cw_transport:
+                # For an incomplete frame validate just its header. Recopying the
+                # full partial body for each arriving segment would be quadratic.
+                size = 4 + length if len(self.buf) >= 4 + length else 4
+                frame = bytes(self.buf) if len(self.buf) == size else bytes(self.buf[:size])
+                result = cw_transport.read_frame(frame, self.iv,
+                                                 shuffle, AES_KEY if self.client else None)
+                if result is None:
+                    return
+                plain, self.iv = result
             else:
-                plain, self.iv = decode_server(wire, self.iv, shuffle, advance)
+                if length < 2 or self.buf[:4] != frame_header(length, self.iv, self.client):
+                    raise ValueError('Client frame/IV mismatch' if self.client else 'Frame/IV mismatch; reconnect required')
+                if len(self.buf) < 4 + length:
+                    return
+                wire = bytes(self.buf[4:4+length])
+                if self.client:
+                    plain = aes_payload(wire, self.iv)
+                    self.iv = advance(self.iv)
+                else:
+                    plain, self.iv = decode_server(wire, self.iv, shuffle, advance)
             del self.buf[:4+length]
             self.frames += 1
             self.observe(plain)
@@ -75,6 +86,14 @@ def resync(decoder,missing,data,client,frames=64):
         a,b=struct.unpack('<HH',bytes(decoder.buf[:4]));owed=4+(a^b)-len(decoder.buf)
         iv=advance(iv)
         if missing<owed:start=owed-missing      # the gap ended inside this frame
+    if cw_transport:
+        best = cw_transport.alignment(bytes(data), iv, shuffle, client, frames, start)
+        if best is None:
+            return None
+        at, lost, decoder.iv = best
+        decoder.buf = bytearray(data[at:])
+        decoder.feed(b'')
+        return dropped + lost
     def header_ok(at,key):
         if at+4>len(data):return False
         a,b=struct.unpack_from('<HH',data,at);length=a^b

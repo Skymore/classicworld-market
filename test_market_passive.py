@@ -290,7 +290,7 @@ class WindowsNativeTests(unittest.TestCase):
         import market_passive
         stream=Mock()
         addresses={'test':[SimpleNamespace(family=socket.AF_INET,address='192.0.2.10')]}
-        with patch('native_firewall.ensure_capture_firewall',return_value={'state':'existing'}),patch('psutil.net_if_addrs',return_value=addresses),patch('psutil.net_if_stats',return_value={'test':SimpleNamespace(isup=True)}),patch('socket.socket',return_value=stream),patch.object(market_passive.ctypes.windll.shell32,'IsUserAnAdmin',return_value=True):
+        with patch('market_passive.native_receiver', return_value=None), patch('native_firewall.ensure_capture_firewall',return_value={'state':'existing'}),patch('psutil.net_if_addrs',return_value=addresses),patch('psutil.net_if_stats',return_value={'test':SimpleNamespace(isup=True)}),patch('socket.socket',return_value=stream),patch.object(market_passive.ctypes.windll.shell32,'IsUserAnAdmin',return_value=True):
             with patch.object(market_passive, 'Sniffer') as local:
                 local.return_value.recv_packet.side_effect=OSError('test receiver closed')
                 sniffer=market_passive.WindowsSniffer()
@@ -315,6 +315,7 @@ class LocalCaptureDegradeTests(unittest.TestCase):
             stack.enter_context(patch.object(market_passive.sys, 'platform', 'win32'))
             windll = stack.enter_context(patch.object(market_passive.ctypes, 'windll', create=True))
             windll.shell32.IsUserAnAdmin.return_value = True
+            stack.enter_context(patch('market_passive.native_receiver', return_value=None))
             stack.enter_context(patch('native_firewall.ensure_capture_firewall', return_value={'state': 'existing'}))
             stack.enter_context(patch('psutil.net_if_addrs', return_value=addresses))
             stack.enter_context(patch('psutil.net_if_stats', return_value={'test': SimpleNamespace(isup=True)}))

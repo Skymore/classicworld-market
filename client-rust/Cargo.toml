@@ -12,6 +12,12 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.22.6", features = ["extension-module"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+aes = "0.8.4"
+flate2 = "1"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.5", features = ["all"] }
+windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [profile.release]
 strip = true

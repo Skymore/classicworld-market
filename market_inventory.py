@@ -141,6 +141,38 @@ def equip_header(data, pos):
     return slot, item, cash
 
 
+def equipment_ends(body, count, capacity):
+    """End offsets for a complete ordinary multi-add, never scan opaque tails."""
+    try:
+        import cw_transport
+    except ModuleNotFoundError as error:
+        if error.name != 'cw_transport':
+            raise
+    else:
+        return cw_transport.equipment_ends(body, count, capacity)
+    if not 2 <= count <= min(capacity, 1000):
+        return None
+    slots, ends, at = set(), [], 0
+    for _ in range(count):
+        head = equip_header(body, at + 2)
+        if not head or body[at:at+2] != bytes([0, 1]) or head[2]:
+            return None
+        slot = head[0]
+        if not 1 <= slot <= capacity or slot in slots:
+            return None
+        slots.add(slot)
+        mask = struct.unpack_from('<I', body, at + 23)[0]
+        if mask > 0x1ffff or not 1 <= mask.bit_count() <= 3:
+            return None
+        tail = at + 27 + mask.bit_count() * 2
+        at = tail + 105
+        if (at > len(body) or body[tail:tail+4] != bytes([1, 0, 4, 0])
+                or body[tail+4] > 15 or body[tail+5] != 255):
+            return None
+        ends.append(at)
+    return ends if at == len(body) else None
+
+
 def equip_record(data, start, end, slot, item):
     """One equipment piece; stats use the shop decoder, so unknown layouts keep no stats."""
     eq = decode_equipment((bytes(20)+bytes([1])+data[start+2:end]).hex(), item) or {}
@@ -350,6 +382,18 @@ class Inventory:
             return
         bag = None if self.equipment is None else dict(self.equipment)
         worn = None if self.worn is None else dict(self.worn)
+        if count > 1 and data[3] == 0 and data[9:11] == bytes([0, 1]):
+            ends = equipment_ends(data[9:], count, self.capacities[0])
+            if not ends:
+                raise ValueError('Unsupported equipment add')
+            if bag is not None:
+                start = 9
+                for end in ends:
+                    slot, item, _ = equip_header(data, start + 2)
+                    bag[slot] = equip_record(data, start + 2, end + 9, slot, item)
+                    start = end + 9
+                self.equipment = bag
+            return
         self.slots, self.equipment, self.worn = self._records(data, 9, 0, count, dict(self.slots), bag, worn)
 
     def _records(self, data, pos, first, count, slots, bag, worn):

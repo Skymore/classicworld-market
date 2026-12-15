@@ -195,11 +195,14 @@ def spooled(path):
             if len(head) < 4:
                 return
             size, = struct.unpack('<I', head)
-            if not 0 < size <= 65535:
+            # IPv6 length excludes the fixed 40-byte IP header.
+            if not 0 < size <= 65535 + 40:
                 raise ValueError('Invalid spool record size')
             raw = source.read(size)
             if len(raw) < size:
                 return  # A torn final record: the live capture overlaps it.
+            if size > 65535 and (raw[0] >> 4 != 6 or int.from_bytes(raw[4:6], 'big') + 40 != size):
+                raise ValueError('Invalid spool record size')
             yield raw
 
 
