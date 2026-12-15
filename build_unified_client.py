@@ -112,6 +112,38 @@ def build_transport(root, source, output):
     (output / 'COPYING.Rust').write_text('\n'.join(notices), encoding='utf-8')
 
 
+def python_notices(bundle):
+    """Follow only declared dependencies. Never copy an environment or RECORD files."""
+    from importlib.metadata import distribution
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    python_license = Path(sys.base_prefix) / 'LICENSE.txt'
+    notices = ['Python ' + sys.version.split()[0], python_license.read_text(encoding='utf-8')]
+    roots = ['cryptography', 'watchdog', 'Flask', 'waitress', 'pyinstaller', 'truststore',
+             'psutil', 'opencv-python-headless', 'PyAutoGUI', 'Pillow', 'numpy', 'mss', 'pywebview']
+    seen = set()
+    while roots:
+        name = canonicalize_name(roots.pop())
+        if name in seen:
+            continue
+        seen.add(name)
+        package = distribution(name)
+        for raw in package.requires or ():
+            dep = Requirement(raw)
+            if not dep.marker or dep.marker.evaluate():
+                roots.append(dep.name)
+        notices.append(f'\n===== {name} {package.version} =====')
+        licenses = [p for p in package.files or () if p.parts[0].endswith('.dist-info')
+                    and '..' not in p.parts and p.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE'))]
+        if not licenses:
+            label = package.metadata.get('License-Expression') or package.metadata.get('License') or 'unknown'
+            notices.append('No license file in distribution metadata. Declared license: ' + label)
+        for path in sorted(licenses):
+            notices.extend([str(path), package.locate_file(path).read_text(encoding='utf-8', errors='replace')])
+    (bundle/'COPYING.Python').write_text('\n'.join(notices), encoding='utf-8')
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--scanner',type=Path,default=Path(__file__).parent/'scanner')
@@ -189,6 +221,8 @@ def main():
         shutil.copy2(root/name,bundle/name)
     shutil.copy2(root/'msnet_reference/LICENSE',bundle/'COPYING.msnet')
     shutil.copy2(output/'COPYING.Rust',bundle/'COPYING.Rust')
+    shutil.copy2(args.scanner/'THIRD_PARTY_NOTICES.md',bundle/'SCANNER_NOTICES.md')
+    python_notices(bundle)
     if not args.native_preview:
         shutil.copy2(driver.parent/'LICENSE',bundle/'COPYING.WinDivert')
         shutil.copy2(args.windivert_source,bundle/'WinDivert-2.2.2-source.zip')

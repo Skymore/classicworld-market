@@ -271,9 +271,7 @@ class Inventory:
                 # An unknown item update does not invalidate independently
                 # observed currency; missing bags remain unknown, never zero.
                 self.slots = self.equipment = self.worn = None
-                # Into the client log (sent with diagnostics): a new kind of change can be
-                # read from it without waiting for a player to report it. Item updates
-                # carry item IDs and counts, nothing that names the player.
+                # Keep payloads out of diagnostics, including embedded character names.
                 print(json.dumps(dict(time=time.time(), event='inventory_unread', reason=str(error)[:80],
                                       length=len(data))), flush=True)
         elif opcode == 0x7e:
