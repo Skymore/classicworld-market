@@ -50,6 +50,7 @@
 !/tools/niadb_mob_changes.py
 !/web/
 !/design/
+!/client-rust/
 !/server/
 /server/target/
 /server/.env

@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from grind_frames import RETENTION_SECONDS, current_path, frame_files, frame_name, frame_size, open_frames, recorded_index, server_payload
+from grind_frames import RETENTION_SECONDS, current_path, frame_files, frame_name, frame_size, open_frames, parse_record, recorded_index, server_payload
 from grind_pricing import Prices
 from grind_tracker import NO_EXCLUSIONS, Exclusions, Tracker, load_settings, write_json
 from market_inventory import Inventory
@@ -51,7 +51,8 @@ class ReplayTracker(Tracker):
 # grinding map splits the record (apply_results), the wait before the end is idle time.
 # r19: the 2026-12-09 game's numbers (game_opcodes), runs since had no map or character.
 # r21: n=5 recovers December store pairs left unmapped in n=4.
-REPLAY_VERSION = 'r21-2026-12-14'
+# r22: Rust frame decoder and recording reader. Same opcode and accounting rules.
+REPLAY_VERSION = 'r22-2026-12-15'
 
 
 def file_start(path):
@@ -80,7 +81,7 @@ def opens_with_snapshot(path, lines=4000):
                 line = stream.readline()
                 if not line:
                     break
-                record = json.loads(line)
+                record = parse_record(line)
                 hexed = record.get('h') or ''
                 if not record.get('c') and len(hexed) >= 1024 and hexed[:4] in ('a601', 'a901'):
                     return True
@@ -197,6 +198,18 @@ def replay_once(folder, version, stop=None, force=False, fetch=None):
         return None
 
 
+def apply_frame(tracker, inventories, record, session, payload):
+    """One recorded frame, in stream order, shared by history and live catch-up."""
+    if record.get('c'):
+        tracker.observe_client(session, payload, recorded_index=recorded_index(record))
+        return
+    inventory = inventories.get(session)
+    if inventory is None:
+        inventory = inventories[session] = Inventory()
+    inventory.observe(payload, session)
+    tracker.observe(session, payload, inventory)
+
+
 def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=()):
     """One stretch, forward, in a fresh tracker: (runs, first, last, frames, repair),
     or None when stopped. `saved`: see ReplayTracker."""
@@ -215,7 +228,7 @@ def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=(
                     if stop is not None and stop.is_set():
                         return None
                     try:
-                        record = json.loads(line)
+                        record = parse_record(line)
                         if record.get('a') in ('pause', 'resume', 'toggle', 'end'):
                             clock[0] = max(clock[0], float(record['t']))
                             write_json(Path(temporary) / 'grind/command.json',
@@ -252,11 +265,8 @@ def replay_group(settings, prices, group, boundaries, now, stop, repair, saved=(
                             continue
                         if record.get('i') is not None and character.table is None:
                             character.table = []  # Mapping index was saved with the frame.
-                        tracker.observe_client(session, payload, recorded_index=recorded_index(record))
-                    else:
-                        inv = inventories.setdefault(session, Inventory())
-                        inv.observe(payload, session)
-                        tracker.observe(session, payload, inv)
+                    apply_frame(tracker, inventories, record, session, payload)
+                    if not record.get('c'):
                         character = tracker.characters.get(session)
                         if character and character.character_id:
                             key = character.key

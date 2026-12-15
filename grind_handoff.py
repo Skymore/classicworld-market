@@ -3,7 +3,7 @@ import collections
 import json
 import tempfile
 from pathlib import Path
-from grind_frames import frame_files, frame_lines, recorded_index, server_payload
+from grind_frames import frame_files, frame_lines, parse_record, server_payload
 
 # Frames recorded before 0.7.40 carry times rounded to the nearest millisecond,
 # up to half a millisecond after they were seen.
@@ -72,14 +72,14 @@ def legacy(tracker, sessions, cutoff):
     """
     from grind_tracker import Tracker, Run
     from grind_pricing import Prices
-    from market_inventory import Inventory
+    from grind_replay import apply_frame
     remaining, records = set(sessions), []
     for path in reversed(frame_files(tracker.data / 'frames')):
         if not remaining:
             break
         for line in reversed(frame_lines(path)):
             try:
-                row = json.loads(line)
+                row = parse_record(line)
                 if row.get('s') not in remaining or row['t'] > cutoff + ROUNDING:
                     continue
                 data = server_payload(row)
@@ -102,12 +102,7 @@ def legacy(tracker, sessions, cutoff):
         for row in reversed(records):
             clock[0] = row['t']
             session, data = row['s'], server_payload(row)
-            if row.get('c'):
-                replay.observe_client(session, data, recorded_index=recorded_index(row))
-            else:
-                inventory = inventories.setdefault(session, Inventory())
-                inventory.observe(data, session)
-                replay.observe(session, data, inventory)
+            apply_frame(replay, inventories, row, session, data)
             c = replay.characters.get(session)
             if c and c.key:
                 for orphan in tracker.restored:
@@ -135,7 +130,7 @@ def recover_inventory(data, session, cutoff):
     for path in reversed(frame_files(data/'frames')):
         for line in reversed(frame_lines(path)):
             try:
-                row = json.loads(line)
+                row = parse_record(line)
                 if row.get('s') != session or row.get('c') or row['t'] > cutoff + ROUNDING:
                     continue
                 payload = server_payload(row)

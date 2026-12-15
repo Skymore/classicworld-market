@@ -361,7 +361,8 @@ def stop_dashboard(process):
     except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
 
 
-def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_update=None):
+def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_update=None, feed=None):
+    from capture_feed import BACKENDS, NATIVE_ONLY
     default=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'ClassicWorldMarket'
     parser=argparse.ArgumentParser()
     parser.add_argument('--home',type=Path,default=default)
@@ -372,7 +373,7 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
     parser.add_argument('--apply-update',type=Path,help=argparse.SUPPRESS)
     parser.add_argument('--legacy-update-bridge',type=Path,help=argparse.SUPPRESS)
     parser.add_argument('--check-firewall',action='store_true',help='Configure and verify only this executable game-port firewall rule; no capture or upload')
-    parser.add_argument('--backend',choices=('windows','windivert'),default='windows',help='Windows native receive-only capture; legacy WinDivert is optional')
+    parser.add_argument('--backend',choices=BACKENDS,default=BACKENDS[0],help='windows: native + WinDivert, native: IPv4 only, windivert: legacy driver only')
     parser.add_argument('--config',type=Path)
     parser.add_argument('--folder',type=Path)
     parser.add_argument('--upload-only',action='store_true',help='Use an already-running collector')
@@ -417,7 +418,17 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
         iv=bytes.fromhex('01020304');plain=b'codec-self-test'
         assert aes_payload(aes_payload(plain,iv),iv)==plain
         assert len(advance(iv))==4
-        print('Codec self-test passed',flush=True)
+        from game_transport import Stream, cw_transport
+        if getattr(sys, 'frozen', False) and cw_transport is None:
+            raise RuntimeError('Missing Rust transport')
+        if cw_transport is not None:
+            from probe_session_crypto import shuffle
+            stream = Stream(0xffffffff)
+            assert stream.feed(0, b'b', 0) == b''
+            assert stream.feed(0xffffffff, b'a', 1) == b'ab'
+            assert cw_transport.decode_server(b'bc', iv, shuffle) == (b'ab', advance(iv))
+            assert cw_transport.frame_record(b'{"t":1,"s":"test","h":"00"}')['h'] == '00'
+        print('Codec self-test passed', 'backend=' + BACKENDS[0], flush=True)
         from collector_legacy_update import maybe_start_bridge
         maybe_start_bridge();return
     if args.check_firewall or not (args.once or args.upload_only or args.proxy):
@@ -546,7 +557,7 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
     if not args.no_dashboard:
         try:dashboard=start_dashboard(args.home,config_path,folder,args.dashboard_port,not args.no_browser)
         except Exception as error:print(f'Personal alerts unavailable ({type(error).__name__}); see dashboard.log.',flush=True)
-    if getattr(sys,'frozen',False) and os.name=='nt' and not args.no_update and not args.proxy:
+    if getattr(sys,'frozen',False) and os.name=='nt' and not args.no_update and not args.proxy and not NATIVE_ONLY:
         from collector_update import start_checker
         update_options = {'prepare_restart': prepare_update} if prepare_update else {}
         start_checker(args.home,stopping,update_ready,sys.argv[1:] if update_argv is None else update_argv,capture_changed,endpoint=config['endpoint'],
@@ -555,31 +566,29 @@ def main(argv=None, stop_event=None, update_argv=None, on_event=None, prepare_up
     upload_thread=None
     history_thread=None
     owner_thread=None
-    monitor_thread=None
     try:
         history_thread=threading.Thread(target=history_worker,daemon=True);history_thread.start()
         owner_thread=threading.Thread(target=owner_history_worker,daemon=True);owner_thread.start()
         if args.upload_only:worker();return
-        upload_thread=threading.Thread(target=worker,daemon=True);upload_thread.start()
         def supervise_upload():
-            nonlocal upload_thread
-            while not stopping.wait(1):
-                if not upload_thread.is_alive():
-                    print('Upload worker exited; restarting retained queue.', flush=True)
-                    upload_thread=threading.Thread(target=worker,daemon=True)
-                    upload_thread.start()
-        monitor_thread=threading.Thread(target=supervise_upload,daemon=True,name='upload-supervisor')
-        monitor_thread.start()
+            while not stopping.is_set():
+                try:
+                    worker()
+                except Exception as error:
+                    print(f'Upload worker failed ({type(error).__name__}), retaining queue.', flush=True)
+                if stopping.wait(1):
+                    return
+        upload_thread = threading.Thread(target=supervise_upload, daemon=True, name='market-upload')
+        upload_thread.start()
         if not args.proxy:
             from market_passive import run
             print('Receive-only capture: ' + args.backend + ' backend. Restoring available connections.',flush=True)
-            run(folder,args.seconds,args.backend,stop_event=stopping,on_event=on_event,config=config);return
+            run(folder,args.seconds,args.backend,stop_event=stopping,on_event=on_event,config=config,feed=feed);return
         from market_proxy import Proxy
         print('Local proxy 127.0.0.1:1088. Reconnect game channel after importing profile. Browse manually. Close game session before stopping collector.',flush=True)
         asyncio.run(Proxy(folder,allow_requests=False,market_only=True).run())
     finally:
         stopping.set();capture_changed.set()
-        if monitor_thread:monitor_thread.join(timeout=2)
         observer.stop();observer.join(timeout=5)
         stop_dashboard(dashboard)
         if upload_thread:upload_thread.join(timeout=40)

@@ -131,7 +131,10 @@ def version(stamp=None):
     if stamp is None:
         import time
         stamp = time.time()
-    return sum(1 for at, _, _ in VERSIONS if stamp >= at)
+    for index in range(len(VERSIONS) - 1, -1, -1):
+        if stamp >= VERSIONS[index][0]:
+            return index + 1
+    return 0
 
 
 def recorded_map(marked, stamp):

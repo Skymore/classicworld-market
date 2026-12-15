@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from capture_feed import BACKENDS, CaptureFeed
 
 HOME = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ClassicWorldMarket'
 BLOCKED_DOWNLOAD = ('Windows 阻止了从网络下载的程序文件，程序无法启动。\n'
@@ -94,6 +95,7 @@ class CollectorRuntime:
         self.config_path = options.config or self.home/'member.json'
         self.folder = options.folder or self.home/'captures'
         self.backend = options.backend
+        self.feed = CaptureFeed()
         self._listeners = []
         self._stats_lock = threading.Lock()
         self._captured_files = set()
@@ -124,7 +126,7 @@ class CollectorRuntime:
             self.config = ensure_identity(self.config_path)
             self.ready.set()
             main(self.capture_args, stop_event=self.stop_event, update_argv=self.launch_argv,
-                 on_event=self._notify, prepare_update=self.prepare_update)
+                 on_event=self._notify, prepare_update=self.prepare_update, feed=self.feed)
         except Exception as error:
             import traceback
             self.error = str(error)
@@ -132,6 +134,8 @@ class CollectorRuntime:
                 error=type(error).__name__,message=str(error))),flush=True)
             traceback.print_exc()
             self.ready.set()
+        finally:
+            self.feed.stop()
 
     def add_listener(self, callback):
         self._listeners.append(callback)
@@ -265,7 +269,7 @@ def main():
     parser.add_argument('--home',type=Path,default=HOME)
     parser.add_argument('--config',type=Path)
     parser.add_argument('--folder',type=Path)
-    parser.add_argument('--backend',choices=('windows','windivert'),default='windows')
+    parser.add_argument('--backend',choices=BACKENDS,default=BACKENDS[0])
     parser.add_argument('--no-update',action='store_true')
     parser.add_argument('--no-browser',action='store_true')
     # An updater must not replay a prior one-shot CLI Start after the user

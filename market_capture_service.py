@@ -1,4 +1,5 @@
 """Single-instance, receive-only collector for the Windows startup task."""
+from collector_update import VERSION
 import argparse
 import json
 import os
@@ -37,7 +38,7 @@ def main():
         (folder/'capture-service.pid').write_text(str(os.getpid()), encoding='ascii')
         from market_passive import run
         print(json.dumps(dict(event='capture_service_started', time=time.time(),
-                              pid=os.getpid(), version='0.5.6', mode='windows-raw-receive-only')), flush=True)
+                              pid=os.getpid(), version=VERSION, mode='windows-raw-receive-only')), flush=True)
         while True:
             try:
                 run(folder,backend="windows")

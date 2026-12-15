@@ -3,20 +3,18 @@ import ctypes
 import json
 import os
 import queue
-import struct
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from classicworld_codec import advance, aes_payload, frame_header
+from capture_feed import BACKENDS
+from game_transport import Stream, LIMIT
+from receive_source import Sniffer, SNIFF_RECV_ONLY
+from market_frames import Decoder, ClientDecoder
 from market_proxy import Session
 from market_inventory import Inventory
 
-# Capture copies only; process ownership and protocol greeting gate decoding.
-FILTER = 'tcp'
-SNIFF_RECV_ONLY = 1 | 4
-LIMIT = 1024 * 1024
 # Shown when the WinDivert copy is unavailable and only native capture runs.
 LOCAL_UNAVAILABLE = '加速器连接不可用'
 
@@ -34,115 +32,6 @@ def game_packet(raw):
     """Either direction of a game connection (the grind tracker reads both)."""
     from game_transport import tcp_packet
     return tcp_packet(raw) is not None
-
-
-class Stream:
-    """Bounded TCP reassembly anchored at SYN, with serial-number wrap handling."""
-    def __init__(self,seq):
-        self.next=seq&0xffffffff;self.pending=[];self.gap_since=None
-
-    def feed(self,seq,data,now):
-        offset=((seq-self.next+2**31)%2**32)-2**31
-        if offset<0:
-            data=data[min(-offset,len(data)):];offset=0
-        if data:
-            if offset>LIMIT:raise ValueError('TCP gap exceeds limit')
-            for pos,other in self.pending:
-                lo=max(pos,offset);hi=min(pos+len(other),offset+len(data))
-                if hi>lo and other[lo-pos:hi-pos]!=data[lo-offset:hi-offset]:
-                    raise ValueError('Conflicting TCP overlap')
-            if (offset,data) not in self.pending:self.pending.append((offset,data))
-        if len(self.pending)>512 or sum(len(b) for _,b in self.pending)>LIMIT:
-            raise ValueError('TCP reassembly limit')
-        result=bytearray();self.pending.sort(key=lambda p:p[0])
-        while self.pending and self.pending[0][0]<=len(result):
-            offset,data=self.pending.pop(0)
-            result.extend(data[max(0,len(result)-offset):])
-        self.next=(self.next+len(result))&0xffffffff
-        self.pending=[(pos-len(result),data) for pos,data in self.pending]
-        self.gap_since=(self.gap_since if self.gap_since is not None else now) if self.pending else None
-        return bytes(result)
-
-
-class ClientDecoder:
-    """The player's own messages: AES frames under the greeting's client IV.
-
-    Same layout the local proxy forwards (market_proxy.ClientBridge); only
-    read here, never re-encoded or sent."""
-    def __init__(self,iv,observe):self.buf=bytearray();self.iv=iv;self.observe=observe;self.frames=0
-    def feed(self,data):
-        self.buf.extend(data)
-        if len(self.buf)>LIMIT:raise ValueError('Client frame buffer limit')
-        while len(self.buf)>=4:
-            header=bytes(self.buf[:4]);a,b=struct.unpack('<HH',header);length=a^b
-            if length<2 or header!=frame_header(length,self.iv,True):raise ValueError('Client frame/IV mismatch')
-            if len(self.buf)<4+length:return
-            plain=aes_payload(bytes(self.buf[4:4+length]),self.iv)
-            del self.buf[:4+length];self.iv=advance(self.iv);self.frames+=1
-            self.observe(plain)
-    def resync(self,missing,data):return resync(self,missing,data,True)
-
-
-class Decoder:
-    def __init__(self,observe):self.buf=bytearray();self.iv=None;self.civ=None;self.observe=observe;self.frames=0
-    def feed(self,data):
-        self.buf.extend(data)
-        if len(self.buf)>LIMIT:raise ValueError('Frame buffer limit')
-        if self.iv is None:
-            if len(self.buf)<21:return
-            if self.buf[:11].hex()!='1300010001000000010030':raise ValueError('Unsupported greeting')
-            self.civ=bytes(self.buf[11:15]);self.iv=bytes(self.buf[15:19]);del self.buf[:21]
-        while len(self.buf)>=4:
-            header=bytes(self.buf[:4]);a,b=struct.unpack('<HH',header);length=a^b
-            if length<2 or header!=frame_header(length,self.iv,False):raise ValueError('Frame/IV mismatch; reconnect required')
-            if len(self.buf)<4+length:return
-            plain=bytes((b-self.iv[0])&255 for b in self.buf[4:4+length])
-            del self.buf[:4+length];self.iv=advance(self.iv);self.frames+=1
-            self.observe(plain)
-    def resync(self,missing,data):return resync(self,missing,data,False)
-
-
-def resync(decoder,missing,data,client,frames=64):
-    """Continue after `missing` bytes the capture never saw, then `data`.
-
-    A lost segment used to leave the connection undecodable until the next
-    channel change. The cipher only needs the right IV, and the IV advances
-    once per frame: if the gap ends inside the frame in progress, that frame
-    is dropped and decoding resumes exactly after it; otherwise try 0..63
-    lost frames and take the earliest place where a frame header and the
-    next one both match their IVs (a false match is about 1 in 4 billion).
-    Returns the frames lost, or None when no alignment is certain."""
-    if decoder.iv is None:return None
-    iv,start,dropped=decoder.iv,None,0
-    if len(decoder.buf)>=4:
-        dropped=1
-        a,b=struct.unpack('<HH',bytes(decoder.buf[:4]));owed=4+(a^b)-len(decoder.buf)
-        iv=advance(iv)
-        if missing<owed:start=owed-missing      # the gap ended inside this frame
-    def header_ok(at,key):
-        if at+4>len(data):return False
-        a,b=struct.unpack_from('<HH',data,at);length=a^b
-        return length>=2 and data[at:at+4]==frame_header(length,key,client)
-    def confirmed(at,key):
-        if not header_ok(at,key):return False
-        a,b=struct.unpack_from('<HH',data,at);following=at+4+(a^b)
-        return header_ok(following,advance(key))
-    best=None
-    key=iv
-    for lost in range(frames if start is None else 1):
-        marker=frame_header(0,key,client)[:2]
-        at=data.find(marker,0 if start is None else start)
-        while at!=-1 and (best is None or at<best[0]):
-            if (start is None or at==start) and confirmed(at,key):
-                best=(at,lost,key);break
-            if start is not None:break
-            at=data.find(marker,at+1)
-        key=advance(key)
-    if best is None:return None
-    at,lost,key=best
-    decoder.buf=bytearray(data[at:]);decoder.iv=key
-    decoder.feed(b'')
-    return dropped+lost
 
 
 def game_owner(connection):
@@ -180,6 +69,7 @@ class Collector:
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True)
         self.owner=owner;self.flows={};self.ignored=0;self.captured=0;self.last_status=0;self.message_counts={};self.last_shop_at=None
         self.last_status_attempt=0
+        self.next_grind_tick=0
         self._status_warnings={}
         self.on_event=on_event
         self.inventory=Inventory()
@@ -244,8 +134,6 @@ class Collector:
         if flow['decoder'] is None and now>=flow['check'] and len(flow['buffer'])>=21:
             flow['check']=now+0.2
             if self.owner(key):
-                if len(flow['buffer']) < 21:
-                    return
                 if flow['buffer'][:11].hex() != '1300010001000000010030':
                     flow['failed'] = True
                     flow['buffer'].clear()
@@ -336,34 +224,44 @@ class Collector:
             self.event('client_decode_stopped',reason=str(error)[:120])
 
     def receive(self,raw,now=None):
-        now=time.monotonic() if now is None else now
         from game_transport import tcp_packet
-        both=tcp_packet(raw)
-        if both and both[1]=='client':
-            connection,_,sequence,flags,data=both
-            self.receive_client(connection,sequence,flags,data,now);return
-        parsed=(both[0],both[2],both[3],both[4]) if both else None
-        if not parsed:return
-        self.captured+=1;key,seq,flags,data=parsed
+        parsed = tcp_packet(raw)
+        if parsed:
+            self.receive_packet(parsed, now)
+
+    def receive_packet(self, parsed, now=None):
+        now = time.monotonic() if now is None else now
+        key, direction, seq, flags, data = parsed
+        if direction == 'client':
+            self.receive_client(key, seq, flags, data, now)
+            return
+        self.captured += 1
         flow=self.flows.get(key)
-        if flow is None and not flags & 2:
+        syn = None
+        if flags & 0x12 == 0x12:
+            if flow and flow['syn'] == seq:
+                return  # SYN retransmit must not reset IV.
+            syn = seq
+        elif flow is None and not flags & 2:
             from game_transport import handshake
-            syn=handshake(key).get('server')
-            if syn is not None:
-                if len(self.flows)>=64:self.flows.pop(next(iter(self.flows)))
-                flow=dict(syn=syn,stream=Stream(syn+1),decoder=None,buffer=bytearray(),created=now,last=now,check=0,failed=False)
-                self.flows[key]=flow
-        if flags&0x12==0x12:
-            if flow and flow['syn']==seq:return # SYN retransmit must not reset IV.
-            if len(self.flows)>=64:self.flows.pop(next(iter(self.flows)))
-            flow=dict(syn=seq,stream=Stream(seq+1),decoder=None,buffer=bytearray(),created=now,last=now,check=0,failed=False)
-            self.flows[key]=flow
+            syn = handshake(key).get('server')
+        if syn is not None:
+            retired = self.flows.pop(key, None)
+            if len(self.flows) >= 64:
+                retired = self.flows.pop(next(iter(self.flows)))
+            if retired and retired.get('session'):
+                self.invalidate_inventory(retired['session'])
+            flow = dict(syn=syn, stream=Stream(syn+1), decoder=None, buffer=bytearray(),
+                        created=now, last=now, check=0, failed=False)
+            self.flows[key] = flow
         if not flow:self.ignored+=1;return
         flow['last']=now
         if flags&4:
             if flow.get('session'): self.invalidate_inventory(flow['session'])
             self.flows.pop(key,None);return
-        if flow['failed']:return
+        if flow['failed']:
+            if flags & 1: self.flows.pop(key, None)
+            return
         try:
             ordered=flow['stream'].feed((seq+bool(flags&2))&0xffffffff,data,now)
             if flow['decoder'] is None:
@@ -397,8 +295,9 @@ class Collector:
     def skip_gap(stream,decoder):
         """(missing bytes, lost frames) once `decoder` is aligned after the
         stream's first gap, or None (nothing changes) when it cannot be."""
-        if decoder is None or decoder.iv is None or not stream.pending:return None
-        pending=sorted(stream.pending,key=lambda p:p[0])
+        if decoder is None or decoder.iv is None:return None
+        pending = stream.pending
+        if not pending:return None
         missing=pending[0][0];data=bytearray();end=missing;used=0
         for offset,chunk in pending:
             if offset>end:break
@@ -414,16 +313,23 @@ class Collector:
             return None
         stream.next=(stream.next+end)&0xffffffff
         stream.pending=[(pos-end,chunk) for pos,chunk in pending[used:]]
-        stream.gap_since=None
+        stream.gap_since=time.monotonic() if used < len(pending) else None
         return missing,lost
     def fail(self,flow,reason):
         self.invalidate_inventory(flow.get('session'))
-        flow['failed']=True;flow['buffer'].clear();flow['stream'].pending.clear()
+        flow['failed']=True;flow['buffer'].clear();flow['stream'].pending=[]
         if flow['decoder']:flow['decoder'].buf.clear()
+        flow['client_failed'] = True
+        for field in ('client_buffer', 'client_stream', 'client_decoder'):
+            flow.pop(field, None)
         self.event('reconnect_required',reason=reason)
     def tick(self,now=None):
         now=time.monotonic() if now is None else now
-        self.grind_call('tick')
+        # Frame handling stays synchronous. Batch recording, configuration and
+        # UI maintenance independently of packet rate. Handoff still flushes.
+        if now >= self.next_grind_tick:
+            self.next_grind_tick = now + .2
+            self.grind_call('tick')
         for key,flow in list(self.flows.items()):
             if not flow['failed']:
                 try:self.check_owner(key,flow,now)
@@ -460,57 +366,10 @@ class Collector:
             if self.write_status(status,state):self.last_status=now
 
 
-class Sniffer:
-    def __init__(self, capture_filter=FILTER):
-        # Validate ownership lookup before reporting a running capture.
-        try:import psutil
-        except ImportError as error:
-            raise RuntimeError('Missing psutil. Install requirements-shared.txt in the collector Python environment.') from error
-        if sys.platform!='win32':raise RuntimeError('Windows is required')
-        if not ctypes.windll.shell32.IsUserAnAdmin():raise PermissionError('Run collector as administrator')
-        root=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
-        dll=root/'windivert'/'WinDivert.dll'
-        if not dll.exists():dll=root/'vendor'/'windivert'/'WinDivert-2.2.2-A'/'x64'/'WinDivert.dll'
-        self.dll=ctypes.WinDLL(str(dll),use_last_error=True)
-        self.dll.WinDivertOpen.argtypes=[ctypes.c_char_p,ctypes.c_int,ctypes.c_short,ctypes.c_uint64]
-        self.dll.WinDivertOpen.restype=ctypes.c_void_p
-        self.dll.WinDivertRecv.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_uint,ctypes.POINTER(ctypes.c_uint),ctypes.c_void_p]
-        self.dll.WinDivertRecv.restype=ctypes.c_bool
-        self.dll.WinDivertShutdown.argtypes=[ctypes.c_void_p,ctypes.c_int]
-        self.dll.WinDivertClose.argtypes=[ctypes.c_void_p]
-        from game_transport import capture_priority
-        self.handle=self.dll.WinDivertOpen(capture_filter.encode(),0,capture_priority(),SNIFF_RECV_ONLY)
-        if self.handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
-        from game_transport import configure_capture_queue
-        try:configure_capture_queue(self.dll,self.handle)
-        except Exception:
-            self.close()
-            raise
-        # Intentionally never bind or call WinDivertSend.
-    def recv(self):
-        from game_transport import tcp_packet
-        buffer=ctypes.create_string_buffer(65535)
-        address=ctypes.create_string_buffer(80)
-        size=ctypes.c_uint()
-        while self.handle is not None:
-            if not self.dll.WinDivertRecv(self.handle,buffer,len(buffer),ctypes.byref(size),address):
-                raise ctypes.WinError(ctypes.get_last_error())
-            raw=buffer.raw[:size.value]
-            if tcp_packet(raw) is not None:
-                return raw
-        raise OSError('Capture closed')
-
-    def close(self):
-        if self.handle is not None:
-            self.dll.WinDivertShutdown(self.handle,1)
-            self.dll.WinDivertClose(self.handle);self.handle=None
-
-
-
 class WindowsSniffer:
     """Receive IP copies through Winsock; never bind any send/injection API."""
     mode='windows-raw-receive-only'
-    def __init__(self, accept=game_packet):
+    def __init__(self, accept=game_packet, *, native_only=False):
         import socket,ipaddress
         import psutil
         if sys.platform!='win32':raise RuntimeError('Windows is required')
@@ -536,12 +395,14 @@ class WindowsSniffer:
                     self.sockets.append(sock)
                 except OSError:
                     if sock:sock.close()
-        # WinDivert also covers IPv6 and interfaces added after startup.
-        # Supplement raw sockets across all interfaces, including localhost and IPv6.
-        # Separate receive-only handles have distinct priorities so all three
-        # decoders (market, channel, position) receive their own packet copies.
+        # Optional IPv6, loopback and newly added interface coverage.
         self.local_packets=queue.Queue(maxsize=8192)
         self.local_error=None;self.local_sniffer=None;self.degraded=None;self.local_dropped=0
+        if native_only:
+            self.mode = 'windows-native-ipv4'
+            if not self.sockets:
+                raise OSError('No active native IPv4 capture interface')
+            return
         try:
             self.local_sniffer=Sniffer('tcp')
         except Exception as error:
@@ -555,8 +416,13 @@ class WindowsSniffer:
         def receive_local():
             try:
                 while self.handle is not None:
-                    raw=self.local_sniffer.recv()
-                    if self.accept(raw):
+                    if self.accept is game_packet:
+                        raw = self.local_sniffer.recv_packet()
+                    else:
+                        raw = self.local_sniffer.recv()
+                        if not self.accept(raw):
+                            continue
+                    if self.handle is not None:
                         # A dropped copy shows up as a TCP gap on that flow only.
                         try:self.local_packets.put_nowait(raw)
                         except queue.Full:self.local_dropped+=1
@@ -573,6 +439,10 @@ class WindowsSniffer:
         print(json.dumps(dict(event='local_capture_unavailable',error=type(error).__name__,
             winerror=getattr(error,'winerror',None))),flush=True)
     def recv(self):
+        result = self.recv_packet()
+        return result[0] if self.accept is game_packet else result
+
+    def recv_packet(self):
         import select
         while self.handle is not None:
             if self.local_error:
@@ -592,17 +462,21 @@ class WindowsSniffer:
             ready,_,_=select.select(self.sockets,[],[],0.05)
             for sock in ready:
                 raw=sock.recv(65535)
+                parsed=None
                 self.received_datagrams+=1
                 if len(raw)>=40 and raw[0]>>4==4 and raw[9]==6:
                     self.tcp_datagrams+=1
-                    ihl=(raw[0]&15)*4
                     from game_transport import tcp_packet
                     parsed=tcp_packet(raw)
                     if parsed and parsed[1]=='client':
                         self.game_outbound_datagrams+=1
                 # Only game-process-owned flows proceed to the protocol decoder.
-                if self.accept(raw):
-                    self.matched_datagrams+=1
+                if self.accept is game_packet:
+                    if parsed is not None:
+                        self.matched_datagrams += 1
+                        return raw, parsed
+                elif self.accept(raw):
+                    self.matched_datagrams += 1
                     return raw
         raise OSError('Capture closed')
     def close(self):
@@ -645,37 +519,68 @@ def updating(folder):
         return False
 
 
-def run(folder,seconds=0,backend="windivert",stop_event=None,on_event=None,config=None):
-    grind_stop=threading.Event()
-    collector=Collector(folder,on_event=on_event,config=config,stop=grind_stop);sniffer=WindowsSniffer() if backend=="windows" else Sniffer();collector.mode=getattr(sniffer,"mode","windivert-sniff-recv-only");packets=queue.Queue(maxsize=8192);overflow=threading.Event()
+def open_source(backend):
+    if backend not in BACKENDS:
+        raise ValueError('Capture backend not available in this build')
+    if backend == 'native':
+        return WindowsSniffer(native_only=True)
+    if backend == 'windows':
+        return WindowsSniffer()
+    return Sniffer()
+
+
+def run(folder, seconds=0, backend=BACKENDS[0], stop_event=None, on_event=None, config=None, feed=None):
+    sniffer = open_source(backend)
+    grind_stop = threading.Event()
+    try:
+        collector = Collector(folder, on_event=on_event, config=config, stop=grind_stop)
+    except BaseException:
+        grind_stop.set()
+        sniffer.close()
+        raise
+    collector.mode = getattr(sniffer, "mode", "windivert-sniff-recv-only")
+    packets = queue.Queue(maxsize=8192)
+    overflow = threading.Event()
+    failed = []
+
     def receive():
-        while sniffer.handle is not None:
-            try:raw=sniffer.recv()
-            except Exception as error:
-                packets.put(error);return
-            try:packets.put_nowait(raw)
-            except queue.Full:overflow.set()
+        try:
+            while sniffer.handle is not None:
+                _, parsed = sniffer.recv_packet()
+                if feed is not None:
+                    feed.publish(parsed)
+                try:
+                    packets.put_nowait(parsed)
+                except queue.Full:
+                    overflow.set()
+        except Exception as error:
+            # Shutdown must not block on a full queue.
+            failed.append(error)
+        finally:
+            if feed is not None:
+                feed.stop()
+
+    if feed is not None:
+        feed.start()
     thread=threading.Thread(target=receive,daemon=True);thread.start();started=time.monotonic()
     last_health_check=0;health_state=None
-    collector.event('capture_started',mode=collector.mode,message='Restoring capture / 正在恢复采集状态。')
-    # After an update: continue the previous collector's connections (market_handoff).
     try:
-        from market_handoff import resume
-        resume(collector)
-    except Exception as error:
-        collector.event('handoff_failed',reason=type(error).__name__)
-    try:
+        collector.event('capture_started',mode=collector.mode,message='Restoring capture / 正在恢复采集状态。')
+        try:
+            from market_handoff import resume
+            resume(collector)
+        except Exception as error:
+            collector.event('handoff_failed',reason=type(error).__name__)
         while (not seconds or time.monotonic()-started<seconds) and not (stop_event and stop_event.is_set()):
             if overflow.is_set():
                 for flow in collector.flows.values():collector.fail(flow,'Local capture queue overflow')
                 overflow.clear()
             try:
-                raw=packets.get(timeout=0.5)
-                if isinstance(raw,Exception):raise raw
-                collector.receive(raw)
+                if failed:raise failed[0]
+                collector.receive_packet(packets.get(timeout=0.2))
             except queue.Empty:pass
             now=time.monotonic()
-            if backend=='windows' and now-last_health_check>=5:
+            if backend!='windivert' and now-last_health_check>=5:
                 last_health_check=now
                 import psutil
                 try:
@@ -693,15 +598,16 @@ def run(folder,seconds=0,backend="windivert",stop_event=None,on_event=None,confi
                     collector.event('capture_degraded',reason=warning)
             previous_status=collector.last_status
             collector.tick()
-            if backend=="windows" and collector.last_status!=previous_status:
+            if backend!='windivert' and collector.last_status!=previous_status:
                 diagnostic=collector.folder/'native_health.json'
                 collector.write_status(diagnostic,dict(time=time.time(),reader_alive=thread.is_alive(),
                     sockets=len(sniffer.sockets),received_datagrams=sniffer.received_datagrams,
                     matched_datagrams=sniffer.matched_datagrams,tcp_datagrams=sniffer.tcp_datagrams,
                     game_outbound_datagrams=sniffer.game_outbound_datagrams,
-                    local_capture=sniffer.degraded or 'ok',local_dropped=sniffer.local_dropped))
+                    local_capture='disabled' if backend=='native' else sniffer.degraded or 'ok',local_dropped=sniffer.local_dropped))
     finally:
         sniffer.close();thread.join(timeout=2)
+        grind_stop.set()
         try:
             from market_handoff import save
             save(collector)
@@ -713,13 +619,12 @@ def run(folder,seconds=0,backend="windivert",stop_event=None,on_event=None,confi
             collector.grind_call('persist')   # the updated collector carries the runs on
         else:
             collector.grind_call('end_all',time.time())
-        grind_stop.set()
         collector.event('capture_stopped')
 
 
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--folder',type=Path,required=True)
-    parser.add_argument('--seconds',type=int,default=0);parser.add_argument('--backend',choices=('windows','windivert'),default='windivert');args=parser.parse_args()
+    parser.add_argument('--seconds',type=int,default=0);parser.add_argument('--backend',choices=BACKENDS,default=BACKENDS[0]);args=parser.parse_args()
     try:run(args.folder,args.seconds,args.backend)
     except KeyboardInterrupt:pass

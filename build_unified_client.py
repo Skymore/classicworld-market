@@ -2,6 +2,7 @@
 import argparse
 import ast
 import json
+import os
 import hashlib
 import shutil
 import subprocess
@@ -56,7 +57,7 @@ def stage(root, scanner, destination):
     # Standalone collector tests and scanner both need the snapshot parser.
     # Ship one copy and fail closed if the pinned scanner ever diverges.
     if 'character_snapshot' in core & scan:
-        if (root / 'character_snapshot.py').read_text() != (scanner / 'character_snapshot.py').read_text():
+        if (root / 'character_snapshot.py').read_text(encoding='utf-8-sig') != (scanner / 'character_snapshot.py').read_text(encoding='utf-8-sig'):
             raise ValueError('Conflicting character_snapshot parsers')
         scan.remove('character_snapshot')
     # Never accidentally bundle the scanner repository's older collector files.
@@ -84,11 +85,39 @@ def stage(root, scanner, destination):
     return core, scan
 
 
+def build_transport(root, source, output):
+    crate = root / 'client-rust'
+    compiler = subprocess.check_output(['rustc', '-vV'], text=True)
+    target = next(line.split(': ', 1)[1] for line in compiler.splitlines() if line.startswith('host: '))
+    if target not in ('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu'):
+        raise ValueError('Use a native Windows x64 Rust toolchain')
+    env = dict(os.environ, PYO3_PYTHON=sys.executable)
+    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target,
+                    '--target-dir', str(crate / 'target')], cwd=crate, env=env, check=True)
+    shutil.copy2(crate / 'target' / target / 'release/cw_transport.dll', source / 'cw_transport.pyd')
+    metadata = json.loads(subprocess.check_output(
+        ['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target],
+        cwd=crate, env=env))
+    notices = []
+    for package in sorted(metadata['packages'], key=lambda p: (p['name'], p['version'])):
+        if package['source'] is None:
+            continue
+        folder = Path(package['manifest_path']).parent
+        files = sorted(p for p in folder.glob('LICENSE*') if p.is_file())
+        if not files:
+            raise ValueError('Missing Rust license for ' + package['name'])
+        notices.append(f"{package['name']} {package['version']} ({package['license']})")
+        for license_path in files:
+            notices.extend([license_path.name, license_path.read_text(encoding='utf-8')])
+    (output / 'COPYING.Rust').write_text('\n'.join(notices), encoding='utf-8')
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--scanner',type=Path,default=Path(__file__).parent/'scanner')
-    parser.add_argument('--windivert',type=Path,required=True)
-    parser.add_argument('--windivert-source',type=Path,required=True)
+    parser.add_argument('--native-preview', action='store_true', help='Isolated IPv4 preview without driver or automatic upgrades')
+    parser.add_argument('--windivert',type=Path)
+    parser.add_argument('--windivert-source',type=Path)
     args=parser.parse_args()
     root=Path(__file__).resolve().parent
     commit=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
@@ -105,14 +134,19 @@ def main():
     # imports that only fail when an updater starts the scanner self-test.
     import cv2, numpy, mss, pyautogui, webview, clr
     from collector_update import VERSION
-    output=root/'dist'/('unified-'+time.strftime('%Y%m%d_%H%M%S'))
+    flavor = 'native-preview' if args.native_preview else 'unified'
+    output=root/'dist'/(flavor+'-'+time.strftime('%Y%m%d_%H%M%S'))
     source=output/'source';source.mkdir(parents=True)
     stage(root,args.scanner.resolve(),source)
-    driver=args.windivert.resolve()
-    for name in ('WinDivert.dll','WinDivert64.sys'):
-        if not (driver/name).is_file(): raise ValueError('Missing driver: '+name)
-    if not (driver.parent/'LICENSE').is_file() or not args.windivert_source.is_file():
-        raise ValueError('WinDivert license and corresponding source are required')
+    build_transport(root, source, output)
+    if not args.native_preview:
+        if not args.windivert or not args.windivert_source:
+            parser.error('The full build requires WinDivert binaries and source')
+        driver = args.windivert.resolve()
+        for name in ('WinDivert.dll','WinDivert64.sys'):
+            if not (driver/name).is_file(): raise ValueError('Missing driver: '+name)
+        if not (driver.parent/'LICENSE').is_file() or not args.windivert_source.is_file():
+            raise ValueError('WinDivert license and corresponding source are required')
     command=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--onedir','--windowed',
         '--icon',str(source/'app-icon.ico'),
         '--name','ClassicWorldCollector','--distpath',str(output),'--workpath',str(output/'build'),
@@ -129,12 +163,19 @@ def main():
         command += ['--add-data',f'{source/name};.']
     for name in ('web','tools/market_bot_templates','desktop_ui','assets/sweep'):
         command += ['--add-data',f'{source/name};{name}']
-    command += ['--add-binary',f'{driver/"WinDivert.dll"};vendor/windivert/WinDivert-2.2.2-A/x64',
-                '--add-data',f'{driver/"WinDivert64.sys"};vendor/windivert/WinDivert-2.2.2-A/x64',str(source/'unified_client.py')]
+    if args.native_preview:
+        (source/'native-only').write_text('IPv4', encoding='ascii')
+        command += ['--add-data',f'{source/"native-only"};.']
+    else:
+        command += ['--add-binary',f'{driver/"WinDivert.dll"};vendor/windivert/WinDivert-2.2.2-A/x64',
+                    '--add-data',f'{driver/"WinDivert64.sys"};vendor/windivert/WinDivert-2.2.2-A/x64']
+    command += ['--hidden-import', 'cw_transport', str(source/'unified_client.py')]
     subprocess.run(command,cwd=source,check=True)
     bundle=output/'ClassicWorldCollector'
+    if args.native_preview and any(p.suffix.lower() == '.sys' or 'windivert' in p.name.lower() for p in bundle.rglob('*')):
+        raise ValueError('Driver in native preview')
     # Exercise the actual windowed executable, including its stdout pipes.
-    for flag, marker in [('--version', VERSION), ('--self-test', 'Codec self-test passed'),
+    for flag, marker in [('--version', VERSION), ('--self-test', 'Codec self-test passed backend=' + ('native' if args.native_preview else 'windows')),
                          ('--scanner-self-test', 'Scanner self-test passed')]:
         result=subprocess.run([str(bundle/'ClassicWorldCollector.exe'),flag],capture_output=True,
             timeout=30,creationflags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0)
@@ -144,23 +185,30 @@ def main():
     # archive below older collectors' 80 MiB automatic-update limit.
     for library in (bundle/'_internal/cv2').glob('opencv_videoio_ffmpeg*.dll'):
         library.unlink()
-    for name in ('SHARED_CLIENT_GUIDE.md','COLLECTOR_QUICK_START.txt','COPYING.MapleLib','THIRD_PARTY_NOTICES.md'):
+    for name in ('CLIENT_TRANSPORT.md','SHARED_CLIENT_GUIDE.md','COLLECTOR_QUICK_START.txt','COPYING.MapleLib','THIRD_PARTY_NOTICES.md'):
         shutil.copy2(root/name,bundle/name)
     shutil.copy2(root/'msnet_reference/LICENSE',bundle/'COPYING.msnet')
-    shutil.copy2(driver.parent/'LICENSE',bundle/'COPYING.WinDivert')
-    shutil.copy2(args.windivert_source,bundle/'WinDivert-2.2.2-source.zip')
+    shutil.copy2(output/'COPYING.Rust',bundle/'COPYING.Rust')
+    if not args.native_preview:
+        shutil.copy2(driver.parent/'LICENSE',bundle/'COPYING.WinDivert')
+        shutil.copy2(args.windivert_source,bundle/'WinDivert-2.2.2-source.zip')
     (bundle/'install-manifest.json').write_text(json.dumps(dict(version=VERSION,scanner_commit=scanner_commit,
-        source_commit=commit,source_branch='main',
+        source_commit=commit,source_branch='main',capture=flavor,
         sha256={str(p.relative_to(bundle)).replace('\\','/'):hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in bundle.rglob('*') if p.is_file()},
         files=[str(p.relative_to(bundle)).replace('\\','/') for p in bundle.rglob('*') if p.is_file()]+['install-manifest.json']),indent=2),encoding='utf-8')
-    archive=root/'dist'/f'ClassicWorldCollector-windows-x64-v{VERSION}.zip'
+    suffix = '-native-preview' if args.native_preview else ''
+    archive=root/'dist'/f'ClassicWorldCollector-windows-x64-v{VERSION}{suffix}.zip'
     with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for path in bundle.rglob('*'):
             if path.is_file(): z.write(path,path.relative_to(output))
     if archive.stat().st_size >= 80 * 1024**2:
         raise ValueError('Archive too large for legacy automatic updates')
-    (root/'dist/bundle-path.txt').write_text(str(bundle),encoding='utf-8')
+    with zipfile.ZipFile(archive) as z:
+        if sum(entry.file_size for entry in z.infolist()) >= 300 * 1024**2 or len(z.infolist()) > 5000:
+            raise ValueError('Expanded archive too large for automatic updates')
+    if not args.native_preview:
+        (root/'dist/bundle-path.txt').write_text(str(bundle),encoding='utf-8')
     print('Bundle:',bundle,'Archive:',archive,flush=True)
 
 

@@ -111,8 +111,8 @@ class UnifiedTests(unittest.TestCase):
         self.assertTrue((root/'scanner/market_screen_scanner/scanner_gui.py').is_file())
         shared = modules(root,['shared_client']) & modules(root/'scanner',['market_screen_scanner.scanner_gui'])
         self.assertFalse(shared - {'character_snapshot'})
-        self.assertEqual((root/'character_snapshot.py').read_text(),
-                         (root/'scanner/character_snapshot.py').read_text())
+        self.assertEqual((root/'character_snapshot.py').read_text(encoding='utf-8-sig'),
+                         (root/'scanner/character_snapshot.py').read_text(encoding='utf-8-sig'))
 
     def test_download_marks_are_removed_only_from_manifest_files(self):
         # Linux allows ':' in names, so 'x.dll:Zone.Identifier' stands in for

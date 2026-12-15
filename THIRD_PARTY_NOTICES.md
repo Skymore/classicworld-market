@@ -17,7 +17,8 @@
 
 No blanket license for original project code is selected yet. Review third-party obligations before any public redistribution.
 
-- WinDivert 2.2.2, Copyright Basil (basil00), dynamically loaded under LGPL-3.0: https://github.com/basil00/WinDivert/tree/v2.2.2 . Windows bundles include the unmodified official x64 DLL/driver, COPYING.WinDivert and the corresponding source archive. fetch_windivert.ps1 pins archive hashes; only SNIFF | RECV_ONLY is used.
+- `client-rust/src/lib.rs` adapts the same MapleLib IV update under GPL-3.0-or-later (see COPYING.MapleLib). Rust dependencies including PyO3, serde and serde_json are pinned in `client-rust/Cargo.lock`. The Windows build includes their license texts in COPYING.Rust.
+- WinDivert 2.2.2, Copyright Basil (basil00), dynamically loaded under LGPL-3.0: https://github.com/basil00/WinDivert/tree/v2.2.2 . Full Windows bundles include the unmodified official x64 DLL/driver, COPYING.WinDivert and the corresponding source archive. fetch_windivert.ps1 pins archive hashes; only SNIFF | RECV_ONLY is used. Native-only previews omit WinDivert entirely.
 # WZ format references for navigation
 
 - `web/data/traffic-world.json`: simplified Natural Earth 1:110m boundaries,

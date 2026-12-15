@@ -34,9 +34,9 @@ class PassiveTests(unittest.TestCase):
             observe=collector.observer(session)
             observe(character())
             path=Path(folder)/'inventory_state.json'
-            initial=json.loads(path.read_text())['holdings']
+            initial=json.loads(path.read_text(encoding='utf-8'))['holdings']
             observe(update(struct.pack('<BBhH',1,2,2,101)))
-            current=json.loads(path.read_text())['holdings']
+            current=json.loads(path.read_text(encoding='utf-8'))['holdings']
             self.assertEqual(current['session'],'stream')
             self.assertGreater(current['revision'],initial['revision'])
             self.assertEqual(next(i['quantity'] for i in current['items'] if i['item_id']==2000001),190)
@@ -44,7 +44,7 @@ class PassiveTests(unittest.TestCase):
                 observe(bytes.fromhex('7e00000001010000000000'))  # Non-money stat update.
                 publish.assert_not_called()
             collector.invalidate_inventory('stream')
-            self.assertIsNone(json.loads(path.read_text())['holdings'])
+            self.assertIsNone(json.loads(path.read_text(encoding='utf-8'))['holdings'])
 
     def test_grind_keeps_each_connection_bag_when_another_enters_a_map(self):
         from test_market_inventory import character, update
@@ -80,7 +80,7 @@ class PassiveTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(),previous)
             collector.captured=42
             collector.tick(now=16)
-            self.assertEqual(json.loads(path.read_text())['packets'],42)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['packets'],42)
             self.assertEqual(collector.last_status,16)
 
     def test_status_writer_uses_unique_temporary_and_recovers_reader_lock(self):
@@ -98,8 +98,8 @@ class PassiveTests(unittest.TestCase):
                 return replace(path,dest)
             with patch.object(Path,'replace',transient):
                 self.assertTrue(collector.write_status(target,{'holdings':None}))
-            self.assertEqual(json.loads(target.read_text()),{'holdings':None})
-            self.assertEqual(legacy.read_text(),'another writer')
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')),{'holdings':None})
+            self.assertEqual(legacy.read_text(encoding='utf-8'),'another writer')
             self.assertNotEqual(calls[0],legacy)
             self.assertFalse(calls[0].exists())
 
@@ -228,7 +228,7 @@ class PassiveTests(unittest.TestCase):
             collector.observer(session)(b'\x77\x05payload')
             collector.event('shop_list',item_count=1)
             collector.tick(10)
-            status=json.loads((Path(tmp)/'passive_status.json').read_text())
+            status=json.loads((Path(tmp)/'passive_status.json').read_text(encoding='utf-8'))
             self.assertEqual(status['capture_ports'],'game-process-owned TCP')
             self.assertEqual(status['message_counts']['0x577'],1)
             self.assertIsNotNone(status['last_shop_at'])
@@ -292,7 +292,7 @@ class WindowsNativeTests(unittest.TestCase):
         addresses={'test':[SimpleNamespace(family=socket.AF_INET,address='192.0.2.10')]}
         with patch('native_firewall.ensure_capture_firewall',return_value={'state':'existing'}),patch('psutil.net_if_addrs',return_value=addresses),patch('psutil.net_if_stats',return_value={'test':SimpleNamespace(isup=True)}),patch('socket.socket',return_value=stream),patch.object(market_passive.ctypes.windll.shell32,'IsUserAnAdmin',return_value=True):
             with patch.object(market_passive, 'Sniffer') as local:
-                local.return_value.recv.side_effect=OSError('test receiver closed')
+                local.return_value.recv_packet.side_effect=OSError('test receiver closed')
                 sniffer=market_passive.WindowsSniffer()
             stream.bind.assert_called_once_with(('192.0.2.10',0))
             stream.ioctl.assert_called_with(socket.SIO_RCVALL,getattr(socket,'RCVALL_IPLEVEL',3))
@@ -396,18 +396,18 @@ class LocalCaptureDegradeTests(unittest.TestCase):
             sockets = [object()]; received_datagrams = matched_datagrams = tcp_datagrams = 0
             game_outbound_datagrams = local_dropped = 0
             def __init__(self): self.handle = True; self.closed = threading.Event()
-            def recv(self):
+            def recv_packet(self):
                 self.closed.wait(5); raise OSError('Capture closed')
             def close(self): self.handle = None; self.closed.set()
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(market_passive, 'WindowsSniffer', Fake), \
              patch('game_transport.connected', return_value=True):
             market_passive.run(folder, seconds=1, backend='windows')
-            status = json.loads((Path(folder)/'passive_status.json').read_text())
+            status = json.loads((Path(folder)/'passive_status.json').read_text(encoding='utf-8'))
             self.assertEqual(status['capture_warning'], market_passive.LOCAL_UNAVAILABLE)
-            native = json.loads((Path(folder)/'native_health.json').read_text())
+            native = json.loads((Path(folder)/'native_health.json').read_text(encoding='utf-8'))
             self.assertEqual(native['local_capture'], market_passive.LOCAL_UNAVAILABLE)
-            events = [json.loads(line) for line in (Path(folder)/'passive_events.jsonl').read_text().splitlines()]
+            events = [json.loads(line) for line in (Path(folder)/'passive_events.jsonl').read_text(encoding='utf-8').splitlines()]
             self.assertIn(dict(event='capture_degraded', reason=market_passive.LOCAL_UNAVAILABLE),
                           [dict(event=e['event'], reason=e.get('reason')) for e in events if e['event'] == 'capture_degraded'])
 

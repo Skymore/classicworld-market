@@ -32,23 +32,26 @@ def scan_shop_callback(sweep):
     return visit
 
 
-def scanner_modules(backend='windows'):
+def scanner_modules(backend='windows', feed=None):
     from channel_state_collector import DEFAULT_STATE, run as channel_capture
     from position_state_collector import POSITION_STATE, run as position_capture
     from full_market_scan import run
     from cloud_scan import CloudScan, LeaseStopEvent
     from control_state import clear_pause, is_paused, request_pause
     from scan_progress import AssignedProgress
-    if backend == 'windows':
-        from functools import partial
+    from functools import partial
+    if feed is not None:
+        channel_capture = partial(channel_capture, subscribe=feed.subscribe)
+        position_capture = partial(position_capture, subscribe=feed.subscribe)
+    elif backend in ('windows', 'native'):
         from market_passive import WindowsSniffer
         from channel_state_collector import packet as channel_packet
         from position_state_collector import packet as position_packet
         # The scanner must use the same capture backend as the collector.
         # Position decoding needs both directions; both parsers gate ports and
         # verify the owning game process before interpreting any data.
-        channel_capture = partial(channel_capture, sniffer_factory=lambda: WindowsSniffer(accept=channel_packet))
-        position_capture = partial(position_capture, sniffer_factory=lambda _: WindowsSniffer(accept=position_packet))
+        channel_capture = partial(channel_capture, sniffer_factory=lambda: WindowsSniffer(accept=channel_packet, native_only=backend=='native'))
+        position_capture = partial(position_capture, sniffer_factory=lambda _: WindowsSniffer(accept=position_packet, native_only=backend=='native'))
     return locals()
 
 
@@ -236,7 +239,7 @@ class DesktopController:
                  ready=game_ready, emergency=emergency_stop, too_small=client_too_small):
         self.collector = collector
         self.sweep = sweep
-        self._modules = modules or scanner_modules(getattr(collector, 'backend', 'windows'))
+        self._modules = modules or scanner_modules(getattr(collector, 'backend', 'windows'), getattr(collector, 'feed', None))
         self._windows = windows
         self._game_ready, self._emergency = ready, emergency
         self._client_too_small = too_small

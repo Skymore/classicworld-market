@@ -10,12 +10,13 @@ where they are kept 30 days privately (server grind_frames.rs).
 
 A closed file (untouched for COMPRESS_AFTER) is gzipped in the background to
 frames_*.jsonl.gz (about 8x smaller, so 30 days fit in roughly a gigabyte).
-Every new client version replays these files once (grind_replay, and the open
+A new replay version replays these files once (grind_replay, and the open
 run through grind_reconcile), so a parser fix also repairs recorded history.
 Read them through frame_files / open_frames / frame_lines: a file's name
 without ".gz" and its uncompressed byte offsets stay the same after compression.
 """
 import gzip
+import io
 import json
 import math
 import threading
@@ -23,6 +24,26 @@ import time
 from pathlib import Path
 
 import game_opcodes
+
+try:
+    from cw_transport import frame_record
+except ModuleNotFoundError as error:
+    if error.name != 'cw_transport':
+        raise
+    frame_record = None
+
+
+def parse_record(line):
+    """Fast path for FrameLog records. Preserve legacy and command parsing."""
+    if frame_record is not None:
+        row = frame_record(line)
+        if row is not None:
+            return row
+    row = json.loads(line)
+    if not isinstance(row, dict):
+        raise ValueError("Expected a frame record")
+    return row
+
 
 FILE_LIMIT = 48 * 1024 * 1024
 RETENTION_SECONDS = 30 * 24 * 3600
@@ -103,6 +124,7 @@ class FrameLog:
         self.buffered = 0
         self.failed = False
         self.rotated_at = 0
+        self._compressor = None
 
     def _rotate(self, session, now):
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -127,10 +149,13 @@ class FrameLog:
                 old.unlink(missing_ok=True)
             elif old.name.endswith('.jsonl') and modified < now - COMPRESS_AFTER:
                 closed.append(old)
-        if closed:
+        if closed and not (self._compressor and self._compressor.is_alive()):
             # Off the capture thread: a 48 MB file takes about half a second.
-            threading.Thread(target=lambda: [compress(p) for p in closed], daemon=True,
-                             name='grind-frames-compress').start()
+            def compress_closed():
+                for path in closed:
+                    compress(path)
+            self._compressor = threading.Thread(target=compress_closed, daemon=True, name='grind-frames-compress')
+            self._compressor.start()
 
     def write(self, session, plain, now=None, index=None, client=False):
         if self.failed or len(plain) < 2:
@@ -215,36 +240,47 @@ def recorded_index(record):
     return game_opcodes.client_index(index, game) if game else index
 
 
-def read_client_frames(paths):
-    """(time, session, mapping index, bytes) of the player's own recorded messages."""
+def _records(paths, client):
+    """Read one recording at a time without keeping a second list of lines.
+
+    Validate the entire gzip stream before yielding anything, as before. A
+    corrupt trailer must never turn into an apparently complete recording.
+    """
     for path in paths:
         try:
-            lines = frame_lines(path)
-        except (OSError, EOFError, gzip.BadGzipFile):
+            with open_frames(path) as stream:
+                data = io.BytesIO()
+                while block := stream.read(256 * 1024):
+                    data.write(block)
+        except (OSError, EOFError):
             continue
-        for line in lines:
+        data.seek(0)
+        for line in data:
             try:
-                record = json.loads(line)
-                if record.get('c'):
-                    yield record['t'], record['s'], recorded_index(record), bytes.fromhex(record['h'])
-            except (ValueError, KeyError, TypeError):
+                record = parse_record(line)
+                if bool(record.get('c')) == client:
+                    yield record
+            except (ValueError, TypeError):
                 continue
+        data.close()
+
+
+def read_client_frames(paths):
+    """(time, session, mapping index, bytes) of the player's own recorded messages."""
+    for record in _records(paths, True):
+        try:
+            yield record['t'], record['s'], recorded_index(record), bytes.fromhex(record['h'])
+        except (ValueError, KeyError, TypeError):
+            continue
 
 
 def read_frames(paths):
     """(time, session, bytes) of recorded server frames, in file then line order."""
-    for path in paths:
+    for record in _records(paths, False):
         try:
-            lines = frame_lines(path)
-        except (OSError, EOFError, gzip.BadGzipFile):
+            yield record['t'], record['s'], server_payload(record)
+        except (ValueError, KeyError, TypeError):
             continue
-        for line in lines:
-            try:
-                record = json.loads(line)
-                if not record.get('c'):
-                    yield record['t'], record['s'], server_payload(record)
-            except (ValueError, KeyError, TypeError):
-                continue
 
 
 UPLOADED = 'uploaded.json'   # names already on the site (frames folder)

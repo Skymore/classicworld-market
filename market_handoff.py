@@ -93,9 +93,24 @@ def save(collector):
 
 def restore(collector, state, now=None):
     """Rebuild the connections of a snapshot inside a fresh collector."""
-    from market_passive import Decoder, ClientDecoder, Stream
+    from market_frames import Decoder, ClientDecoder
+    from game_transport import Stream, LIMIT
     from market_proxy import Session
     now = time.monotonic() if now is None else now
+    if len(state['flows']) > 64:
+        raise ValueError('Too many saved connections')
+
+    def restore_stream(saved):
+        stream = Stream(saved['next'])
+        if len(saved['pending']) > 512:
+            raise ValueError('Too many saved segments')
+        pending = [(offset, bytes.fromhex(data)) for offset, data in saved['pending']]
+        if any(not 0 < offset <= LIMIT or not data for offset, data in pending) or sum(len(data) for _, data in pending) > LIMIT:
+            raise ValueError('Invalid saved segments')
+        stream.pending = pending
+        stream.gap_since = now if pending else None
+        return stream
+
     for saved in state['flows']:
         key = tuple(saved['key'])
         session = Session(collector, None, None, None, None, key[0], key[1])
@@ -103,27 +118,25 @@ def restore(collector, state, now=None):
         session.market_location = saved.get('location')
         if getattr(collector, 'grind', None) is not None:
             collector.grind_call('connection', session.id, key)
-        stream = Stream(saved['next'])
-        stream.pending = [(offset, bytes.fromhex(data)) for offset, data in saved['pending']]
+        stream = restore_stream(saved)
         decoder = Decoder(collector.observer(session))
         decoder.iv = bytes.fromhex(saved['iv'])
         decoder.buf.extend(bytes.fromhex(saved['buffer']))
         decoder.frames = saved['frames']
         decoder.civ = bytes.fromhex(saved['civ']) if saved.get('civ') else None
-        if len(decoder.iv) != 4:
+        if len(decoder.iv) != 4 or (decoder.civ is not None and len(decoder.civ) != 4) or len(decoder.buf) > LIMIT:
             raise ValueError('Invalid saved IV')
         collector.flows[key] = dict(syn=saved['syn'], stream=stream, decoder=decoder, buffer=bytearray(),
                                     created=now, last=now, check=0, failed=False,
                                     session=session.id, session_object=session)
         if saved.get('client'):
             client = saved['client']
-            stream = Stream(client['next'])
-            stream.pending = [(offset, bytes.fromhex(data)) for offset, data in client['pending']]
+            stream = restore_stream(client)
             client_iv = bytes.fromhex(client['iv'])
-            if len(client_iv) != 4:
-                raise ValueError('Invalid saved client IV')
             decoder = ClientDecoder(client_iv, lambda plain, sid=session.id: collector.grind_call('observe_client', sid, plain))
             decoder.buf.extend(bytes.fromhex(client['buffer']))
+            if len(decoder.buf) > LIMIT:
+                raise ValueError('Invalid saved client buffer')
             decoder.frames = client['frames']
             collector.flows[key].update(client_stream=stream, client_decoder=decoder, client_buffer=bytearray())
     saved, inventory = state['inventory'], collector.inventory
@@ -181,8 +194,11 @@ def spooled(path):
             head = source.read(4)
             if len(head) < 4:
                 return
-            raw = source.read(struct.unpack('<I', head)[0])
-            if len(raw) < struct.unpack('<I', head)[0]:
+            size, = struct.unpack('<I', head)
+            if not 0 < size <= 65535:
+                raise ValueError('Invalid spool record size')
+            raw = source.read(size)
+            if len(raw) < size:
                 return  # A torn final record: the live capture overlaps it.
             yield raw
 
@@ -235,7 +251,7 @@ def resume(collector, wait=6):
         clear(folder)
 
 
-def record(folder, sniffer=None, seconds=RECORD_SECONDS):
+def record(folder, sniffer=None, seconds=RECORD_SECONDS, *, backend="windows"):
     """Helper side: spool inbound game packets until the new collector takes over.
 
     Returns the recording thread (already started), or None when capture cannot start.
@@ -247,10 +263,13 @@ def record(folder, sniffer=None, seconds=RECORD_SECONDS):
         # replaced by the next save, and expires after MAX_AGE).
         clear(folder, (SPOOL, READY, TAKEN, DONE))
         if sniffer is None:
-            from market_passive import WindowsSniffer
-            sniffer = WindowsSniffer()
+            from market_passive import open_source
+            sniffer = open_source(backend)
         output = open(folder/SPOOL, 'wb')
     except Exception:
+        if sniffer is not None:
+            try: sniffer.close()
+            except OSError: pass
         return None
     stopped = threading.Event()
 

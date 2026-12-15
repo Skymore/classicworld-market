@@ -275,7 +275,7 @@ class Inventory:
                 # read from it without waiting for a player to report it. Item updates
                 # carry item IDs and counts, nothing that names the player.
                 print(json.dumps(dict(time=time.time(), event='inventory_unread', reason=str(error)[:80],
-                                      length=len(data), head=bytes(data[:96]).hex())), flush=True)
+                                      length=len(data))), flush=True)
         elif opcode == 0x7e:
             envelope = stat_header(data)
             values = parse_stat(data, {MESO_BIT: 8})

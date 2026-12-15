@@ -1,0 +1,18 @@
+[package]
+name = "classicworld-transport"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "cw_transport"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22.6", features = ["extension-module"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.release]
+strip = true
+lto = "thin"

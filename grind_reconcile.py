@@ -11,8 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from grind_frames import current_path, frame_files, frame_name, frame_size, open_frames, recorded_index, server_payload
-from grind_replay import file_start, frame_groups
+from grind_frames import current_path, frame_files, frame_name, frame_size, open_frames, parse_record, server_payload
+from grind_replay import apply_frame, file_start, frame_groups
 from grind_handoff import encode, decode, snapshot, restore
 from grind_pricing import Prices
 from grind_tracker import Tracker, load_settings, write_json
@@ -49,12 +49,7 @@ def replay_record(tracker, inventories, record, clock):
             tracker.command(clock[0])
         return
     session, payload = record['s'], server_payload(record)
-    if record.get('c'):
-        tracker.observe_client(session, payload, recorded_index=recorded_index(record))
-    else:
-        inv = inventories.setdefault(session, Inventory())
-        inv.observe(payload, session)
-        tracker.observe(session, payload, inv)
+    apply_frame(tracker, inventories, record, session, payload)
     if clock[0] - tracker.last_publish >= 5:
         tracker.tick()
 
@@ -79,7 +74,7 @@ def frames(data, offsets=None, paths=None):
                 line = stream.readline()
                 if not line.endswith(b'\n') or stream.tell() > size:
                     break
-                yield name, stream.tell(), json.loads(line)
+                yield name, stream.tell(), parse_record(line)
 
 
 def setup(folder, target, clock, prices, settings=None):

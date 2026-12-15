@@ -14,7 +14,7 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = '0.8.31'
+VERSION = '0.8.32'
 LATEST = 'https://mxd.ruit.me/web/releases/stable.json'
 DOWNLOAD_BASES = ('https://mxd.ruit.me/web/releases/', 'https://download.ruit.me/collector/')
 EXE = 'ClassicWorldCollector.exe'
@@ -416,7 +416,12 @@ def apply_plan(path, executable=None):
     if plan.get('handoff'):
         try:
             from market_handoff import record
-            spool = record(plan['handoff'])
+            import argparse
+            from capture_feed import BACKENDS
+            options = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+            options.add_argument('--backend', choices=BACKENDS, default=BACKENDS[0])
+            backend = options.parse_known_args(plan.get('argv', []))[0].backend
+            spool = record(plan['handoff'], backend=backend)
         except Exception:
             spool = None
     log_home = plan.get('home', path.parent)

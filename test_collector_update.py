@@ -298,7 +298,16 @@ class CollectorUpdate(unittest.TestCase):
                 patch.object(update,'check_bundle'),patch.object(update,'old_processes',return_value=[]),\
                 patch.object(update.subprocess,'Popen'):
                 update.apply_plan(plan,executable=bundle/update.EXE)
-            record.assert_called_once_with(str(root/'captures'))
+            record.assert_called_once_with(str(root/'captures'), backend='windows')
+            for argv in (['--backend=native'], ['--backend', 'native']):
+                settings = json.loads(plan.read_text(encoding='utf-8'))
+                settings['argv'] = argv
+                plan.write_text(json.dumps(settings), encoding='utf-8')
+                with patch('market_handoff.record', return_value=spool) as native, patch.object(update, 'release_install'), \
+                        patch.object(update,'check_bundle'), patch.object(update,'old_processes',return_value=[]), \
+                        patch.object(update.subprocess,'Popen'), patch.object(update,'install_bundle'):
+                    update.apply_plan(plan, executable=bundle/update.EXE)
+                native.assert_called_once_with(str(root/'captures'), backend='native')
 
     @unittest.skipUnless(os.name=='nt','Windows packaged updater')
     def test_packaged_helper_replaces_program_preserves_records_and_restarts(self):

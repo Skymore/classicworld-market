@@ -158,7 +158,7 @@ React 接管页面后会按自己的时效重新读取数据（物品 15 秒、�
 
 ### 构建
 
-安装 `requirements-shared.txt`，先运行 `scanner/fetch_windivert.ps1` 下载并校验官方 WinDivert 2.2.2 驱动、签名与源码，再运行：
+准备 Windows x64 Rust 工具链（GNU 或 MSVC，cargo 和 rustc 在 PATH），安装 `requirements-shared.txt`。采集架构、离线验证和无驱动预览见 [CLIENT_TRANSPORT.md](CLIENT_TRANSPORT.md)。完整包先运行 `scanner/fetch_windivert.ps1` 下载并校验官方 WinDivert 2.2.2 驱动、签名与源码，再运行：
 
 ```powershell
 .\build_shared_client.ps1 `
