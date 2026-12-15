@@ -95,6 +95,34 @@ pub fn align(
     best
 }
 
+/// One verified ordinary addition. Returns slot, byte length and whether
+/// the old pure-equipment batch format accepts the stat mask and flags.
+pub fn equipment_prefix(body: &[u8], capacity: u16) -> Option<(u16, usize, bool)> {
+    let h = body.get(..27)?;
+    let slot = u16::from_le_bytes(h[2..4].try_into().ok()?);
+    let item = u32::from_le_bytes(h[5..9].try_into().ok()?);
+    let mask = u32::from_le_bytes(h[23..27].try_into().ok()?);
+    if h[..2] != [0, 1]
+        || slot == 0
+        || slot > capacity.min(1000)
+        || h[4] != 1
+        || item / 1_000_000 != 1
+        || h[9] != 0
+        || h[18..22] != [255; 4]
+        || h[22] > 1
+        || mask > 0x1ffff
+        || !(1..=4).contains(&mask.count_ones())
+    {
+        return None;
+    }
+    let tail = 27 + 2 * mask.count_ones() as usize;
+    let t = body.get(tail..tail + 105)?;
+    if !matches!(t[..4], [1 | 2, 0, 4, 0]) || t[4] > 15 || t[5] != 255 {
+        return None;
+    }
+    Some((slot, tail + 105, mask.count_ones() <= 3 && t[0] == 1))
+}
+
 // Only complete batches of ordinary, positive-slot equipment additions.
 // The empty stat mask, additional tail flags and cash layouts are unverified.
 pub fn equipment(body: &[u8], count: usize, capacity: u16) -> Option<Vec<usize>> {
@@ -105,30 +133,11 @@ pub fn equipment(body: &[u8], count: usize, capacity: u16) -> Option<Vec<usize>>
     let mut ends = Vec::with_capacity(count);
     let mut at = 0;
     for _ in 0..count {
-        let h = body.get(at..at + 27)?;
-        let slot = u16::from_le_bytes(h[2..4].try_into().ok()?);
-        let item = u32::from_le_bytes(h[5..9].try_into().ok()?);
-        let mask = u32::from_le_bytes(h[23..27].try_into().ok()?);
-        if h[..2] != [0, 1]
-            || slot == 0
-            || slot > capacity.min(1000)
-            || !slots.insert(slot)
-            || h[4] != 1
-            || item / 1_000_000 != 1
-            || h[9] != 0
-            || h[18..22] != [255; 4]
-            || h[22] > 1
-            || mask > 0x1ffff
-            || !(1..=3).contains(&mask.count_ones())
-        {
+        let (slot, size, legacy) = equipment_prefix(&body[at..], capacity)?;
+        if !legacy || !slots.insert(slot) {
             return None;
         }
-        let tail = at + 27 + 2 * mask.count_ones() as usize;
-        let t = body.get(tail..tail + 105)?;
-        if t[..4] != [1, 0, 4, 0] || t[4] > 15 || t[5] != 255 {
-            return None;
-        }
-        at = tail + 105;
+        at += size;
         ends.push(at)
     }
     (at == body.len()).then_some(ends)

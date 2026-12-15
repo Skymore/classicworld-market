@@ -298,7 +298,7 @@ mod tests {
     use std::io::Write;
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.36","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.37","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -310,10 +310,10 @@ mod tests {
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
-            ("version.txt", "v0.8.36"),
+            ("version.txt", "v0.8.37"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.36/{name}"),
+                format!("ClassicWorldRust-v0.8.37/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -322,16 +322,16 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.36","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.36/ClassicWorldRust-windows-x64-v0.8.36.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.37","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.37/ClassicWorldRust-windows-x64-v0.8.37.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("ClassicWorldRust-v0.8.36/{name}"),
+                format!("ClassicWorldRust-v0.8.37/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.36")?;
+            unsafe_package.write_all(b"v0.8.37")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.36", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.37", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();

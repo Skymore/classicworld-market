@@ -48,6 +48,18 @@ pub fn game_pids() -> io::Result<HashSet<u32>> {
         Ok(pids)
     }
 }
+pub fn verified(
+    local: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
+    pids: &HashSet<u32>,
+) -> io::Result<bool> {
+    Ok(owned(pids)?.contains(&(
+        local.ip().to_string(),
+        local.port(),
+        peer.ip().to_string(),
+        peer.port(),
+    )))
+}
 fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
     let mut result = HashSet::new();
     if pids.is_empty() {
@@ -128,6 +140,62 @@ struct Session {
     wire: Connection,
     state: State,
     name: String,
+}
+struct Sink<'a> {
+    stats: &'a mut Stats,
+    queue: &'a std::path::Path,
+    extra: &'a std::path::Path,
+    route: Option<&'a crate::route::Feed>,
+    saved: &'a mut u64,
+    failed: &'a mut u64,
+}
+impl Sink<'_> {
+    fn apply(self, session: &mut Session, time: f64, events: Vec<Event>) {
+        let Self {
+            stats,
+            queue,
+            extra,
+            route,
+            saved,
+            failed,
+        } = self;
+        for event in events {
+            match event {
+                Event::Client(i, d) => {
+                    if let (Some(20), Some(track)) = (i, route) {
+                        track.lock().unwrap().position(&session.name, &d)
+                    }
+                    session.state.client(stats, time, i, &d)
+                }
+                Event::Server(d) => {
+                    if let Some(payload) = session.state.server(stats, &session.name, time, &d) {
+                        match crate::sync::enqueue(queue, &payload, time) {
+                            Ok(()) => {
+                                *saved += 1;
+                                if let Some(track) = route {
+                                    track.lock().unwrap().shops += 1
+                                }
+                            }
+                            Err(_) => *failed += 1,
+                        }
+                    }
+                    if let Some(track) = route {
+                        if d.len() >= 2 && matches!(crate::business::short(&d, 0), 0x1a6 | 0x1a9) {
+                            track
+                                .lock()
+                                .unwrap()
+                                .enter(&session.name, session.state.location)
+                        }
+                    }
+                    if let Some(event) = session.state.evidence.take() {
+                        if crate::sync::enqueue_extra(extra, &event, time).is_err() {
+                            *failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 pub fn capture(
     seconds: u64,
@@ -243,6 +311,10 @@ pub fn capture(
                 reminders.extend(s.state.reminders(time))
             }
             summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    10 秒内到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            let hungry: usize = sessions.values().map(|s| s.state.hungry(time)).sum();
+            if hungry > 0 {
+                summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
+            }
             let (ipv4, ipv6, _) = source.counts();
             summary += &format!(
                 "\r\n地址绑定    IPv4 {ipv4}    IPv6 {ipv6}    失败 {}    队列写入失败 {failed}",
@@ -300,7 +372,13 @@ pub fn capture(
         if !owners.contains(&direct)
             && !owners.contains(&reverse)
             && (flags & 2 != 0
-                || (at < end && now >= retry_at && raw[at..end].starts_with(&[19, 0, 1, 0])))
+                || (at < end
+                    && now >= retry_at
+                    && (raw[at..end].starts_with(&[19, 0, 1, 0])
+                        || raw[at..end].starts_with(&[5, 0])
+                        || raw[at..end].starts_with(&[5, 2])
+                        || raw[at..end].starts_with(&[0, 90])
+                        || raw[at..end].starts_with(b"HTTP/1."))))
         {
             retry_at = now + Duration::from_millis(20);
             owners = owned(&pids)?;
@@ -347,46 +425,15 @@ pub fn capture(
                 }
             }
             Ok(events) => {
-                for event in events {
-                    match event {
-                        Event::Client(i, d) => {
-                            if let (Some(20), Some(track)) = (i, route) {
-                                track.lock().unwrap().position(&session.name, &d)
-                            }
-                            session.state.client(&mut stats, time, i, &d)
-                        }
-                        Event::Server(d) => {
-                            if let Some(payload) =
-                                session.state.server(&mut stats, &session.name, time, &d)
-                            {
-                                match crate::sync::enqueue(queue, &payload, time) {
-                                    Ok(()) => {
-                                        saved += 1;
-                                        if let Some(track) = route {
-                                            track.lock().unwrap().shops += 1
-                                        }
-                                    }
-                                    Err(_) => failed += 1,
-                                }
-                            }
-                            if let Some(track) = route {
-                                if d.len() >= 2
-                                    && matches!(crate::business::short(&d, 0), 0x1a6 | 0x1a9)
-                                {
-                                    track
-                                        .lock()
-                                        .unwrap()
-                                        .enter(&session.name, session.state.location)
-                                }
-                            }
-                            if let Some(event) = session.state.evidence.take() {
-                                if crate::sync::enqueue_extra(&extra, &event, time).is_err() {
-                                    failed += 1;
-                                }
-                            }
-                        }
-                    }
+                Sink {
+                    stats: &mut stats,
+                    queue,
+                    extra: &extra,
+                    route,
+                    saved: &mut saved,
+                    failed: &mut failed,
                 }
+                .apply(session, time, events);
             }
         }
         if flags & 1 != 0 {
@@ -397,11 +444,22 @@ pub fn capture(
             }
         }
     }
+    finish(stats, history, backup, persisted, failed, summary, &extra)
+}
+fn finish(
+    mut stats: Stats,
+    history: std::path::PathBuf,
+    backup: std::path::PathBuf,
+    persisted: u64,
+    mut failed: u64,
+    mut summary: String,
+    extra: &std::path::Path,
+) -> Result<String> {
     stats.control("end", crate::now());
     if stats.frames > 0 {
         let prices = crate::prices::Book::load();
         for e in crate::evidence::uploads(&stats, &prices) {
-            if crate::sync::enqueue_extra(&extra, &e, crate::now()).is_err() {
+            if crate::sync::enqueue_extra(extra, &e, crate::now()).is_err() {
                 failed += 1
             }
         }
@@ -418,6 +476,124 @@ pub fn capture(
     Ok(summary)
 }
 
+pub fn relay(
+    config: crate::bridge::Config,
+    control: std::sync::mpsc::Receiver<&'static str>,
+    mut emit: impl FnMut(String) -> bool,
+) -> Result<String> {
+    let mut bridge = crate::bridge::Bridge::open(config)?;
+    let root = crate::home()?;
+    let queue = root.join("pending");
+    let extra = root.join("statistics");
+    let history = root.join("history");
+    let backup = history.join(format!(
+        "recovery-{}-{}.json",
+        std::process::id(),
+        crate::now()
+    ));
+    let mut stats = Stats::default();
+    let (mut saved, mut failed, mut persisted, mut errors) = (0, 0, 0, 0u64);
+    let mut sessions =
+        HashMap::<u64, (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)>::new();
+    let mut notify = Instant::now();
+    let mut save_at = notify + Duration::from_secs(30);
+    let mut stopping = false;
+    let mut summary = String::new();
+    let mut seen = [0u64; 2];
+    loop {
+        let time = crate::now();
+        for cmd in control.try_iter() {
+            stats.control(cmd, time)
+        }
+        if Instant::now() >= notify {
+            summary = format!(
+                "{}    上行 / 下行字节 {} / {}    中断 {}\r\n{}",
+                bridge.summary(),
+                seen[1],
+                seen[0],
+                errors,
+                stats.summary()
+            );
+            let mut buff = Vec::new();
+            let mut hungry = 0;
+            for (session, _) in sessions.values_mut() {
+                buff.extend(session.state.reminders(time));
+                hungry += session.state.hungry(time);
+            }
+            if !buff.is_empty() {
+                summary += &format!("\r\n即将到期 Buff {buff:?}")
+            }
+            if hungry > 0 {
+                summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
+            }
+            if stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
+                summary += "\r\n低血量提醒    HP 不足 25%"
+            }
+            if !emit(summary.clone()) && !stopping {
+                bridge.stop();
+                stopping = true;
+            }
+            notify = Instant::now() + Duration::from_millis(400);
+        }
+        if Instant::now() >= save_at && stats.frames != persisted {
+            if crate::history::checkpoint(&backup, &stats, time).is_ok() {
+                persisted = stats.frames
+            } else {
+                failed += 1
+            }
+            save_at = Instant::now() + Duration::from_secs(30);
+        }
+        let Some(chunk) = bridge.poll()? else {
+            sessions.retain(
+                |_, (_, done): &mut (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)| {
+                    !done.load(std::sync::atomic::Ordering::Acquire)
+                },
+            );
+            if stopping && bridge.active() == 0 {
+                break;
+            }
+            continue;
+        };
+        if sessions.len() >= 64 && !sessions.contains_key(&chunk.id) {
+            sessions.retain(|_, (_, done)| std::sync::Arc::strong_count(done) > 1);
+            if sessions.len() >= 64 {
+                chunk.done.store(true, std::sync::atomic::Ordering::Release);
+                errors += 1;
+                continue;
+            }
+        }
+        seen[usize::from(chunk.client)] += chunk.bytes.len() as u64;
+        let (session, done) = sessions.entry(chunk.id).or_insert_with(|| {
+            (
+                Session {
+                    name: format!("relay-{time:.6}-{}", chunk.id),
+                    ..Default::default()
+                },
+                chunk.done,
+            )
+        });
+        if session.name.is_empty() {
+            continue;
+        }
+        match session.wire.ordered(chunk.client, &chunk.bytes, time) {
+            Ok(events) => Sink {
+                stats: &mut stats,
+                queue: &queue,
+                extra: &extra,
+                route: None,
+                saved: &mut saved,
+                failed: &mut failed,
+            }
+            .apply(session, time, events),
+            Err(_) => {
+                errors += 1;
+                session.name.clear();
+                done.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+    finish(stats, history, backup, persisted, failed, summary, &extra)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

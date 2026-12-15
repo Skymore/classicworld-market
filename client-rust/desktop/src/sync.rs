@@ -79,7 +79,7 @@ pub fn request(
     // SAFETY: synchronous WinHTTP; owned handles close in reverse order.
     // TLS validation is left enabled, and redirects are refused even for GET.
     unsafe {
-        let agent = wide("ClassicWorldRust/0.8.35");
+        let agent = wide("ClassicWorldRust/0.8.36");
         let s = handle(WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

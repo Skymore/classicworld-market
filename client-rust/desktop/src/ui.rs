@@ -43,7 +43,7 @@ unsafe fn overlay(h: HWND, id: usize) {
     } else {
         let sent = JOB.with_borrow(|j| {
             j.as_ref().is_some_and(|j| {
-                j.id == 1
+                matches!(j.id, 1 | 18)
                     && j.control
                         .try_send(if id == 12 { "toggle" } else { "end" })
                         .is_ok()
@@ -66,6 +66,7 @@ unsafe fn show_summary(text: &str) {
                 "拾取 ",
                 "待上传",
                 "低血量",
+                "宠物饱食度",
                 "已请求",
                 "画面 ",
                 "店主 ",
@@ -125,6 +126,7 @@ fn work(
     id: usize,
     path: Option<PathBuf>,
     member: Option<PathBuf>,
+    bridge: Option<crate::bridge::Config>,
     control: Receiver<&'static str>,
     send: impl FnMut(String) -> bool,
 ) -> Result<String> {
@@ -138,18 +140,18 @@ fn work(
         ),
         2 | 16 => {
             let file = path.ok_or("缺少录像或摘要")?;
-            let stats = if file.extension().is_some_and(|e| e == "json") {
+            let (stats, history) = if file.extension().is_some_and(|e| e == "json") {
                 crate::history::load(&file)?
             } else {
                 let mut stats = crate::business::Stats::default();
                 crate::replay::run_with_progress(&file, &mut stats, send)?;
-                stats
+                (stats, String::new())
             };
             if id == 16 {
                 return crate::prices::Book::refresh(&stats, &member.ok_or("缺少采集身份")?);
             }
             Ok(format!(
-                "{}\r\n{}\r\n\r\n分场统计\r\n{}\r\n\r\n物品明细    编号 × 数量\r\n{}\r\n\r\n消耗明细\r\n{}",
+                "{history}{}\r\n{}\r\n\r\n分场统计\r\n{}\r\n\r\n物品明细    编号 × 数量\r\n{}\r\n\r\n消耗明细\r\n{}",
                 stats.summary(),crate::prices::Book::load().summary(&stats),stats.runs.iter().map(|r|r.summary()).collect::<Vec<_>>().join("\r\n"),
                 stats
                     .loot
@@ -178,6 +180,8 @@ fn work(
             send,
         ),
         17 => crate::identity::register(),
+        19 => crate::repair::process(&path.ok_or("未选择历史数据")?, true, send),
+        18 => crate::live::relay(bridge.ok_or("缺少配置")?, control, send),
         14 => crate::sweep::tour(send),
         9 | 10 => crate::sweep::run(id == 10, send),
         6 => crate::update::upgrade(&crate::home()?.join("updates"), send),
@@ -189,10 +193,13 @@ unsafe fn action(h: HWND, id: usize) {
         overlay(h, id);
         return;
     }
-    if !matches!(id, 14 | 16 | 17) && !(1..=ACTIONS.len()).contains(&id) {
+    if !matches!(id, 14 | 16 | 17 | 18 | 19) && !(1..=ACTIONS.len()).contains(&id) {
         return;
     }
     if id == 7 {
+        if JOB.with_borrow(|j| j.as_ref().is_some_and(|v| v.id == 18)) {
+            set(h, STATUS, "停止接入，等待已建立的游戏连接自然关闭…")
+        }
         JOB.with_borrow(|active| {
             if let Some(j) = active {
                 j.stop.store(true, Ordering::Relaxed)
@@ -226,11 +233,30 @@ unsafe fn action(h: HWND, id: usize) {
         MessageBoxW(
             h,
             wide(msg).as_ptr(),
-            wide("确认连接官网").as_ptr(),
+            wide("确认连接").as_ptr(),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         ) == IDYES
     };
     if id==17 && !confirm("将向 mxd.ruit.me 注册匿名采集身份，使用当前 Windows 用户加密保存。已有身份不会被覆盖。如果已有旧版 member.json，可直接用它上传，无需注册。是否继续？"){return}
+    let bridge = if id == 18 {
+        let Some(cfg) = choose(h, "本机回环配置\0*.json\0") else {
+            return;
+        };
+        let read = || -> Result<crate::bridge::Config> {
+            serde_json::from_value::<crate::bridge::Config>(crate::sync::read(&cfg)?)?.checked()
+        };
+        let conf = match read() {
+            Ok(c) => c,
+            Err(_) => {
+                set(h, STATUS, "请选择本机回环配置 JSON，格式见包内说明。");
+                return;
+            }
+        };
+        if !confirm(&format!("将监听 {} 并把游戏连接原样转发到本机代理 {}。仅选择信任的本机代理，须已有软件将游戏指向监听端口。不会改变系统设置。停止后等待已有连接自然关闭。启动吗？",conf.listen,conf.upstream)){return}
+        Some(conf)
+    } else {
+        None
+    };
     let member = if id == 16 {
         if !confirm("请先选择 member.json，再选择录像或摘要。将向 mxd.ruit.me 查询物品编号对应的价格，更新本机缓存。不会上传录像、数量或战斗明细。是否继续？"){return}
         let Some(p) = choose(h, "采集器身份文件\0member.json\0") else {
@@ -241,6 +267,10 @@ unsafe fn action(h: HWND, id: usize) {
         None
     };
     let path = match id {
+        19 => {
+            if MessageBoxW(h,wide("只读导入旧客户端 history.sqlite，核对同目录 frames 录像和 prices.json。将新建独立的本机历史文件，含本地角色信息，不上传或修改原库。继续吗？").as_ptr(),wide("修复本地历史").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES{return}
+            choose(h, "客户端历史\0history.sqlite\0")
+        }
         8 => {
             if MessageBoxW(h,wide("将发送本机统计队列的匿名刷图汇总，以及包含频道、房间和角色编号的完整房间名单。缺价的物品将按零计入估值。不会发送录像或战斗明细。").as_ptr(),wide("确认上传到官网").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return}
             choose(h, "采集器身份文件\0member.json\0")
@@ -253,7 +283,7 @@ unsafe fn action(h: HWND, id: usize) {
         }
         _ => None,
     };
-    if matches!(id, 2 | 4 | 5 | 8 | 16) && path.is_none() {
+    if matches!(id, 2 | 4 | 5 | 8 | 16 | 19) && path.is_none() {
         return;
     }
     if matches!(id, 9 | 10 | 14)
@@ -269,6 +299,8 @@ unsafe fn action(h: HWND, id: usize) {
             14 => "跨房扫描",
             16 => "查询物价",
             17 => "采集身份",
+            18 => "回环兼容",
+            19 => "修复历史",
             _ => ACTIONS[id - 1],
         },
     );
@@ -286,7 +318,7 @@ unsafe fn action(h: HWND, id: usize) {
         })
     });
     std::thread::spawn(move || {
-        let result = work(id, path, member, control, |text| {
+        let result = work(id, path, member, bridge, control, |text| {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -435,7 +467,7 @@ pub fn run(test: bool) -> Result<()> {
         let win = CreateWindowExW(
             0,
             cls.as_ptr(),
-            wide("一根蕉 · ClassicWorld Market    /    Rust 测试版 0.8.35").as_ptr(),
+            wide("一根蕉 · ClassicWorld Market    /    Rust 测试版 0.8.36").as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -495,7 +527,7 @@ pub fn run(test: bool) -> Result<()> {
         add(
             "STATIC",
             104,
-            "RUST   /   0.8.35",
+            "RUST   /   0.8.36",
             0,
             [28, 67, 165, 32],
             body,
@@ -534,13 +566,29 @@ pub fn run(test: bool) -> Result<()> {
             [578, 28, 124, 38],
             body,
         )?;
+        add(
+            "BUTTON",
+            18,
+            "回环兼容",
+            WS_TABSTOP,
+            [734, 72, 118, 35],
+            body,
+        )?;
+        add(
+            "BUTTON",
+            19,
+            "修复历史",
+            WS_TABSTOP,
+            [608, 72, 118, 35],
+            body,
+        )?;
         add("STATIC", TITLE, "采集工作台", 0, [214, 29, 225, 46], title)?;
         add(
             "STATIC",
             STATUS,
             "本地测试版    ·    独立目录    ·    自动上传关闭",
             0,
-            [215, 79, 628, 30],
+            [215, 79, 385, 30],
             body,
         )?;
         add("EDIT",OUTPUT,"实时采集需要管理员权限。打开采集后，等待下一次游戏连接。\r\n\r\n支持 JSONL、gzip 录像和本版 JSON 摘要。采集结束后保存摘要。\r\n\r\n画面识别只读前台游戏，稳定店铺加入本地队列。导入 PNG 仅预览。\r\n\r\n两类上传均需确认。跑店功能默认关闭，单独启动。Ctrl + Alt + F11 停止跑店。下方热键需同时按 Ctrl + Alt。",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,[214,125,638,360],body)?;
@@ -558,6 +606,12 @@ pub fn run(test: bool) -> Result<()> {
                 body,
             )?;
         }
+        SendMessageW(
+            GetDlgItem(win, OUTPUT),
+            windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT,
+            2 * 1024 * 1024,
+            0,
+        );
         let panel = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             wide("STATIC").as_ptr(),

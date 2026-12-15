@@ -8,15 +8,25 @@ use std::collections::VecDeque;
 pub enum Event {
     Gain(u64),
     Money(u64),
+    Spent(u64),
     Item(u32, u64),
+    Gear(crate::gear::Piece),
     Used(u32, u64, bool),
     Kill(u32),
     Action(u32, Meter),
     Map(u32, bool),
 }
+#[derive(Clone)]
+struct Anchor {
+    at: f64,
+    map: u32,
+    balance: Option<u64>,
+    bags: BTreeMap<u32, u64>,
+}
 #[derive(Clone, Default)]
 pub struct Ledger {
     xp: Option<(f64, u8, u64)>,
+    anchor: Option<Anchor>,
     map: Option<u32>,
     active: Option<usize>,
     last: f64,
@@ -29,7 +39,10 @@ pub struct Ledger {
 #[derive(Clone, Default, Serialize, serde::Deserialize, Debug)]
 #[serde(default)]
 pub struct Segment {
+    #[serde(skip)]
+    pub actor: Option<u32>,
     pub combat: Meter,
+    pub gear: Vec<crate::gear::Piece>,
     pub loot: BTreeMap<u32, u64>,
     pub consumption: BTreeMap<u32, u64>,
     pub mobs: BTreeMap<u32, u64>,
@@ -37,6 +50,9 @@ pub struct Segment {
     pub active: f64,
     #[serde(skip)]
     pub indices: Vec<usize>,
+    // Local identity of one continuous run, before splitting by map.
+    #[serde(skip)]
+    pub chain: Option<usize>,
     pub map: Option<u32>,
     pub start: f64,
     pub level: Option<u8>,
@@ -44,6 +60,8 @@ pub struct Segment {
     pub last: f64,
     pub exp: u64,
     pub mesos: u64,
+    pub mesos_spent: u64,
+    pub estimated_changes: u64,
     pub kills: u64,
     pub used: u64,
     pub items: u64,
@@ -114,6 +132,7 @@ impl Ledger {
         // An unqualified excursion belongs to the preceding record. At
         // the beginning of a chain it stays with the first qualifying map.
         let mut groups: Vec<Group> = Vec::new();
+        let chain = self.parts.first().copied();
         for i in self.parts.drain(..) {
             let seg = &parts[i];
             if groups.len() > 1
@@ -130,6 +149,8 @@ impl Ledger {
             {
                 groups.push(Group {
                     run: Segment {
+                        chain,
+                        actor: seg.actor,
                         start: seg.start,
                         level: seg.level,
                         job: seg.job,
@@ -160,6 +181,7 @@ impl Ledger {
 impl Segment {
     pub fn absorb(&mut self, seg: &Self) {
         self.combat.merge(seg.combat);
+        self.gear.extend_from_slice(&seg.gear);
         combine(&mut self.loot, &seg.loot);
         combine(&mut self.consumption, &seg.consumption);
         combine(&mut self.mobs, &seg.mobs);
@@ -169,6 +191,8 @@ impl Segment {
         self.last = seg.last;
         self.exp = self.exp.saturating_add(seg.exp);
         self.mesos = self.mesos.saturating_add(seg.mesos);
+        self.mesos_spent += seg.mesos_spent;
+        self.estimated_changes += seg.estimated_changes;
         self.kills += seg.kills;
         self.items += seg.items;
         self.used += seg.used;
@@ -202,8 +226,100 @@ impl Stats {
         self.exp_bridged = self.exp_bridged.saturating_add(gap);
     }
 
+    // Only bridge ordinary bag totals after a fresh full snapshot on the
+    // same map. Do not infer pets, gear, or any transfer across manual pauses.
+    pub fn inventory_anchor(
+        &mut self,
+        actor: Option<u32>,
+        t: f64,
+        location: Option<(u8, u32)>,
+        balance: Option<u64>,
+        bag: Option<&crate::inventory::Bag>,
+        reconnect: bool,
+    ) {
+        let (Some(actor), Some((_, map))) = (actor, location) else {
+            return;
+        };
+        let Some(l) = self.ledgers.get_mut(&actor) else {
+            return;
+        };
+        if l.manual || l.map != Some(map) {
+            l.anchor = None;
+            return;
+        }
+        let Some(bag) = bag else {
+            if let Some(a) = l.anchor.as_mut() {
+                a.balance = balance
+            }
+            return;
+        };
+        let fresh = Anchor {
+            at: t,
+            map,
+            balance,
+            bags: bag.totals(),
+        };
+        let old = if reconnect {
+            l.anchor.replace(fresh.clone())
+        } else {
+            l.anchor = Some(fresh);
+            return;
+        };
+        let Some(old) = old else { return };
+        let Some(&idx) = l.parts.last() else { return };
+        if old.map != map || !(0.0..=3600.).contains(&(t - old.at)) {
+            return;
+        }
+        let mut changes = vec![];
+        for (&id, &after) in &fresh.bags {
+            let before = old.bags.get(&id).copied().unwrap_or_default();
+            if after > before {
+                changes.push(Event::Item(id, after - before))
+            }
+        }
+        for (&id, &before) in &old.bags {
+            let after = fresh.bags.get(&id).copied().unwrap_or_default();
+            if before > after && id / 1000000 == 2 && !matches!(id / 10000, 207 | 233) {
+                changes.push(Event::Used(id, before - after, false))
+            }
+        }
+        if let (Some(a), Some(b)) = (old.balance, balance) {
+            if b > a {
+                changes.push(Event::Money(b - a))
+            }
+            if a > b {
+                changes.push(Event::Spent(a - b))
+            }
+        }
+        let end = self.segments[idx].last;
+        for event in changes {
+            self.apply(idx, end, event);
+            self.segments[idx].estimated_changes += 1;
+            self.estimated_changes += 1;
+        }
+    }
+    pub fn update_balance(&mut self, actor: Option<u32>, t: f64, money: Option<u64>) {
+        if let Some(anchor) = actor
+            .and_then(|id| self.ledgers.get_mut(&id))
+            .and_then(|l| l.anchor.as_mut())
+        {
+            anchor.balance = money;
+            anchor.at = t;
+        }
+    }
+    pub fn end_saved(&mut self, actor: u32, start: f64, end: f64) {
+        if let Some(l) = self.ledgers.get_mut(&actor) {
+            if l.parts
+                .iter()
+                .any(|i| (self.segments[*i].start - start).abs() <= 5.)
+            {
+                l.pause(&mut self.segments, end);
+                l.finish(&self.segments, &mut self.runs)
+            }
+        }
+    }
     pub fn control(&mut self, action: &str, t: f64) {
-        for l in self.ledgers.values_mut() {
+        for (&actor, l) in &mut self.ledgers {
             if l.parts.is_empty() {
                 continue;
             }
@@ -215,6 +331,7 @@ impl Stats {
                 "toggle" | "pause" if l.active.is_some() => {
                     l.pause(&mut self.segments, t);
                     l.manual = true;
+                    l.anchor = None;
                 }
                 "toggle" | "resume" if l.active.is_none() => {
                     l.manual = false;
@@ -222,6 +339,7 @@ impl Stats {
                     l.last = t;
                     let n = self.segments.len();
                     self.segments.push(Segment {
+                        actor: Some(actor),
                         map: l.map,
                         start: t,
                         level: self.level,
@@ -247,6 +365,9 @@ impl Stats {
             l.finish(&self.segments, &mut self.runs)
         }
         if let Event::Map(map, new_session) = event {
+            if l.map != Some(map) {
+                l.anchor = None
+            }
             if new_session || l.map != Some(map) {
                 l.pause(&mut self.segments, t)
             }
@@ -282,6 +403,7 @@ impl Stats {
             let start = l.gains[0];
             let n = self.segments.len();
             self.segments.push(Segment {
+                actor: Some(actor),
                 start,
                 level: self.level,
                 job: self.job,
@@ -309,9 +431,21 @@ impl Stats {
                 self.exp = self.exp.saturating_add(g);
                 seg.exp = seg.exp.saturating_add(g);
             }
+            Event::Spent(m) => {
+                seg.mesos_spent += m;
+                self.mesos_spent += m;
+            }
             Event::Money(m) => {
                 self.mesos = self.mesos.saturating_add(m);
                 seg.mesos = seg.mesos.saturating_add(m);
+            }
+            Event::Gear(piece) => {
+                if seg.gear.iter().filter(|x| x.id == piece.id).count()
+                    < seg.loot.get(&piece.id).copied().unwrap_or(0) as usize
+                {
+                    seg.gear.push(piece);
+                    self.matched_gear += 1;
+                }
             }
             Event::Item(id, m) => {
                 *seg.loot.entry(id).or_default() += m;
@@ -384,6 +518,8 @@ mod tests {
             }
         }
         s.control("end", 220.);
+        assert_eq!(s.runs[0].chain, Some(0));
+        assert_eq!(s.runs[1].chain, s.runs[0].chain);
         assert_eq!(
             s.runs.iter().map(|g| (g.map, g.exp)).collect::<Vec<_>>(),
             [(Some(1), 18), (Some(4), 12)]
@@ -403,4 +539,31 @@ fn reconnect_only_once() {
     s.reading(actor, 13., 7, 320, true);
     s.reading(actor, 4000., 7, 400, true);
     assert_eq!((s.exp, s.exp_bridged), (35, 20))
+}
+
+#[test]
+fn reconnect_accounts_once_and_never_across_maps() {
+    let mut s = Stats::default();
+    let a = Some(1);
+    let b = crate::inventory::Bag::default();
+    s.account(a, 0., Event::Map(1, true));
+    for i in 1..4 {
+        s.account(a, i as f64, Event::Gain(1))
+    }
+    let update = |s: &mut Stats, t, value| {
+        s.inventory_anchor(a, t, Some((1, 1)), Some(value), Some(&b), true)
+    };
+    update(&mut s, 4., 10);
+    update(&mut s, 5., 12);
+    update(&mut s, 6., 12);
+    update(&mut s, 7., 8);
+    assert_eq!((s.mesos, s.mesos_spent, s.estimated_changes), (2, 4, 2));
+    s.control("pause", 8.);
+    update(&mut s, 9., 19);
+    s.control("resume", 10.);
+    update(&mut s, 11., 30);
+    update(&mut s, 3700., 60);
+    s.account(a, 3701., Event::Map(2, true));
+    s.inventory_anchor(a, 3701., Some((1, 2)), Some(88), Some(&b), true);
+    assert_eq!((s.mesos, s.mesos_spent), (2, 4))
 }

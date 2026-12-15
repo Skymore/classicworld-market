@@ -47,18 +47,38 @@ const GREETING: &[u8; 11] = &[19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
 // target selection, credential inspection, or generic search for magic bytes.
 fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
     let at = match data.first() {
-        Some(5) => {
-            if data.len() < 6 {
+        Some(0) => {
+            if data.len() < 8 {
                 return Ok(None);
             }
-            if data[..5] != [5, 0, 5, 0, 0] {
-                return Err("unsupported proxy reply");
+            if data[1] != 90 {
+                return Err("SOCKS4 refused");
             }
-            match data[5] {
-                1 => 12,
-                4 => 24,
-                3 if data.len() >= 7 => 9 + data[6] as usize,
-                3 => return Ok(None),
+            8
+        }
+        Some(5) => {
+            if data.len() < 2 {
+                return Ok(None);
+            }
+            // Only server status codes. Never inspect authentication fields.
+            let head = match data[1] {
+                0 => 2,
+                2 if data.len() < 4 => return Ok(None),
+                2 if data[2..4] == [1, 0] => 4,
+                _ => return Err("unsupported SOCKS reply"),
+            };
+            let reply = &data[head..];
+            if reply.len() < 4 {
+                return Ok(None);
+            }
+            if reply[..3] != [5, 0, 0] {
+                return Err("SOCKS refused");
+            }
+            head + match reply[3] {
+                1 => 10,
+                4 => 22,
+                3 if reply.len() < 5 => return Ok(None),
+                3 if reply[4] > 0 => 7 + reply[4] as usize,
                 _ => return Err("invalid address type"),
             }
         }
@@ -71,7 +91,12 @@ fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
                 };
             };
             if i > 8192
-                || !(data.starts_with(b"HTTP/1.1 200 ") || data.starts_with(b"HTTP/1.0 200 "))
+                || !matches!(data.get(..9), Some(b"HTTP/1.1 " | b"HTTP/1.0 "))
+                || data.get(9) != Some(&b'2')
+                || !data
+                    .get(10..12)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                || !matches!(data.get(12), Some(b' ' | b'\r'))
             {
                 return Err("proxy refused");
             }
@@ -105,6 +130,15 @@ pub enum Event {
 }
 type Decode<T> = Result<T, &'static str>;
 impl Connection {
+    // The OS already reordered this direction. Use exactly the same frame
+    // decoder as the passive path without duplicating TCP reconstruction.
+    pub fn ordered(&mut self, client: bool, part: &[u8], t: f64) -> Decode<Vec<Event>> {
+        let side = &mut self.sides[usize::from(client)];
+        if client && side.iv.is_none() {
+            return Ok(vec![]);
+        }
+        self.decode(client, part, t)
+    }
     pub fn feed(
         &mut self,
         client: bool,
@@ -130,6 +164,8 @@ impl Connection {
             && (!client
                 && (data.starts_with(&[19, 0, 1, 0])
                     || data.starts_with(&[5, 0])
+                    || data.starts_with(&[5, 2])
+                    || data.starts_with(&[0, 90])
                     || data.starts_with(b"HTTP/1."))
                 || client && side.iv.is_some())
         {
@@ -142,10 +178,14 @@ impl Connection {
         if stream.gap_since.is_some_and(|start| t - start > 5.) {
             return Err("TCP gap");
         }
+        self.decode(client, &part, t)
+    }
+    fn decode(&mut self, client: bool, part: &[u8], t: f64) -> Decode<Vec<Event>> {
+        let side = &mut self.sides[usize::from(client)];
         if side.buf.len() + part.len() > 1024 * 1024 {
             return Err("frame limit");
         }
-        side.buf.extend(part);
+        side.buf.extend_from_slice(part);
         if !client && side.iv.is_none() {
             let Some(at) = greeting_at(&side.buf)? else {
                 return Ok(vec![]);
@@ -213,6 +253,9 @@ mod tests {
         head.extend([0; 18]);
         for mut response in [
             head,
+            vec![0, 90, 0, 0, 0, 0, 0, 0],
+            vec![5, 2, 1, 0, 5, 0, 0, 3, 1, b'a', 0, 0],
+            b"HTTP/1.0 204\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(),
         ] {
             let mut c = Connection::default();

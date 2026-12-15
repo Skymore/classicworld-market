@@ -75,8 +75,19 @@ pub struct Stats {
     pub segments: Vec<crate::ledger::Segment>,
     pub exp: u64,
     pub mesos: u64,
+    pub mesos_spent: u64,
+    pub estimated_changes: u64,
+    pub bag_failures: BTreeMap<String, u64>,
     pub items: u64,
     pub equipment: u64,
+    pub gear_snapshots: u64,
+    pub bag_pieces: u64,
+    pub worn_pieces: u64,
+    pub gear_decoded: u64,
+    pub cash_changes: u64,
+    pub cash_moves: u64,
+    pub pet_records: u64,
+    pub matched_gear: u64,
     pub drops: u64,
     pub kills: u64,
     pub manual_requests: u64,
@@ -85,6 +96,7 @@ pub struct Stats {
     pub pet_used: u64,
     pub bag_gaps: u64,
     pub buffs: u64,
+    pub shop_failures: BTreeMap<String, u64>,
     pub shops: u64,
     pub owners: u64,
     pub rows: u64,
@@ -103,19 +115,22 @@ pub struct State {
     mp: Option<[u32; 2]>,
     opened: Option<Vec<u8>>,
     bag: Option<Bag>,
+    gear_in: VecDeque<(f64, crate::gear::Piece)>,
+    gear_pick: VecDeque<(f64, u32)>,
+    pets: crate::pets::Pets,
     pending: VecDeque<(f64, u16, u32, bool)>,
-    actor: Option<u32>,
+    pub(crate) actor: Option<u32>,
     balance: Option<u64>,
     experience: Option<u64>,
     announced: u64,
-    level: u8,
+    pub(crate) level: u8,
     mapped_at: Option<f64>,
     changes: VecDeque<(f64, u16, u32, u16)>,
     hits: HashMap<u32, f64>,
     buffs: HashMap<i32, (f64, [u8; 124])>,
     pub location: Option<(u8, u32)>,
 }
-fn book_shift(d: &[u8]) -> Option<usize> {
+pub(crate) fn book_shift(d: &[u8]) -> Option<usize> {
     if d.len() < 512 || d[14..24] != [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] || d[229] > 20 {
         return None;
     }
@@ -130,103 +145,59 @@ fn book_shift(d: &[u8]) -> Option<usize> {
     Some(n * 5)
 }
 fn equipment(row: &[u8], id: u32) -> Value {
-    if id / 1_000_000 != 1 || row.len() < 60 || row[26] > 1 {
+    let Some(piece) = row.get(21..).and_then(|v| crate::gear::Piece::parse(v, id)) else {
         return Value::Null;
-    }
-    let p = 40 + 8 * row[26] as usize;
-    if row[p - 5..p - 1] != [255; 4] || row[p - 1] > 1 {
-        return Value::Null;
-    }
-    let mask = word(row, p);
-    let mut pos = p + 4;
-    if mask > 0x1ffff || pos + mask.count_ones() as usize * 2 + 8 > row.len() {
-        return Value::Null;
-    }
-    let names = [
-        "str",
-        "dex",
-        "int",
-        "luk",
-        "hp",
-        "mp",
-        "speed",
-        "jump",
-        "",
-        "magic_attack",
-        "weapon_defense",
-        "magic_defense",
-        "accuracy",
-        "avoid",
-        "critical_rate",
-        "critical_damage",
-        "weapon_attack",
-    ];
+    };
     let mut stats = vec![];
     let mut unknown = vec![];
-    for (bit, key) in names.iter().enumerate() {
-        if mask & (1 << bit) == 0 {
-            continue;
-        }
-        let value = short(row, pos);
-        pos += 2;
+    for (bit, key, value) in piece.stats() {
         if key.is_empty() {
             unknown.push(json!({"bit":bit,"value":value}))
         } else {
             stats.push(json!({"key":key,"value":value}))
         }
     }
-    let flags = word(row, pos);
-    pos += 4;
-    let mut slots = None;
-    let mut plus = None;
-    if flags & 0x40000 != 0 && flags & !0x140003 == 0 {
-        let a = if flags & 1 != 0 {
-            pos += 1;
-            row[pos - 1]
-        } else {
-            0
-        };
-        let b = if flags & 2 != 0 {
-            pos += 1;
-            row[pos - 1]
-        } else {
-            0
-        };
-        if row[pos] == 255 && a <= 15 && b <= 15 {
-            slots = Some(a);
-            plus = Some(b)
-        }
-    }
+    let (slots, plus, mask) = (piece.remaining_upgrades, piece.enhancements, piece.mask);
     json!({"status":"candidate","parser":"cw_equipment_v1","stats":stats,"unknown_fields":unknown,"remaining_upgrades":slots,"enhancements":plus,"mask":mask})
 }
-fn shop(open: &[u8], d: &[u8], session: &str, t: f64, loc: Option<(u8, u32)>) -> Option<Value> {
-    if open.len() < 20
-        || open[2] != 2
-        || d.len() < 8
-        || d[2..6] != [0; 4]
-        || short(open, 0).checked_add(1)? != short(d, 0)
-        || !open.ends_with(&d[6..])
-    {
-        return None;
+fn shop(
+    open: &[u8],
+    d: &[u8],
+    session: &str,
+    t: f64,
+    loc: Option<(u8, u32)>,
+) -> Result<Value, &'static str> {
+    if open.len() < 20 || open[2] != 2 || d.len() < 8 || d[2..6] != [0; 4] {
+        return Err("header");
+    }
+    if short(open, 0).checked_add(1) != Some(short(d, 0)) {
+        return Err("pair");
+    }
+    if !open.ends_with(&d[6..]) {
+        return Err("tail");
     }
     let id = word(open, 14);
-    let title = std::str::from_utf8(open.get(20..20 + short(open, 18) as usize)?).ok()?;
+    let title = std::str::from_utf8(
+        open.get(20..20 + short(open, 18) as usize)
+            .ok_or("title_length")?,
+    )
+    .map_err(|_| "title_encoding")?;
     if title.trim().is_empty()
         || !title
             .bytes()
             .all(|x| (32..=126).contains(&x) || matches!(x, 10 | 13))
     {
-        return None;
+        return Err("title");
     }
     let rows = facts::candidates(d);
     if rows.len() != usize::from(short(d, 6)) || rows.first().is_some_and(|x| x.offset != 8) {
-        return None;
+        return Err("rows");
     }
     let mut items = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let end = rows.get(i + 1).map_or(d.len(), |x| x.offset);
         if end < r.offset + 26 {
-            return None;
+            return Err("item_length");
         }
         items.push(json!({"slot":r.slot,"category":r.category,"item_id":r.item,"bundle":r.bundle,"stock":r.stock,"price":r.price,"equipment":equipment(&d[r.offset..end],r.item)}));
     }
@@ -235,7 +206,7 @@ fn shop(open: &[u8], d: &[u8], session: &str, t: f64, loc: Option<(u8, u32)>) ->
         .filter(|x| (80002000..=80002022).contains(&x.1))
         .map(|(channel, map)| json!({"channel":channel,"room":map-80002000}));
     let observation = hex::encode(Sha256::digest(json!([session, t, id]).to_string()));
-    Some(
+    Ok(
         json!({"version":1,"complete":true,"world":"ClassicWorld","observation_id":observation,"observed_at":t,"shop_id":id,
         "title":title.replace("\r\n"," ").replace(['\n','\r']," "),"owner":owner,"items":items,"location":location}),
     )
@@ -291,9 +262,26 @@ impl State {
         let mut after = before.clone();
         if after.update(d).is_none() {
             s.bag_gaps += 1;
+            let kind = if d.len() >= 11 {
+                format!("{}-{}-{}-{}", d[9], d[10], word(d, 4), d.len())
+            } else {
+                "short".into()
+            };
+            if s.bag_failures.len() < 64 {
+                *s.bag_failures.entry(kind).or_default() += 1
+            }
             self.pending.clear();
             return;
         }
+        s.cash_changes += after.specials;
+        s.cash_moves += after.cash_moves;
+        for piece in after.added.drain(..) {
+            if self.gear_in.len() >= 256 {
+                self.gear_in.pop_front();
+            }
+            self.gear_in.push_back((t, piece))
+        }
+        self.match_gear(s, t);
         for (item, n) in before.losses(&after) {
             if matches!(item / 10000, 200..=202)
                 && self.mapped_at.is_some_and(|when| t - when <= 10.)
@@ -314,7 +302,32 @@ impl State {
             }
         }
         self.match_uses(s, t);
+        s.inventory_anchor(
+            self.actor,
+            t,
+            self.location,
+            self.balance,
+            Some(&after),
+            false,
+        );
         self.bag = Some(after);
+    }
+    fn match_gear(&mut self, s: &mut Stats, t: f64) {
+        self.gear_in.retain(|(at, _)| (t - *at).abs() <= 2.);
+        self.gear_pick.retain(|(at, id)| {
+            if (t - *at).abs() > 2. {
+                return false;
+            }
+            if let Some(i) = self.gear_in.iter().position(|(_, p)| p.id == *id) {
+                let (_, piece) = self.gear_in.remove(i).unwrap();
+                s.account(self.actor, t, Event::Gear(piece));
+                return false;
+            }
+            true
+        });
+    }
+    pub fn hungry(&self, t: f64) -> usize {
+        self.pets.hungry(t)
     }
     fn match_uses(&mut self, s: &mut Stats, t: f64) {
         self.changes.retain(|x| t - x.0 <= 2. && x.3 > 0);
@@ -363,6 +376,7 @@ impl State {
                 }
                 _ => {
                     if mask & (1 << 18) != 0 {
+                        s.update_balance(self.actor, t, None);
                         self.balance = None
                     }
                     return;
@@ -398,10 +412,13 @@ impl State {
                 s.mp = self.mp;
             }
         }
-        if let Some(n) = money {
+        if let Some(n) = money.filter(|n| *n <= 1_000_000_000_000) {
+            s.update_balance(self.actor, t, Some(n));
             if let Some(old) = self.balance.replace(n) {
                 if n > old {
                     s.account(self.actor, t, Event::Money(n - old))
+                } else if old > n {
+                    s.account(self.actor, t, Event::Spent(old - n))
                 }
             }
         }
@@ -441,6 +458,8 @@ impl State {
         }
         match short(d, 0) {
             0x1a6 | 0x1a9 => {
+                self.gear_in.clear();
+                self.gear_pick.clear();
                 self.location = None;
                 self.opened = None;
                 let map = if let Some(n) = book_shift(d) {
@@ -466,6 +485,15 @@ impl State {
                     self.announced = 0;
                     self.changes.clear();
                     self.bag = Bag::snapshot(d, n);
+                    if let Some((bag, worn, decoded)) =
+                        self.bag.as_ref().and_then(|b| b.gear.counts())
+                    {
+                        s.gear_snapshots += 1;
+                        s.bag_pieces += bag as u64;
+                        s.worn_pieces += worn as u64;
+                        s.gear_decoded += decoded as u64;
+                    }
+                    s.pet_records += self.pets.observe(d, true, t);
                     self.pending.clear();
                     self.hits.clear();
                     word(d, 242 + n)
@@ -483,12 +511,23 @@ impl State {
                     self.battle.reset_map();
                     self.roster.begin(d, ch, map, t);
                     self.location = Some((ch, map));
+                    s.inventory_anchor(
+                        self.actor,
+                        t,
+                        self.location,
+                        self.balance,
+                        self.bag.as_ref(),
+                        d.len() != 103,
+                    );
                     s.channel = Some(ch);
                     s.map = Some(map);
                 }
             }
             0x7e => self.stat(s, t, d),
-            0x72 => self.inventory(s, t, d),
+            0x72 => {
+                s.pet_records += self.pets.observe(d, false, t);
+                self.inventory(s, t, d)
+            }
             0x7d if d.len() == 4 => {
                 if let Some(bag) = &mut self.bag {
                     bag.grow(d[2], d[3])
@@ -499,7 +538,14 @@ impl State {
             }
             0x8b => {
                 if let Some((value, Some(n))) = facts::pickup(d) {
-                    s.account(self.actor, t, Event::Item(value, n.into()))
+                    s.account(self.actor, t, Event::Item(value, n.into()));
+                    if value / 1_000_000 == 1 && n == 1 {
+                        if self.gear_pick.len() >= 256 {
+                            self.gear_pick.pop_front();
+                        }
+                        self.gear_pick.push_back((t, value));
+                        self.match_gear(s, t)
+                    }
                 }
             }
             0x3c9 | 0x3d5 if d.len() >= 40 => self.battle.spawn(d),
@@ -571,9 +617,13 @@ impl State {
             0x577 | 0x57a => self.opened = (d.len() >= 20 && d[2] == 2).then(|| d.to_vec()),
             0x578 | 0x57b => {
                 let opened = self.opened.take()?;
-                let Some(v) = shop(&opened, d, session, t, self.location) else {
-                    s.rejected += 1;
-                    return None;
+                let v = match shop(&opened, d, session, t, self.location) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        *s.shop_failures.entry(reason.to_owned()).or_default() += 1;
+                        s.rejected += 1;
+                        return None;
+                    }
                 };
                 s.shops += 1;
                 s.owners += u64::from(!v["owner"].is_null());
@@ -593,8 +643,8 @@ impl State {
 
 impl Stats {
     pub fn summary(&self) -> String {
-        format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}\r\n伤害 {}    命中行 {}    队友伤害 {}    队友击杀 {}    未解攻击 {}\r\nHP {}    MP {}    死亡 {}",
-        self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum,self.combat.damage,self.combat.hits,self.combat.party_damage,self.combat.party_kills,self.combat.partial,crate::scanner::vitals(self.hp),crate::scanner::vitals(self.mp),self.combat.deaths)
+        format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}\r\n伤害 {}    命中行 {}    队友伤害 {}    队友击杀 {}    未解攻击 {}\r\nHP {}    MP {}    死亡 {}\r\n装备属性匹配 {}    特殊栏变更 {}    宠物记录 {}    估算变动 {}    金币支出 {}",
+        self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum,self.combat.damage,self.combat.hits,self.combat.party_damage,self.combat.party_kills,self.combat.partial,crate::scanner::vitals(self.hp),crate::scanner::vitals(self.mp),self.combat.deaths,self.matched_gear,self.cash_changes,self.pet_records,self.estimated_changes,self.mesos_spent)
     }
 }
 

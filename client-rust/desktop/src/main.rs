@@ -1,20 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod bridge;
 mod business;
 mod combat;
 mod evidence;
+mod gear;
 mod history;
 mod identity;
 mod inventory;
 mod ledger;
+mod legacy;
 mod live;
+mod pets;
 mod prices;
 mod profile;
+mod repair;
 mod scanner;
 mod sweep;
 mod sync;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r25-2026-12-15";
+const REPLAY_VERSION: &str = "r26-2026-12-15";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -42,6 +47,10 @@ fn main() -> Result<()> {
     };
     let path = || args.get(1).map(Path::new).ok_or("需要文件路径");
     match command.to_str() {
+        Some("--check-loopback") => {
+            bridge::check_loopback()?;
+            println!("本机转接与双向解码通过    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
+        }
         Some("--trial") => ui::run(false)?,
         Some("--trial-test") => {
             ui::run(true)?;
@@ -85,11 +94,27 @@ fn main() -> Result<()> {
                 live::capture(secs, &home()?.join("pending"), |_| true, None, None)?
             );
         }
-        Some("--replay") => {
+        Some("--audit-history" | "--repair") => {
+            let save = command == "--repair";
+            println!("{}", repair::process(path()?, save, |_| true)?);
+        }
+        Some("--replay" | "--replay-chain") => {
             path()?;
             let mut stats = business::Stats::default();
-            for p in &args[1..] {
-                replay::run(Path::new(p), &mut stats)?;
+            if command == "--replay-chain" {
+                replay::run_files(
+                    &args[1..]
+                        .iter()
+                        .map(std::path::PathBuf::from)
+                        .collect::<Vec<_>>(),
+                    &mut stats,
+                    &mut |_| true,
+                    None,
+                )?
+            } else {
+                for p in &args[1..] {
+                    replay::run(Path::new(p), &mut stats)?;
+                }
             }
             let mut data = serde_json::to_value(&stats)?;
             let prices = prices::Book::load();

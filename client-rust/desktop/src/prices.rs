@@ -9,12 +9,18 @@ use std::{
 const NPC: &[(u32, u64)] = include!(concat!(env!("OUT_DIR"), "/npc.rs"));
 #[derive(Default, Serialize, Deserialize)]
 struct Quote {
+    key_stats: Option<Vec<String>>,
+    upgrades: Option<u8>,
+    #[serde(default)]
+    groups: Vec<Group>,
     typical: Option<f64>,
     npc_sell: Option<f64>,
     npc_shop: Option<f64>,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Book {
+    #[serde(default)]
+    pub maps: BTreeMap<u32, serde_json::Value>,
     items: BTreeMap<u32, Quote>,
 }
 impl Book {
@@ -25,7 +31,7 @@ impl Book {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     }
-    fn price(&self, id: u32, cost: bool) -> Option<f64> {
+    pub fn price(&self, id: u32, cost: bool) -> Option<f64> {
         if cost && matches!(id / 10000, 207 | 233) {
             return Some(0.);
         }
@@ -48,8 +54,42 @@ impl Book {
             .or(npc)
             .or(known)
     }
+    pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
+        let quote = self.items.get(&p.id)?;
+        let stats = p
+            .stats()
+            .filter(|(_, k, _)| !k.is_empty())
+            .map(|(_, k, n)| (k.to_owned(), i64::from(n)))
+            .collect();
+        quote.estimate(stats, p.remaining_upgrades, (p.mask >> 8) & 1)
+    }
+    pub fn legacy(&self, id: u32, row: &serde_json::Value) -> Option<(f64, &'static str)> {
+        let quote = self.items.get(&id)?;
+        let slots = if let Some(v) = row.get("remaining_upgrades") {
+            Some(u8::try_from(v.as_u64()?).ok()?)
+        } else {
+            quote.upgrades
+        };
+        let stats = row["stats"]
+            .as_array()?
+            .iter()
+            .map(|r| Some((r["key"].as_str()?.to_owned(), r["value"].as_i64()?)))
+            .collect::<Option<Vec<_>>>()?;
+        quote.estimate(stats, Some(slots?), 0)
+    }
     pub fn value(&self, s: &Segment) -> (u64, u64, usize) {
         let mut missing = 0;
+        let mut remaining = s.loot.clone();
+        let mut by_piece = 0.;
+        for p in &s.gear {
+            if let Some(n) = remaining.get_mut(&p.id).filter(|n| **n > 0) {
+                if let Some((value, _)) = self.gear(p) {
+                    *n -= 1;
+                    by_piece += value;
+                }
+            }
+        }
+        remaining.retain(|_, n| *n > 0);
         let mut total = |rows: &BTreeMap<u32, u64>, cost| {
             rows.iter()
                 .map(|(&id, &n)| {
@@ -62,9 +102,12 @@ impl Book {
                         * n as f64
                 })
                 .sum::<f64>()
-                .round_ties_even() as u64
         };
-        (total(&s.loot, false), total(&s.consumption, true), missing)
+        (
+            (by_piece + total(&remaining, false)).round_ties_even() as u64,
+            total(&s.consumption, true).round_ties_even() as u64,
+            missing,
+        )
     }
     pub fn summary(&self, stats: &Stats) -> String {
         let (mut loot, mut cost, mut pending) = (0u128, 0u128, 0);
@@ -74,9 +117,23 @@ impl Book {
             cost += c as u128;
             pending += m;
         }
+        let mut details = String::new();
+        for p in stats.runs.iter().flat_map(|r| &r.gear).take(100) {
+            let (n, label) = self.gear(p).unwrap_or_else(|| {
+                self.price(p.id, false)
+                    .map_or((0., "缺价"), |v| (v, "通用估值"))
+            });
+            details.push_str(&format!(
+                "\r\n装备 {}    剩余升级 {}    {}    {}",
+                p.id,
+                crate::business::show(p.remaining_upgrades),
+                label,
+                n
+            ));
+        }
         format!(
-            "拾取估值 {loot}    消耗成本 {cost}    估算净收益 {}    缺价 {pending} 项",
-            stats.mesos as i128 + loot as i128 - cost as i128
+            "拾取估值 {loot}    消耗成本 {cost}    估算净收益 {}    缺价 {pending} 项{details}",
+            stats.mesos as i128 + loot as i128 - cost as i128 - stats.mesos_spent as i128
         )
     }
     pub fn refresh(stats: &Stats, member: &Path) -> Result<String> {
@@ -135,10 +192,165 @@ fn cutoff_and_cost() {
             typical: Some(130.),
             npc_sell: Some(100.),
             npc_shop: Some(50.),
+            ..Default::default()
         },
     );
     assert_eq!(b.price(4000000, false), Some(100.));
     assert_eq!(b.price(4000000, true), Some(130.));
     assert_eq!(b.price(2020027, true), Some(750.));
     assert_eq!(b.price(2070001, true), Some(0.));
+}
+
+type Attrs = Vec<(String, i64)>;
+#[derive(Default, Serialize, Deserialize)]
+struct Group {
+    key: String,
+    #[serde(default)]
+    recent: Vec<f64>,
+    #[serde(default)]
+    older: Vec<f64>,
+    asks: Option<Vec<f64>>,
+    median: Option<f64>,
+    lowest_ask: Option<f64>,
+}
+fn usable(v: &f64) -> bool {
+    v.is_finite() && (0.0..=1e13).contains(v)
+}
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_unstable_by(f64::total_cmp);
+    (v[v.len() / 2] + v[(v.len() - 1) / 2]) / 2.
+}
+impl Quote {
+    fn estimate(
+        &self,
+        mut mine: Attrs,
+        slots: Option<u8>,
+        unknown: u32,
+    ) -> Option<(f64, &'static str)> {
+        mine.retain(|(k, _)| {
+            self.key_stats.as_ref().map_or_else(
+                || {
+                    !matches!(
+                        k.as_str(),
+                        "weapon_defense" | "magic_defense" | "pdd" | "mdd"
+                    )
+                },
+                |keys| keys.contains(k),
+            )
+        });
+        mine.sort();
+        let key = serde_json::to_string(&(&mine, slots, unknown)).ok()?;
+        let legacy = || {
+            let mut same = self.groups.iter().filter(|g| g.key == key);
+            same.clone()
+                .find_map(|g| g.median.filter(usable).map(|p| (p, "同属性成交中位")))
+                .or_else(|| {
+                    same.find_map(|g| g.lowest_ask.filter(usable).map(|p| (p, "同属性最低挂单")))
+                })
+        };
+        if self.groups.iter().any(|g| g.asks.is_none()) {
+            return legacy();
+        }
+        let score = |pairs: &Attrs| {
+            pairs
+                .iter()
+                .map(|(k, n)| {
+                    i128::from(*n)
+                        * if matches!(k.as_str(), "weapon_attack" | "magic_attack") {
+                            3
+                        } else {
+                            1
+                        }
+                })
+                .sum::<i128>()
+        };
+        let target = score(&mine);
+        let (mut recent, mut pool, mut near) = (vec![], vec![], vec![]);
+        for group in &self.groups {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&group.key) else {
+                continue;
+            };
+            let Some(up) = v.get(1) else { continue };
+            if up != &serde_json::json!(slots) {
+                continue;
+            }
+            let Ok(mut attrs) = serde_json::from_value::<Attrs>(v[0].clone()) else {
+                continue;
+            };
+            attrs.sort();
+            let prices = group
+                .older
+                .iter()
+                .chain(group.asks.iter().flatten())
+                .copied()
+                .filter(usable);
+            if attrs == mine {
+                recent.extend(group.recent.iter().copied().filter(usable));
+                pool.extend(prices);
+            }
+            near.push(((score(&attrs) - target).abs(), group));
+        }
+        if recent.len() >= 3 {
+            return Some((median(recent), "同属性成交中位"));
+        }
+        pool.extend(recent);
+        if !pool.is_empty() {
+            return Some((median(pool), "同属性成交加在售"));
+        }
+        near.sort_by_key(|r| r.0);
+        let mut cut = None;
+        for (gap, g) in near {
+            if cut.is_some_and(|n| gap > n) {
+                break;
+            }
+            pool.extend(
+                g.recent
+                    .iter()
+                    .chain(&g.older)
+                    .chain(g.asks.iter().flatten())
+                    .copied()
+                    .filter(usable),
+            );
+            if pool.len() >= 3 {
+                cut = Some(gap)
+            }
+        }
+        if !pool.is_empty() {
+            Some((median(pool), "相近属性"))
+        } else {
+            legacy()
+        }
+    }
+}
+#[test]
+fn exact_pool_near_ties_and_legacy() {
+    let mut q = Quote::default();
+    let row = |a, u, prices| Group {
+        key: serde_json::json!([[["weapon_attack", a]], u, 0]).to_string(),
+        recent: prices,
+        asks: Some(vec![]),
+        ..Default::default()
+    };
+    let price = |q: &Quote| {
+        q.estimate(
+            vec![("weapon_attack".into(), 10), ("pdd".into(), 55)],
+            Some(7),
+            0,
+        )
+    };
+    q.groups = vec![
+        row(9, 7, vec![1., 2., 3.]),
+        row(11, 7, vec![7., 8., 9.]),
+        row(10, 6, vec![99.]),
+    ];
+    assert_eq!(price(&q), Some((5., "相近属性")));
+    let mut r = row(10, 7, vec![100.]);
+    r.asks = Some(vec![250.]);
+    q.groups.push(r);
+    assert_eq!(price(&q), Some((175., "同属性成交加在售")));
+    q.groups[3].recent.extend([50., 90.]);
+    assert_eq!(price(&q), Some((90., "同属性成交中位")));
+    q.groups[3].asks = None;
+    q.groups[3].lowest_ask = Some(81.);
+    assert_eq!(price(&q), Some((81., "同属性最低挂单")));
 }
