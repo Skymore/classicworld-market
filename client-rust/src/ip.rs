@@ -15,7 +15,7 @@ fn ip6(bytes: &[u8]) -> String {
 
 pub type Header = (String, u16, String, u16, u32, u8, usize, usize);
 
-#[pyo3::pyfunction]
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn tcp_header(raw: &[u8]) -> Option<Header> {
     if raw.len() < 40 {
         return None;

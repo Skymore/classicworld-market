@@ -1,0 +1,23 @@
+[package]
+name = "classicworld-desktop"
+version = "0.8.34"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+cw_transport = { package="classicworld-transport", path="..", default-features=false }
+market-core = {path="../../server/crates/market-core"}
+serde = {version="1", features=["derive"]}
+serde_json = {version="1", features=["float_roundtrip"]}
+sha2 = "0.10"
+hex = "0.4"
+flate2 = "1"
+png = "0.17"
+zip = {version="0.6.6", default-features=false,features=["deflate"]}
+des = "0.8"
+windows-sys = { version="0.59", features=["Win32_Foundation","Win32_System_Threading","Win32_System_LibraryLoader","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock","Win32_Networking_WinHttp","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Controls_Dialogs","Win32_UI_HiDpi","Win32_Storage_FileSystem"] }
+
+[profile.release]
+strip = true
+lto = "thin"

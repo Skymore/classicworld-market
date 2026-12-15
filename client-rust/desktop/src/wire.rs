@@ -1,0 +1,328 @@
+//! Both directions share one authenticated-by-ownership TCP connection.
+//! Keep transport state separate from the business ledger.
+use crate::{
+    business::{normalize, short, word},
+    profile::{DES, KEY, SHUFFLE},
+};
+use cw_transport::{protocol, stream::Stream};
+use des::{
+    cipher::{BlockDecrypt, KeyInit},
+    TdesEde2,
+};
+use std::collections::HashMap;
+
+fn table(d: &[u8]) -> Option<HashMap<u16, u16>> {
+    if d.len() < 14
+        || d[..2] != [50, 0]
+        || word(d, 2) as usize != d.len() - 6
+        || !(d.len() - 6).is_multiple_of(8)
+    {
+        return None;
+    }
+    let cipher = TdesEde2::new((&DES).into());
+    let mut buf = d[6..].to_vec();
+    for block in buf.as_chunks_mut::<8>().0 {
+        cipher.decrypt_block(block.into())
+    }
+    let text = std::str::from_utf8(buf.split(|x| *x == 0).next()?)
+        .ok()?
+        .trim_end_matches(' ');
+    let mut fields = text.split('|');
+    let count = fields.next()?.parse::<usize>().ok()?;
+    let mut map = HashMap::new();
+    for (index, value) in fields.enumerate() {
+        if value.is_empty()
+            || !value.bytes().all(|b| b.is_ascii_digit())
+            || map
+                .insert(value.parse().ok()?, index.try_into().ok()?)
+                .is_some()
+        {
+            return None;
+        }
+    }
+    (count == map.len()).then_some(map)
+}
+const GREETING: &[u8; 11] = &[19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
+// Account for fragmented, successful local proxy replies. No forwarding,
+// target selection, credential inspection, or generic search for magic bytes.
+fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
+    let at = match data.first() {
+        Some(5) => {
+            if data.len() < 6 {
+                return Ok(None);
+            }
+            if data[..5] != [5, 0, 5, 0, 0] {
+                return Err("unsupported proxy reply");
+            }
+            match data[5] {
+                1 => 12,
+                4 => 24,
+                3 if data.len() >= 7 => 9 + data[6] as usize,
+                3 => return Ok(None),
+                _ => return Err("invalid address type"),
+            }
+        }
+        Some(b'H') => {
+            let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return if data.len() > 8192 {
+                    Err("proxy header limit")
+                } else {
+                    Ok(None)
+                };
+            };
+            if i > 8192
+                || !(data.starts_with(b"HTTP/1.1 200 ") || data.starts_with(b"HTTP/1.0 200 "))
+            {
+                return Err("proxy refused");
+            }
+            i + 4
+        }
+        _ => 0,
+    };
+    if data.len() < at + 21 {
+        return Ok(None);
+    }
+    if data[at..at + 11] != *GREETING {
+        return Err("unknown greeting");
+    }
+    Ok(Some(at))
+}
+#[derive(Default)]
+struct Side {
+    stream: Option<Stream>,
+    syn: Option<u32>,
+    buf: Vec<u8>,
+    iv: Option<[u8; 4]>,
+}
+#[derive(Default)]
+pub struct Connection {
+    sides: [Side; 2],
+    map: HashMap<u16, u16>,
+}
+pub enum Event {
+    Server(Vec<u8>),
+    Client(Option<u16>, Vec<u8>),
+}
+type Decode<T> = Result<T, &'static str>;
+impl Connection {
+    pub fn feed(
+        &mut self,
+        client: bool,
+        seq: u32,
+        flags: u8,
+        data: &[u8],
+        t: f64,
+    ) -> Decode<Vec<Event>> {
+        let side = &mut self.sides[usize::from(client)];
+        if flags & 2 != 0 && side.syn != Some(seq) {
+            *side = Side {
+                syn: Some(seq),
+                stream: Some(Stream::new(seq.wrapping_add(1).into())),
+                iv: side.iv,
+                ..Default::default()
+            };
+        }
+        if data.is_empty() {
+            return Ok(vec![]);
+        }
+        // A greeting can be the first owned packet of a fast loopback flow.
+        if side.stream.is_none()
+            && (!client
+                && (data.starts_with(&[19, 0, 1, 0])
+                    || data.starts_with(&[5, 0])
+                    || data.starts_with(b"HTTP/1."))
+                || client && side.iv.is_some())
+        {
+            side.stream = Some(Stream::new(seq.into()));
+        }
+        let Some(stream) = side.stream.as_mut() else {
+            return Ok(vec![]);
+        };
+        let part = stream.feed(seq.wrapping_add(u32::from(flags & 2 != 0)), data, t)?;
+        if stream.gap_since.is_some_and(|start| t - start > 5.) {
+            return Err("TCP gap");
+        }
+        if side.buf.len() + part.len() > 1024 * 1024 {
+            return Err("frame limit");
+        }
+        side.buf.extend(part);
+        if !client && side.iv.is_none() {
+            let Some(at) = greeting_at(&side.buf)? else {
+                return Ok(vec![]);
+            };
+            side.buf.drain(..at);
+            let civ = side.buf[11..15].try_into().unwrap();
+            side.iv = Some(side.buf[15..19].try_into().unwrap());
+            side.buf.drain(..21);
+            if at > 0 {
+                self.sides[1].buf.clear()
+            }
+            self.sides[1].iv = Some(civ);
+        }
+        let mut out = Vec::new();
+        for (index, s) in self.sides.iter_mut().enumerate() {
+            let Some(mut iv) = s.iv else { continue };
+            let mut offset = 0;
+            while s.buf.len() - offset >= 4 {
+                let tail = &s.buf[offset..];
+                let Some(n) = protocol::header(tail, &iv, index == 1) else {
+                    if let Some((skip, _, key)) =
+                        protocol::align(tail, iv, &SHUFFLE, index == 1, None, 64)
+                    {
+                        offset += skip;
+                        iv = key;
+                        continue;
+                    }
+                    return Err("frame mismatch");
+                };
+                if tail.len() < n + 4 {
+                    break;
+                }
+                let mut d = vec![0; n];
+                protocol::decode(&mut d, &tail[4..4 + n], &iv, (index == 1).then_some(&KEY));
+                iv = protocol::advance(&iv, &SHUFFLE);
+                offset += n + 4;
+                let op = short(&d, 0);
+                if index == 1 {
+                    out.push(Event::Client(
+                        self.map.get(&op).map(|v| normalize(*v, t, 0, true)),
+                        d,
+                    ));
+                } else {
+                    if op == 50 {
+                        if let Some(map) = table(&d) {
+                            self.map = map
+                        }
+                    }
+                    d[..2].copy_from_slice(&normalize(op, t, 0, false).to_le_bytes());
+                    out.push(Event::Server(d));
+                }
+            }
+            s.iv = Some(iv);
+            s.buf.drain(..offset);
+        }
+        Ok(out)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_proxy_preamble_then_game() {
+        let mut head = vec![5, 0, 5, 0, 0, 4];
+        head.extend([0; 18]);
+        for mut response in [
+            head,
+            b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(),
+        ] {
+            let mut c = Connection::default();
+            for client in [true, false] {
+                c.feed(client, 0, 2, &[], 0.).unwrap();
+            }
+            c.feed(true, 1, 16, &[5, 1, 0, 5, 1, 0], 0.).unwrap();
+            response.extend(GREETING);
+            response.extend(b"abcdabcd00");
+            for (n, part) in response.chunks(2).enumerate() {
+                c.feed(false, (1 + n * 2) as u32, 16, part, 0.).unwrap();
+            }
+            assert!(c.sides[1].buf.is_empty());
+            assert_eq!(c.sides[1].iv, Some(*b"abcd"));
+        }
+        assert!(greeting_at(b"HTTP/1.1 403 Denied\r\n\r\n").is_err());
+        assert!(greeting_at(&[5, 0, 5, 1, 0, 4]).is_err());
+    }
+    #[test]
+    fn fragmented_greeting_both_directions_and_duplicate() {
+        let mut c = Connection::default();
+        let mut bytes = vec![19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
+        bytes.extend(b"abcdabcd00");
+        let mut all = Vec::new();
+        for client in [false, true] {
+            let seq = u32::MAX - 7;
+            c.feed(client, seq, 2, &[], 0.).unwrap();
+            let mut packet = if client { vec![] } else { bytes.clone() };
+            let h = u16::from_le_bytes(*b"cd") ^ if client { 223 } else { 65534 };
+            packet.extend(h.to_le_bytes());
+            packet.extend((h ^ 4).to_le_bytes());
+            let mut body = [0; 4];
+            if client {
+                protocol::decode(&mut body, b"test", b"abcd", Some(&KEY));
+            } else {
+                body = [97, 97, 98, 99]
+            }
+            packet.extend(body);
+            for (i, part) in packet.chunks(3).enumerate() {
+                let at = seq.wrapping_add((1 + i * 3) as u32);
+                all.extend(c.feed(client, at, 16, part, 0.).unwrap());
+                assert!(c.feed(client, at, 16, part, 0.).unwrap().is_empty())
+            }
+        }
+        assert_eq!(all.len(), 2);
+        assert!(matches!(&all[0],Event::Server(v) if v==&[0,0,1,2]));
+        assert!(matches!(&all[1],Event::Client(None,v) if v==b"test"));
+    }
+}
+
+// Local acceptance test only. No user packet data in the source tree or output.
+#[cfg(test)]
+#[test]
+fn local_stream_reference() -> crate::Result<()> {
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    let Some(path) = std::env::var_os("CW_OFFLINE_REFERENCE") else {
+        return Ok(());
+    };
+    let index: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut total = [0usize; 2];
+    for file in index.as_array().unwrap() {
+        let data = std::fs::read(file["path"].as_str().unwrap())?;
+        let json: Value =
+            serde_json::from_slice(data.strip_prefix(&[239, 187, 191]).unwrap_or(&data))?;
+        for check in file["cases"].as_array().unwrap() {
+            let row = |i: usize| &json[check["indices"][i].as_u64().unwrap() as usize];
+            let mut c = Connection::default();
+            for (i, count) in total.iter_mut().enumerate() {
+                let client = i == 1;
+                if check["indices"][i].is_null() {
+                    continue;
+                }
+                let mut seq = u32::MAX - 255;
+                c.feed(client, seq, 2, &[], 0.)?;
+                seq = seq.wrapping_add(1);
+                let mut digest = Sha256::new();
+                let mut send = |data: &[u8]| -> crate::Result<()> {
+                    for chunk in data.chunks(137) {
+                        for event in c.feed(client, seq, 16, chunk, 0.)? {
+                            match event {
+                                Event::Server(b) if !client => digest.update(b),
+                                Event::Client(_, b) if client => digest.update(b),
+                                _ => return Err("flow mismatch".into()),
+                            }
+                            *count += 1;
+                        }
+                        seq = seq.wrapping_add(chunk.len() as u32);
+                    }
+                    Ok(())
+                };
+                if !client {
+                    send(&hex::decode(row(i)["greeting_hex"].as_str().unwrap())?)?;
+                }
+                for msg in row(i)["messages"].as_array().unwrap() {
+                    for key in ["header", "body"] {
+                        send(&hex::decode(msg[key].as_str().unwrap())?)?;
+                    }
+                }
+                assert!(
+                    check["digest"][i] == hex::encode(digest.finalize()),
+                    "decoded stream mismatch"
+                );
+            }
+        }
+    }
+    assert!(total.iter().all(|n| *n > 0));
+    println!(
+        "Matched {} server frames and {} client frames",
+        total[0], total[1]
+    );
+    Ok(())
+}

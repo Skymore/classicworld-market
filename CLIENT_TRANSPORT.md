@@ -1,6 +1,20 @@
 # Windows 客户端采集和离线验证
 
-## 采集边界
+## 独立 Rust 测试版 v0.8.34
+
+[本机使用说明](client-rust/desktop/README.md) 记录本机兼容性结果及缺口。新入口在 `client-rust/desktop`，依赖传输库时关闭默认的 Python 适配层。Winsock 和可选的系统 Packet Monitor 独立会话输出到同一条连接状态机，无需 WinDivert。只有进程所有权确认的流才进入解码。新 SYN 触发所有权刷新，不缓存未确认的载荷。协议、背包、账本、重算、读屏、上传、更新和 Win32 窗口分别放在独立模块。既有 Python 包保留供兼容性对照。
+
+从仓库根目录用 PowerShell 7.2 以上版本运行以下命令。打包前同步主分支和 scanner，输出目录放在仓库外。
+
+```powershell
+cargo test --locked --release --manifest-path client-rust/desktop/Cargo.toml
+cargo clippy --locked --manifest-path client-rust/desktop/Cargo.toml --all-targets -- -D warnings
+./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/cw-preview-034"
+```
+
+两个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 传入本地包绝对路径。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+
+## v0.8.33 兼容包的采集边界
 
 | 后端 | 数据源 | 实际覆盖 |
 | --- | --- | --- |

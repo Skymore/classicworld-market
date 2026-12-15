@@ -1,0 +1,62 @@
+//! Per-capture local summaries only. No identities, packet bodies or screen data.
+use crate::{business::Stats, Result, REPLAY_VERSION};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+#[derive(serde::Deserialize)]
+struct Saved {
+    replay_version: String,
+    stats: Stats,
+}
+pub fn save(dir: &Path, stats: &Stats) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let file = dir.join(format!(
+        "session-{}-{}.json",
+        crate::now(),
+        std::process::id()
+    ));
+    let temp = file.with_extension("part");
+    let mut f = File::create_new(&temp)?;
+    let data = serde_json::json!({"replay_version":REPLAY_VERSION,"stats":stats});
+    f.write_all(&serde_json::to_vec(&data)?)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(temp, &file)?;
+    Ok(file)
+}
+pub fn load(path: &Path) -> Result<Stats> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > 16 * 1024 * 1024 {
+        return Err("摘要过大".into());
+    }
+    let data: Saved = serde_json::from_slice(&buf)?;
+    if data.replay_version != REPLAY_VERSION {
+        return Err("摘要版本不同，请用录像重算".into());
+    }
+    Ok(data.stats)
+}
+#[test]
+fn local_summary_without_identity() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "cw-summary-{}-{}",
+        std::process::id(),
+        crate::now()
+    ));
+    fs::create_dir(&dir)?;
+    let mut s = Stats::default();
+    s.account(Some(123456789), 0., crate::ledger::Event::Map(5, true));
+    s.frames = 42;
+    s.loot.insert(2000000, 10);
+    let path = save(&dir, &s)?;
+    let t = load(&path)?;
+    assert_eq!((t.frames, t.loot[&2000000]), (42, 10));
+    assert!(!fs::read_to_string(&path)?.contains("123456789"));
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}

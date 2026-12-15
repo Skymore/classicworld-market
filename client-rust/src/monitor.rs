@@ -1,0 +1,274 @@
+//! Optional Windows Packet Monitor v1 live session. Only our own session is
+//! started/stopped. No ETL trace, global filters, persistent settings or files.
+//! ABI from Microsoft Learn /windows/win32/pktmon/packetmonitor/.
+use std::{
+    collections::HashSet,
+    ffi::c_void,
+    net::SocketAddr,
+    ptr::null_mut,
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
+    },
+};
+use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::*};
+type H = *mut c_void;
+type Hr = i32;
+type Close = unsafe extern "system" fn(H) -> Hr;
+type Active = unsafe extern "system" fn(H, u8) -> Hr;
+type Pair = unsafe extern "system" fn(H, H) -> Hr;
+type Init = unsafe extern "system" fn(u32, H, *mut H) -> Hr;
+type Create = unsafe extern "system" fn(H, *const u16, *mut H) -> Hr;
+type Stream = unsafe extern "system" fn(H, *const Config, *mut H) -> Hr;
+type Sources = unsafe extern "system" fn(H, u32, u8, usize, *mut usize, H) -> Hr;
+#[repr(C)]
+struct Config {
+    context: usize,
+    event: usize,
+    callback: unsafe extern "system" fn(usize, *const Descriptor),
+    buffers: u16,
+    truncate: u16,
+}
+#[repr(C)]
+struct Descriptor {
+    data: *const u8,
+    size: u32,
+    meta: u32,
+    offset: u32,
+    len: u32,
+    missed_write: u32,
+    missed_read: u32,
+}
+type Endpoints = (SocketAddr, SocketAddr);
+struct Filter {
+    id: usize,
+    flows: HashSet<Endpoints>,
+    sender: SyncSender<Vec<u8>>,
+    discover: bool,
+    changed: bool,
+}
+static FILTER: Mutex<Option<Filter>> = Mutex::new(None);
+static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+fn view(d: &[u8]) -> Option<(&[u8], Endpoints, bool)> {
+    for at in [0, 14, 18, 22] {
+        let Some(raw) = d.get(at..) else { break };
+        if at != 0 && !matches!(d[at - 2..at], [8, 0] | [0x86, 0xdd]) {
+            continue;
+        }
+        if let Some((a, p, b, q, _, flags, _, end)) = crate::ip::tcp_header(raw) {
+            return Some((
+                &raw[..end],
+                (
+                    SocketAddr::new(a.parse().ok()?, p),
+                    SocketAddr::new(b.parse().ok()?, q),
+                ),
+                flags & 2 != 0,
+            ));
+        }
+    }
+    None
+}
+unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
+    // SAFETY: the OS provides a descriptor and its backing data for the
+    // duration of this callback only. Retain only owned, authorized TCP flows.
+    let Some(d) = p.as_ref() else { return };
+    if d.data.is_null()
+        || d.len > 9000
+        || d.len < 40
+        || d.offset.checked_add(d.len).is_none_or(|end| end > d.size)
+    {
+        return;
+    }
+    let Ok(mut lock) = FILTER.try_lock() else {
+        return;
+    };
+    let Some(f) = lock
+        .as_mut()
+        .filter(|f| f.id == id && (f.discover || !f.flows.is_empty()))
+    else {
+        return;
+    };
+    let bytes = std::slice::from_raw_parts(d.data.add(d.offset as usize), d.len as usize);
+    let Some((raw, (a, b), syn)) = view(bytes) else {
+        return;
+    };
+    if f.flows.contains(&(a, b)) || f.flows.contains(&(b, a)) {
+        let _ = f.sender.try_send(raw.to_vec());
+    } else if syn && f.discover {
+        // Only a bit, no address or bytes of an unowned connection.
+        f.changed = true;
+    }
+}
+pub struct Monitor {
+    lib: H,
+    handle: H,
+    session: H,
+    stream: H,
+    id: usize,
+    active: Active,
+    stop: Close,
+    close: Close,
+    uninit: Close,
+    rx: Receiver<Vec<u8>>,
+}
+fn checked(name: &str, rc: Hr) -> Result<(), String> {
+    if rc >= 0 {
+        Ok(())
+    } else {
+        Err(format!("{name} 0x{rc:08x}"))
+    }
+}
+impl Monitor {
+    pub fn set(&self, flows: HashSet<Endpoints>) {
+        if let Ok(mut g) = FILTER.lock() {
+            if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
+                f.flows = flows
+            }
+        }
+    }
+    pub fn watch_connections(&self, on: bool) {
+        if let Ok(mut g) = FILTER.lock() {
+            if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
+                f.discover = on;
+                f.changed = false;
+            }
+        }
+    }
+    pub fn take_change(&self) -> bool {
+        FILTER
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut()
+                    .filter(|f| f.id == self.id)
+                    .map(|f| std::mem::take(&mut f.changed))
+            })
+            .unwrap_or(false)
+    }
+    pub fn recv(&self) -> Option<Vec<u8>> {
+        self.rx.try_recv().ok()
+    }
+    pub fn open() -> Result<Self, String> {
+        let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: resolve only documented API functions from System32. All
+        // calls are synchronous except the callback which uses an integer
+        // generation and a static filter, never a pointer to Rust stack state.
+        unsafe {
+            let name: Vec<u16> = "PktMonApi.dll\0".encode_utf16().collect();
+            let lib = LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if lib.is_null() {
+                return Err("PktMonApi unavailable".into());
+            }
+            macro_rules! api {
+                ($n:literal,$t:ty) => {{
+                    let Some(p) = GetProcAddress(lib, concat!("PacketMonitor", $n, "\0").as_ptr())
+                    else {
+                        FreeLibrary(lib);
+                        return Err($n.into());
+                    };
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p)
+                }};
+            }
+            let init = api!("Initialize", Init);
+            let create = api!("CreateLiveSession", Create);
+            let sources = api!("EnumDataSources", Sources);
+            let add = api!("AddSingleDataSourceToSession", Pair);
+            let stream = api!("CreateRealtimeStream", Stream);
+            let attach = api!("AttachOutputToSession", Pair);
+            let (tx, rx) = mpsc::sync_channel(2048);
+            let mut m = Self {
+                lib,
+                handle: null_mut(),
+                session: null_mut(),
+                stream: null_mut(),
+                id,
+                active: api!("SetSessionActive", Active),
+                stop: api!("CloseRealtimeStream", Close),
+                close: api!("CloseSessionHandle", Close),
+                uninit: api!("Uninitialize", Close),
+                rx,
+            };
+            {
+                let mut slot = FILTER.lock().map_err(|_| "filter unavailable")?;
+                if slot.is_some() {
+                    return Err("local session already open".into());
+                }
+                *slot = Some(Filter {
+                    id,
+                    flows: HashSet::new(),
+                    sender: tx,
+                    discover: false,
+                    changed: false,
+                });
+            }
+            checked("initialize", init(0x10000, null_mut(), &mut m.handle))?;
+            let name: Vec<_> = format!("ClassicWorldReadOnly-{}-{id}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            checked("create", create(m.handle, name.as_ptr(), &mut m.session))?;
+            let mut need = 0;
+            let _ = sources(m.handle, 0, 0, 0, &mut need, null_mut());
+            if !(8..=16_777_216).contains(&need) {
+                return Err(format!("source buffer {need}"));
+            }
+            let mut list = vec![0usize; need.div_ceil(size_of::<usize>())];
+            checked(
+                "sources",
+                sources(m.handle, 0, 0, need, &mut need, list.as_mut_ptr().cast()),
+            )?;
+            let n = list[0] as u32 as usize;
+            if n == 0 || n >= list.len() {
+                return Err("invalid source list".into());
+            }
+            let mut count = 0;
+            for &addr in &list[1..=n] {
+                // The list embeds pointers to opaque specifications within this buffer.
+                if addr < list.as_ptr() as usize || addr >= list.as_ptr_range().end as usize {
+                    continue;
+                }
+                if add(m.session, addr as H) >= 0 {
+                    count += 1
+                }
+            }
+            if count == 0 {
+                return Err("no usable data source".into());
+            }
+            let config = Config {
+                context: id,
+                event: 0,
+                callback,
+                buffers: 4,
+                truncate: 9000,
+            };
+            checked("stream", stream(m.handle, &config, &mut m.stream))?;
+            checked("attach", attach(m.session, m.stream))?;
+            checked("activate", (m.active)(m.session, 1))?;
+            Ok(m)
+        }
+    }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if let Ok(mut g) = FILTER.lock() {
+            if g.as_ref().is_some_and(|f| f.id == self.id) {
+                *g = None
+            }
+        }
+        // SAFETY: only handles acquired by this instance, in reverse order.
+        unsafe {
+            if !self.session.is_null() {
+                (self.active)(self.session, 0);
+            }
+            if !self.stream.is_null() {
+                (self.stop)(self.stream);
+            }
+            if !self.session.is_null() {
+                (self.close)(self.session);
+            }
+            if !self.handle.is_null() {
+                (self.uninit)(self.handle);
+            }
+            FreeLibrary(self.lib);
+        }
+    }
+}

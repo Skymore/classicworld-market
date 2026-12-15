@@ -1,0 +1,502 @@
+use crate::ledger::Event;
+use crate::{
+    inventory::Bag,
+    profile::{FIX, VERSIONS},
+};
+use cw_transport::facts;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+pub fn short(d: &[u8], p: usize) -> u16 {
+    u16::from_le_bytes([d[p], d[p + 1]])
+}
+pub fn word(d: &[u8], p: usize) -> u32 {
+    u32::from_le_bytes(d[p..p + 4].try_into().unwrap())
+}
+pub fn normalize(mut code: u16, t: f64, mut marked: usize, client: bool) -> u16 {
+    let version = VERSIONS.partition_point(|x| x.0 <= t);
+    if marked == 2 && t >= FIX {
+        marked = 3
+    }
+    if marked >= version {
+        return code;
+    }
+    let blocks = |n: usize| {
+        if client {
+            VERSIONS[n - 1].2
+        } else {
+            VERSIONS[n - 1].1
+        }
+    };
+    if marked > 0 {
+        if code & 0xf000 == 0xf000 {
+            code &= 0xfff
+        } else if let Some(&(_, _, delta)) = blocks(marked)
+            .iter()
+            .find(|&&(a, b, _)| a <= code && code <= b)
+        {
+            code = code.wrapping_add_signed(delta)
+        }
+    }
+    blocks(version)
+        .iter()
+        .rev()
+        .find_map(|&(a, b, delta)| {
+            let c = code.wrapping_add_signed(-delta);
+            (a <= c && c <= b).then_some(c)
+        })
+        .unwrap_or(0xf000 | code)
+}
+
+#[derive(Default, Serialize, serde::Deserialize, Debug)]
+pub struct Stats {
+    pub frames: u64,
+    pub invalid_uploads: u64,
+    pub runs: Vec<crate::ledger::Segment>,
+    pub client: u64,
+    pub commands: u64,
+    pub rejected: u64,
+    pub level: Option<u8>,
+    pub job: Option<u16>,
+    pub map: Option<u32>,
+    pub channel: Option<u8>,
+    #[serde(skip)]
+    pub(crate) ledgers: HashMap<u32, crate::ledger::Ledger>,
+    pub segments: Vec<crate::ledger::Segment>,
+    pub exp: u64,
+    pub mesos: u64,
+    pub items: u64,
+    pub equipment: u64,
+    pub drops: u64,
+    pub kills: u64,
+    pub manual_requests: u64,
+    pub pet_requests: u64,
+    pub used: u64,
+    pub pet_used: u64,
+    pub bag_gaps: u64,
+    pub buffs: u64,
+    pub shops: u64,
+    pub owners: u64,
+    pub rows: u64,
+    pub price_sum: u64,
+    pub stock_sum: u64,
+    pub bundle_sum: u64,
+    pub loot: BTreeMap<u32, u64>,
+    pub consumption: BTreeMap<u32, u64>,
+}
+#[derive(Default)]
+pub struct State {
+    opened: Option<Vec<u8>>,
+    bag: Option<Bag>,
+    pending: VecDeque<(f64, u16, u32, bool)>,
+    actor: Option<u32>,
+    balance: Option<u64>,
+    experience: Option<u64>,
+    announced: u64,
+    level: u8,
+    mapped_at: Option<f64>,
+    changes: VecDeque<(f64, u16, u32, u16)>,
+    hits: HashMap<u32, f64>,
+    buffs: HashMap<i32, (f64, [u8; 124])>,
+    location: Option<(u8, u32)>,
+}
+fn book_shift(d: &[u8]) -> Option<usize> {
+    if d.len() < 512 || d[14..24] != [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] || d[229] > 20 {
+        return None;
+    }
+    let n = d[229] as usize;
+    let mut books = 0u32;
+    for p in (230..230 + 5 * n).step_by(5) {
+        if d[p] > 19 || word(d, p + 1) > 65535 || books & (1 << d[p]) != 0 {
+            return None;
+        }
+        books |= 1 << d[p]
+    }
+    Some(n * 5)
+}
+fn equipment(row: &[u8], id: u32) -> Value {
+    if id / 1_000_000 != 1 || row.len() < 60 || row[26] > 1 {
+        return Value::Null;
+    }
+    let p = 40 + 8 * row[26] as usize;
+    if row[p - 5..p - 1] != [255; 4] || row[p - 1] > 1 {
+        return Value::Null;
+    }
+    let mask = word(row, p);
+    let mut pos = p + 4;
+    if mask > 0x1ffff || pos + mask.count_ones() as usize * 2 + 8 > row.len() {
+        return Value::Null;
+    }
+    let names = [
+        "str",
+        "dex",
+        "int",
+        "luk",
+        "hp",
+        "mp",
+        "speed",
+        "jump",
+        "",
+        "magic_attack",
+        "weapon_defense",
+        "magic_defense",
+        "accuracy",
+        "avoid",
+        "critical_rate",
+        "critical_damage",
+        "weapon_attack",
+    ];
+    let mut stats = vec![];
+    let mut unknown = vec![];
+    for (bit, key) in names.iter().enumerate() {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let value = short(row, pos);
+        pos += 2;
+        if key.is_empty() {
+            unknown.push(json!({"bit":bit,"value":value}))
+        } else {
+            stats.push(json!({"key":key,"value":value}))
+        }
+    }
+    let flags = word(row, pos);
+    pos += 4;
+    let mut slots = None;
+    let mut plus = None;
+    if flags & 0x40000 != 0 && flags & !0x140003 == 0 {
+        let a = if flags & 1 != 0 {
+            pos += 1;
+            row[pos - 1]
+        } else {
+            0
+        };
+        let b = if flags & 2 != 0 {
+            pos += 1;
+            row[pos - 1]
+        } else {
+            0
+        };
+        if row[pos] == 255 && a <= 15 && b <= 15 {
+            slots = Some(a);
+            plus = Some(b)
+        }
+    }
+    json!({"status":"candidate","parser":"cw_equipment_v1","stats":stats,"unknown_fields":unknown,"remaining_upgrades":slots,"enhancements":plus,"mask":mask})
+}
+fn shop(open: &[u8], d: &[u8], session: &str, t: f64, loc: Option<(u8, u32)>) -> Option<Value> {
+    if open.len() < 20
+        || open[2] != 2
+        || d.len() < 8
+        || d[2..6] != [0; 4]
+        || short(open, 0).checked_add(1)? != short(d, 0)
+        || !open.ends_with(&d[6..])
+    {
+        return None;
+    }
+    let id = word(open, 14);
+    let title = std::str::from_utf8(open.get(20..20 + short(open, 18) as usize)?).ok()?;
+    if title.trim().is_empty()
+        || !title
+            .bytes()
+            .all(|x| (32..=126).contains(&x) || matches!(x, 10 | 13))
+    {
+        return None;
+    }
+    let rows = facts::candidates(d);
+    if rows.len() != usize::from(short(d, 6)) || rows.first().is_some_and(|x| x.offset != 8) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let end = rows.get(i + 1).map_or(d.len(), |x| x.offset);
+        if end < r.offset + 26 {
+            return None;
+        }
+        items.push(json!({"slot":r.slot,"category":r.category,"item_id":r.item,"bundle":r.bundle,"stock":r.stock,"price":r.price,"equipment":equipment(&d[r.offset..end],r.item)}));
+    }
+    let owner=facts::shop_owner(open,Some(title),Some(id.into())).map(|(character_id,name)|json!({"parser":"cw_shop_owner_v1","character_id":character_id,"name":name}));
+    let location = loc
+        .filter(|x| (80002000..=80002022).contains(&x.1))
+        .map(|(channel, map)| json!({"channel":channel,"room":map-80002000}));
+    let observation = hex::encode(Sha256::digest(json!([session, t, id]).to_string()));
+    Some(
+        json!({"version":1,"complete":true,"world":"ClassicWorld","observation_id":observation,"observed_at":t,"shop_id":id,
+        "title":title.replace("\r\n"," ").replace(['\n','\r']," "),"owner":owner,"items":items,"location":location}),
+    )
+}
+impl State {
+    pub fn reminders(&mut self, t: f64) -> Vec<i32> {
+        self.buffs.retain(|_, x| x.0 > t);
+        self.buffs
+            .iter()
+            .filter_map(|(id, (end, _))| (*end - t <= 10.).then_some(*id))
+            .collect()
+    }
+    pub fn client(&mut self, s: &mut Stats, t: f64, index: Option<u16>, data: &[u8]) {
+        s.frames += 1;
+        s.client += 1;
+        if index.is_some() {
+            self.mapped_at = Some(t)
+        }
+        let pet = index == Some(321);
+        if !pet && index != Some(73) {
+            return;
+        }
+        if let Some((slot, id)) = facts::consume(data, if pet { 7 } else { 6 }) {
+            if pet {
+                s.pet_requests += 1
+            } else {
+                s.manual_requests += 1
+            }
+            if self.pending.len() >= 128 {
+                self.pending.pop_front();
+            }
+            if self.bag.as_ref().is_some_and(|b| b.uses(slot, id) > 0)
+                || self
+                    .changes
+                    .iter()
+                    .any(|&(when, sl, it, n)| sl == slot && it == id && n > 0 && t - when <= 2.)
+            {
+                self.pending.push_back((t, slot, id, pet));
+                self.match_uses(s, t);
+            }
+        }
+    }
+    fn inventory(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
+        let Some(before) = self.bag.take() else {
+            return;
+        };
+        let mut after = before.clone();
+        if after.update(d).is_none() {
+            s.bag_gaps += 1;
+            self.pending.clear();
+            return;
+        }
+        for (item, n) in before.losses(&after) {
+            if matches!(item / 10000, 200..=202)
+                && self.mapped_at.is_some_and(|when| t - when <= 10.)
+            {
+                let mut left = n;
+                for (slot, count) in before.slot_losses(&after, item) {
+                    let m = left.min(count.into());
+                    if m > 0 {
+                        if self.changes.len() >= 256 {
+                            self.changes.pop_front();
+                        }
+                        self.changes.push_back((t, slot, item, m as u16));
+                        left -= m;
+                    }
+                }
+            } else {
+                s.account(self.actor, t, Event::Used(item, n, false))
+            }
+        }
+        self.match_uses(s, t);
+        self.bag = Some(after);
+    }
+    fn match_uses(&mut self, s: &mut Stats, t: f64) {
+        self.changes.retain(|x| t - x.0 <= 2. && x.3 > 0);
+        self.pending.retain(|&(when, slot, id, pet)| {
+            if t - when > 2. {
+                return false;
+            }
+            if let Some(row) = self
+                .changes
+                .iter_mut()
+                .find(|x| x.1 == slot && x.2 == id && x.3 > 0)
+            {
+                row.3 -= 1;
+                s.account(self.actor, row.0, Event::Used(id, 1, pet));
+                return false;
+            }
+            true
+        });
+    }
+    fn stat(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
+        if d.len() < 11 || d[2] > 1 || d[3] > 1 {
+            return;
+        }
+        let mask = word(d, 5);
+        let mut pos = 9;
+        let mut xp = None;
+        let mut money = None;
+        for bit in 0..32 {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            match bit {
+                10 | 12 => pos += 4,
+                16 | 18 if pos + 8 <= d.len() => {
+                    let value = u64::from_le_bytes(d[pos..pos + 8].try_into().unwrap());
+                    pos += 8;
+                    if bit == 16 {
+                        xp = Some(value)
+                    } else {
+                        money = Some(value)
+                    }
+                }
+                _ => {
+                    if mask & (1 << 18) != 0 {
+                        self.balance = None
+                    }
+                    return;
+                }
+            }
+        }
+        if !matches!(d.get(pos..), Some([0, 0] | [1, _, 0])) {
+            return;
+        }
+        if let Some(n) = money {
+            if let Some(old) = self.balance.replace(n) {
+                if n > old {
+                    s.account(self.actor, t, Event::Money(n - old))
+                }
+            }
+        }
+        if let Some(n) = xp {
+            let announced = std::mem::take(&mut self.announced);
+            if let Some(old) = self.experience.replace(n) {
+                let gain = if n >= old {
+                    n - old
+                } else if announced > 0 {
+                    let limit = crate::profile::EXP.get(self.level.wrapping_sub(1) as usize);
+                    self.level = self.level.saturating_add(1);
+                    s.level = Some(self.level);
+                    limit
+                        .filter(|&&v| v >= old)
+                        .map_or(announced, |v| (v - old).saturating_add(n))
+                } else {
+                    0
+                };
+                if gain > 0 {
+                    s.account(self.actor, t, Event::Gain(gain))
+                }
+            }
+        }
+    }
+    pub fn server(&mut self, s: &mut Stats, session: &str, t: f64, d: &[u8]) -> Option<Value> {
+        s.frames += 1;
+        if d.len() < 2 {
+            return None;
+        }
+        match short(d, 0) {
+            0x1a6 | 0x1a9 => {
+                self.location = None;
+                self.opened = None;
+                let map = if let Some(n) = book_shift(d) {
+                    self.actor = Some(word(d, 158));
+                    s.level = Some(d[197]);
+                    s.job = Some(short(d, 201));
+                    self.level = d[197];
+                    self.balance = Bag::balance(d, n);
+                    self.experience =
+                        Some(u64::from_le_bytes(d[230 + n..238 + n].try_into().ok()?));
+                    self.announced = 0;
+                    self.changes.clear();
+                    self.bag = Bag::snapshot(d, n);
+                    self.pending.clear();
+                    self.hits.clear();
+                    word(d, 242 + n)
+                } else if d.len() == 103 && d[14..19] == [0; 5] && d[32..36] == [0; 4] {
+                    word(d, 36)
+                } else {
+                    return None;
+                };
+                if word(d, 10) < 255 && map < 1_000_000_000 {
+                    let ch = d[10] + 1;
+                    s.account(self.actor, t, Event::Map(map, d.len() != 103));
+                    self.hits.clear();
+                    self.pending.clear();
+                    self.changes.clear();
+                    self.location = Some((ch, map));
+                    s.channel = Some(ch);
+                    s.map = Some(map);
+                }
+            }
+            0x7e => self.stat(s, t, d),
+            0x72 => self.inventory(s, t, d),
+            0x7d if d.len() == 4 => {
+                if let Some(bag) = &mut self.bag {
+                    bag.grow(d[2], d[3])
+                }
+            }
+            0x8b if d.len() >= 8 && d[2] == 3 => {
+                self.announced = self.announced.saturating_add(u64::from(word(d, 4)))
+            }
+            0x8b => {
+                if let Some((value, Some(n))) = facts::pickup(d) {
+                    s.account(self.actor, t, Event::Item(value, n.into()))
+                }
+            }
+            0x44d if d.len() >= 10 && self.actor != Some(word(d, 6)) => {
+                self.hits.remove(&word(d, 2));
+            }
+            0x44d if d.len() >= 10 && self.actor == Some(word(d, 6)) => {
+                if self.hits.len() > 4096 {
+                    self.hits.clear()
+                }
+                self.hits.insert(word(d, 2), t);
+            }
+            0x3d4 if d.len() == 16 && d[6] == 1 => {
+                if self.hits.remove(&word(d, 2)).is_some() {
+                    s.account(self.actor, t, Event::Kill)
+                }
+            }
+            0x471
+                if matches!(d.len(), 115 | 118 | 123 | 126 | 134)
+                    && d[2] == 0
+                    && d[3] == 1
+                    && d[8] <= 1
+                    && (d[8] == 1) == matches!(d.len(), 115 | 118)
+                    && (d[8] == 1 || (1_000_000..10_000_000).contains(&word(d, 21))) =>
+            {
+                s.drops += 1
+            }
+            0x7f => {
+                if let Some((id, ms)) = facts::buff(d) {
+                    s.buffs += 1;
+                    if self.buffs.len() < 1024 {
+                        self.buffs
+                            .insert(id, (t + f64::from(ms) / 1000., d[2..126].try_into().ok()?));
+                    }
+                }
+            }
+            0x80 if d.len() >= 129 && d[2..4] == [1, 1] => self
+                .buffs
+                .retain(|_, (_, m)| !m.iter().zip(&d[5..129]).any(|(a, b)| a & b != 0)),
+            0x577 | 0x57a => self.opened = (d.len() >= 20 && d[2] == 2).then(|| d.to_vec()),
+            0x578 | 0x57b => {
+                let opened = self.opened.take()?;
+                let Some(v) = shop(&opened, d, session, t, self.location) else {
+                    s.rejected += 1;
+                    return None;
+                };
+                s.shops += 1;
+                s.owners += u64::from(!v["owner"].is_null());
+                for row in v["items"].as_array()? {
+                    s.rows += 1;
+                    s.price_sum = s.price_sum.saturating_add(row["price"].as_u64()?);
+                    s.stock_sum += row["stock"].as_u64()?;
+                    s.bundle_sum += row["bundle"].as_u64()?;
+                }
+                return Some(v);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl Stats {
+    pub fn summary(&self) -> String {
+        format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}",
+        self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum)
+    }
+}
+
+pub fn show<T: std::fmt::Display>(x: Option<T>) -> String {
+    x.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+}

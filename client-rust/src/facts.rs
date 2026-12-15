@@ -1,4 +1,6 @@
+#![allow(clippy::useless_conversion)]
 //! Validated server facts only. Do not assign a player, price, pickup or run here.
+#[cfg(feature = "python")]
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -8,30 +10,21 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn shop_candidates(py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
     let rows = PyList::empty_bound(py);
-    for (i, r) in data.windows(26).enumerate().skip(8) {
-        let category = u16::from_le_bytes([r[0], r[1]]);
-        if !(1..=6).contains(&category) || r[20] != 1 || !(1..=3).contains(&r[21]) {
-            continue;
-        }
-        let slot = u16::from_le_bytes([r[2], r[3]]);
-        let stock = word(r, 4);
-        let bundle = word(r, 8);
-        let price = u64::from_le_bytes(r[12..20].try_into().unwrap());
-        let item = word(r, 22);
-        let group = item / 1_000_000;
-        if !(1..=if category == 6 { 999 } else { 200 }).contains(&slot)
-            || stock > 1_000_000
-            || !(1..=1_000_000).contains(&bundle)
-            || price > 1_000_000_000_000
-            || !(1..=5).contains(&group)
-            || (category != 6 && group != u32::from(category))
-            || (r[21] == 1) != (group == 1)
-        {
-            continue;
-        }
+    for ShopRow {
+        offset: i,
+        category,
+        slot,
+        stock,
+        bundle,
+        price,
+        item,
+        kind,
+    } in candidates(data)
+    {
         let row = PyDict::new_bound(py);
         row.set_item(pyo3::intern!(py, "offset"), i)?;
         row.set_item(pyo3::intern!(py, "category"), category)?;
@@ -40,12 +33,13 @@ fn shop_candidates(py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
         row.set_item(pyo3::intern!(py, "bundle_quantity_candidate"), bundle)?;
         row.set_item(pyo3::intern!(py, "price_mesos_candidate"), price)?;
         row.set_item(pyo3::intern!(py, "item_id"), item)?;
-        row.set_item(pyo3::intern!(py, "item_kind"), r[21])?;
+        row.set_item(pyo3::intern!(py, "item_kind"), kind)?;
         rows.append(row)?;
     }
     Ok(rows.into())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn stat_values(
     py: Python<'_>,
@@ -79,8 +73,8 @@ fn stat_values(
     Ok(matches!(data[at..], [0, 0] | [1, _, 0]).then(|| out.into()))
 }
 
-#[pyfunction]
-fn consume(data: &[u8], at: usize) -> Option<(u16, u32)> {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn consume(data: &[u8], at: usize) -> Option<(u16, u32)> {
     if !matches!((at, data.len()), (6, 16) | (7, 17)) {
         return None;
     }
@@ -92,6 +86,7 @@ fn consume(data: &[u8], at: usize) -> Option<(u16, u32)> {
         .then_some((slot, item))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn ground_drop(py: Python<'_>, data: &[u8]) -> PyResult<Option<PyObject>> {
     if !matches!(data.len(), 115 | 118 | 123 | 126 | 134)
@@ -124,8 +119,8 @@ fn ground_drop(py: Python<'_>, data: &[u8]) -> PyResult<Option<PyObject>> {
     Ok(Some(out.into()))
 }
 
-#[pyfunction]
-fn ground_leave(data: &[u8]) -> Option<(u32, &'static str, Option<u32>)> {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn ground_leave(data: &[u8]) -> Option<(u32, &'static str, Option<u32>)> {
     if !data.starts_with(&[0x72, 4]) {
         return None;
     }
@@ -143,8 +138,8 @@ fn ground_leave(data: &[u8]) -> Option<(u32, &'static str, Option<u32>)> {
     ))
 }
 
-#[pyfunction]
-fn buff(data: &[u8]) -> Option<(i32, u32)> {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn buff(data: &[u8]) -> Option<(i32, u32)> {
     let flags = data
         .get(2..126)?
         .iter()
@@ -189,9 +184,9 @@ fn buff(data: &[u8]) -> Option<(i32, u32)> {
     .then_some((source, ms))
 }
 
-#[pyfunction]
-#[pyo3(signature=(data,title=None,shop_id=None))]
-fn shop_owner(data: &[u8], title: Option<&str>, shop_id: Option<i64>) -> Option<(u32, String)> {
+#[cfg_attr(feature = "python", pyfunction)]
+#[cfg_attr(feature="python",pyo3(signature=(data,title=None,shop_id=None)))]
+pub fn shop_owner(data: &[u8], title: Option<&str>, shop_id: Option<i64>) -> Option<(u32, String)> {
     if data.len() < 20
         || !matches!(data[..2], [0x77 | 0x7a, 5])
         || word(data, 2) != 2
@@ -228,13 +223,13 @@ fn shop_owner(data: &[u8], title: Option<&str>, shop_id: Option<i64>) -> Option<
     Some((id, std::str::from_utf8(name).ok()?.to_owned()))
 }
 
-#[pyfunction]
-fn gain(data: &[u8], offset: usize) -> Option<u32> {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn gain(data: &[u8], offset: usize) -> Option<u32> {
     (offset <= data.len().saturating_sub(4) && data.len() >= 4).then(|| word(data, offset))
 }
 
-#[pyfunction]
-fn pickup(data: &[u8]) -> Option<(u32, Option<u16>)> {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn pickup(data: &[u8]) -> Option<(u32, Option<u16>)> {
     if !data.starts_with(&[0x8b, 0, 0]) {
         return None;
     }
@@ -249,6 +244,7 @@ fn pickup(data: &[u8]) -> Option<(u32, Option<u16>)> {
     }
 }
 
+#[cfg(feature = "python")]
 pub fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(shop_candidates, module)?)?;
     module.add_function(wrap_pyfunction!(shop_owner, module)?)?;
@@ -260,4 +256,52 @@ pub fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(consume, module)?)?;
     module.add_function(wrap_pyfunction!(buff, module)?)?;
     Ok(())
+}
+
+#[derive(Debug)]
+pub struct ShopRow {
+    pub offset: usize,
+    pub category: u16,
+    pub slot: u16,
+    pub stock: u32,
+    pub bundle: u32,
+    pub price: u64,
+    pub item: u32,
+    pub kind: u8,
+}
+pub fn candidates(data: &[u8]) -> Vec<ShopRow> {
+    let mut rows = Vec::new();
+    for (i, r) in data.windows(26).enumerate().skip(8) {
+        let category = u16::from_le_bytes([r[0], r[1]]);
+        if !(1..=6).contains(&category) || r[20] != 1 || !(1..=3).contains(&r[21]) {
+            continue;
+        }
+        let slot = u16::from_le_bytes([r[2], r[3]]);
+        let stock = word(r, 4);
+        let bundle = word(r, 8);
+        let price = u64::from_le_bytes(r[12..20].try_into().unwrap());
+        let item = word(r, 22);
+        let group = item / 1_000_000;
+        if !(1..=if category == 6 { 999 } else { 200 }).contains(&slot)
+            || stock > 1_000_000
+            || !(1..=1_000_000).contains(&bundle)
+            || price > 1_000_000_000_000
+            || !(1..=5).contains(&group)
+            || (category != 6 && group != u32::from(category))
+            || (r[21] == 1) != (group == 1)
+        {
+            continue;
+        }
+        rows.push(ShopRow {
+            offset: i,
+            category,
+            slot,
+            stock,
+            bundle,
+            price,
+            item,
+            kind: r[21],
+        });
+    }
+    rows
 }

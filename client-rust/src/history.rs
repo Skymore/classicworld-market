@@ -1,6 +1,6 @@
 //! Streaming replay of closed recordings. Offsets always count uncompressed
 //! bytes, including control records. The live, still growing file stays outside.
-use crate::Frame;
+use super::Frame;
 use flate2::read::MultiGzDecoder;
 use pyo3::{
     prelude::*,

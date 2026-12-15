@@ -1,6 +1,6 @@
-//! Standalone local-only transport diagnostic. No Python, game, firewall changes or disk captures.
+//! Standalone transport diagnostic (local only unless --check-site is requested). No Python, game, firewall changes or disk captures.
 #[cfg(windows)]
-mod native;
+use cw_transport::native;
 
 #[cfg(windows)]
 mod probe {
@@ -90,17 +90,59 @@ mod probe {
         }
     }
 
-    fn exercise(src: &mut Source, host: IpAddr, relay: Option<IpAddr>) -> io::Result<[bool; 2]> {
+    use cw_transport::monitor::Monitor;
+    fn exercise(
+        mon: Option<&Monitor>,
+        src: &mut Source,
+        host: IpAddr,
+        relay: Option<IpAddr>,
+        detail: &mut serde_json::Value,
+    ) -> io::Result<[bool; 2]> {
         let (mut client, mut server) = link(host)?;
         let a = client.local_addr()?;
         let b = server.local_addr()?;
+        if let Some(m) = mon {
+            m.set([(a, b)].into());
+        }
+        // Fixed SOCKS5 no-auth conversation for a self-owned loopback pair.
+        // No incoming request can select a destination.
+        let mut second_pair = None;
+        if let Some(second) = relay {
+            let pair = link(second)?;
+            let dst = pair.1.local_addr()?;
+            let mut request = vec![5, 1, 0];
+            match dst.ip() {
+                IpAddr::V4(addr) => {
+                    request.push(1);
+                    request.extend(addr.octets());
+                }
+                IpAddr::V6(addr) => {
+                    request.push(4);
+                    request.extend(addr.octets());
+                }
+            }
+            request.extend(dst.port().to_be_bytes());
+            let mut reply = request.clone();
+            reply[1] = 0;
+            let mut exchange = |out: &[u8], back: &[u8]| -> io::Result<()> {
+                let mut bytes = vec![0; out.len()];
+                client.write_all(out)?;
+                server.read_exact(&mut bytes)?;
+                check(&bytes, out)?;
+                bytes.resize(back.len(), 0);
+                server.write_all(back)?;
+                client.read_exact(&mut bytes)?;
+                check(&bytes, back)
+            };
+            exchange(&[5, 1, 0], &[5, 0])?;
+            exchange(&request, &reply)?;
+            second_pair = Some(pair);
+        }
         let mut buf = [0; 20];
         client.write_all(UP)?;
         server.read_exact(&mut buf)?;
         check(&buf, UP)?;
-        if let Some(second) = relay {
-            // Only these two self-created connections. No user-specified destinations.
-            let (mut proxy, mut endpoint) = link(second)?;
+        if let Some((mut proxy, mut endpoint)) = second_pair {
             proxy.write_all(&buf)?;
             endpoint.read_exact(&mut buf)?;
             check(&buf, UP)?;
@@ -122,9 +164,113 @@ mod probe {
                 }
             }
         }
+        let mut other = [false; 2];
+        if let Some(m) = mon {
+            std::thread::sleep(Duration::from_millis(100));
+            while let Some(data) = m.recv() {
+                if let Some(i) = identify(
+                    Datagram {
+                        local: host,
+                        sender: host,
+                        data,
+                    },
+                    a,
+                    b,
+                ) {
+                    other[i] = true
+                }
+            }
+        }
+        *detail = json!({"winsock":seen,"pktmon":other});
+        seen[0] |= other[0];
+        seen[1] |= other[1];
         Ok(seen)
     }
+    fn record_syn(raw: &[u8], a: SocketAddr, b: SocketAddr, seen: &mut [bool; 2]) {
+        if let Some((src, sp, dst, dp, _, flags, _, _)) = cw_transport::ip::tcp_header(raw) {
+            if flags & 2 == 0 {
+                return;
+            }
+            let Ok(from) = src.parse::<IpAddr>() else {
+                return;
+            };
+            let Ok(to) = dst.parse::<IpAddr>() else {
+                return;
+            };
+            let pair = (SocketAddr::new(from, sp), SocketAddr::new(to, dp));
+            if pair == (a, b) {
+                seen[0] = true
+            }
+            if pair == (b, a) {
+                seen[1] = true
+            }
+        }
+    }
+    // Observe only our own TCP handshake to the project's public HTTPS port.
+    // No credentials, application payloads, network settings or remote targets as input.
+    fn official(
+        src: &mut Source,
+        mon: Option<&Monitor>,
+        v6: bool,
+    ) -> io::Result<serde_json::Value> {
+        use std::net::ToSocketAddrs;
+        let b = ("mxd.ruit.me", 443)
+            .to_socket_addrs()?
+            .find(|v| v.is_ipv6() == v6)
+            .ok_or_else(|| io::Error::other("family unavailable"))?;
+        let route = std::net::UdpSocket::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" })?;
+        route.connect(b)?;
+        let connection = socket2::Socket::new(
+            socket2::Domain::for_address(b),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        connection.bind(&SocketAddr::new(route.local_addr()?.ip(), 0).into())?;
+        let a = connection
+            .local_addr()?
+            .as_socket()
+            .ok_or(io::Error::other("no socket"))?;
+        if let Some(m) = mon {
+            m.set([(a, b)].into());
+        }
+        connection.connect_timeout(&b.into(), Duration::from_secs(3))?;
+        let mut seen = [false; 2];
+        let until = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < until && seen != [true, true] {
+            let Some(d) = src.poll()? else { continue };
+            let raw = if let (IpAddr::V6(l), IpAddr::V6(r)) = (d.local, d.sender) {
+                if d.data.len() >= 60
+                    && d.data[0] >> 4 == 6
+                    && usize::from(u16::from_be_bytes([d.data[4], d.data[5]])) + 40 == d.data.len()
+                {
+                    d.data
+                } else if let Some(p) = restore_v6(
+                    &d.data,
+                    l,
+                    r,
+                    &[(b.ip().to_string(), b.port(), a.ip().to_string(), a.port())],
+                ) {
+                    p
+                } else {
+                    continue;
+                }
+            } else {
+                d.data
+            };
+            record_syn(&raw, a, b, &mut seen);
+        }
+        let mut packets = [false; 2];
+        if let Some(m) = mon {
+            std::thread::sleep(Duration::from_millis(120));
+            while let Some(data) = m.recv() {
+                record_syn(&data, a, b, &mut packets)
+            }
+        }
+        Ok(json!({"connected":true,"winsock":seen,"pktmon":packets}))
+    }
     pub fn run() -> io::Result<bool> {
+        let monitor = Monitor::open();
+        let mon = monitor.as_ref().ok();
         let mut src = Source::new()?;
         let (v4, v6, loopback) = src.counts();
         let mut ok = true;
@@ -137,10 +283,11 @@ mod probe {
             ("proxy4to6", ip4, Some(ip6)),
             ("proxy6to4", ip6, Some(ip4)),
         ] {
-            match exercise(&mut src, host, relay) {
+            let mut detail = json!(null);
+            match exercise(mon, &mut src, host, relay, &mut detail) {
                 Ok(seen) => {
                     ok &= seen == [true, true];
-                    rows.push(json!({"test":label,"socket_exchange":true,"captured_client":seen[0],"captured_server":seen[1]}));
+                    rows.push(json!({"test":label,"details":detail,"socket_exchange":true,"captured_client":seen[0],"captured_server":seen[1]}));
                 }
                 Err(e) => {
                     ok = false;
@@ -150,10 +297,19 @@ mod probe {
                 }
             }
         }
-        println!(
-            "{}",
-            json!({"ipv4":v4,"ipv6":v6,"loopback":loopback,"failed_binds":src.failed,"last_error":src.last_error,"cases":rows,"capture_pass":ok})
-        );
+        let mut report = json!({"ipv4":v4,"ipv6":v6,"loopback":loopback,"failed_binds":src.failed,"last_error":src.last_error,"cases":rows,"capture_pass":ok});
+        report["monitor_error"] = json!(monitor.as_ref().err());
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-site")) {
+            for (key, v6) in [("site_tcp", false), ("site_tcp6", true)] {
+                report[key] = match official(&mut src, mon, v6) {
+                    Ok(row) => row,
+                    Err(e) => json!({"connected":false,"error":e.raw_os_error()}),
+                };
+            }
+            let path = std::env::current_exe()?.with_extension("result.json");
+            std::fs::File::create_new(path)?.write_all(report.to_string().as_bytes())?;
+        }
+        println!("{report}");
         Ok(ok)
     }
 }

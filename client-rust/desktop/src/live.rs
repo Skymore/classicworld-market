@@ -1,0 +1,338 @@
+//! A single, bounded game-owned receive path. No injection, input or forwarding.
+use crate::{
+    business::{State, Stats},
+    wire::{Connection, Event},
+    Result,
+};
+use cw_transport::{
+    ip::tcp_header,
+    native::{restore_v6, Flow, Source},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    mem::size_of,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE},
+    NetworkManagement::IpHelper::*,
+    Networking::WinSock::{AF_INET, AF_INET6},
+    System::Diagnostics::ToolHelp::*,
+};
+pub fn game_pids() -> io::Result<HashSet<u32>> {
+    // SAFETY: initialized TOOLHELP buffer and owned snapshot closed after iteration.
+    unsafe {
+        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut pids = HashSet::new();
+        let mut ok = Process32FirstW(h, &mut e);
+        while ok != 0 {
+            let end = e
+                .szExeFile
+                .iter()
+                .position(|x| *x == 0)
+                .unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..end]).eq_ignore_ascii_case("MapleStory.exe")
+            {
+                pids.insert(e.th32ProcessID);
+            }
+            ok = Process32NextW(h, &mut e);
+        }
+        CloseHandle(h);
+        Ok(pids)
+    }
+}
+fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
+    let mut result = HashSet::new();
+    if pids.is_empty() {
+        return Ok(result);
+    }
+    for family in [AF_INET, AF_INET6] {
+        let mut cap = 16384u32;
+        for _ in 0..4 {
+            if cap > 16 * 1024 * 1024 {
+                return Err(io::Error::other("TCP table too large"));
+            }
+            let mut buf = vec![0u32; cap.div_ceil(4) as usize];
+            // SAFETY: the table and both row variants are DWORD-aligned POD.
+            // Read only when the entire row fits in the returned allocation.
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut cap,
+                    0,
+                    family.into(),
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            let count = buf[0] as usize;
+            let stride = if family == AF_INET {
+                size_of::<MIB_TCPROW_OWNER_PID>()
+            } else {
+                size_of::<MIB_TCP6ROW_OWNER_PID>()
+            } / 4;
+            for chunk in buf[1..].chunks_exact(stride).take(count) {
+                // SAFETY: DWORD chunk has exactly the OS row width selected above.
+                let (pid, state, r, rp, l, lp) = unsafe {
+                    if family == AF_INET {
+                        let v = &*chunk.as_ptr().cast::<MIB_TCPROW_OWNER_PID>();
+                        (
+                            v.dwOwningPid,
+                            v.dwState,
+                            IpAddr::V4(Ipv4Addr::from(v.dwRemoteAddr.to_ne_bytes())),
+                            v.dwRemotePort,
+                            IpAddr::V4(Ipv4Addr::from(v.dwLocalAddr.to_ne_bytes())),
+                            v.dwLocalPort,
+                        )
+                    } else {
+                        let v = &*chunk.as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>();
+                        (
+                            v.dwOwningPid,
+                            v.dwState,
+                            IpAddr::V6(Ipv6Addr::from(v.ucRemoteAddr)),
+                            v.dwRemotePort,
+                            IpAddr::V6(Ipv6Addr::from(v.ucLocalAddr)),
+                            v.dwLocalPort,
+                        )
+                    }
+                };
+                if pids.contains(&pid) && (3..=5).contains(&state) {
+                    result.insert((
+                        r.to_canonical().to_string(),
+                        u16::from_be(rp as u16),
+                        l.to_canonical().to_string(),
+                        u16::from_be(lp as u16),
+                    ));
+                }
+            }
+            break;
+        }
+    }
+    Ok(result)
+}
+#[derive(Default)]
+struct Session {
+    wire: Connection,
+    state: State,
+    name: String,
+}
+pub fn capture(
+    seconds: u64,
+    queue: &std::path::Path,
+    mut emit: impl FnMut(String) -> bool,
+) -> Result<String> {
+    let mut source = Source::new()?;
+    let (v4, v6, _) = source.counts();
+    let monitor = cw_transport::monitor::Monitor::open().ok();
+    if v4 + v6 == 0 && monitor.is_none() {
+        return Err(format!("需要管理员权限。Winsock {}", source.last_error).into());
+    }
+    let filter = |owners: &HashSet<Flow>| {
+        if let Some(m) = &monitor {
+            m.set(
+                owners
+                    .iter()
+                    .filter_map(|(r, rp, l, lp)| {
+                        Some((
+                            std::net::SocketAddr::new(r.parse().ok()?, *rp),
+                            std::net::SocketAddr::new(l.parse().ok()?, *lp),
+                        ))
+                    })
+                    .collect(),
+            );
+        }
+    };
+    let mut burst = 0;
+    let mut sessions = HashMap::<Flow, Session>::new();
+    let mut stats = Stats::default();
+    let start = Instant::now();
+    let mut refresh = start;
+    let mut notify = start;
+    let mut pids = HashSet::new();
+    let mut owners = HashSet::new();
+    let mut v6flows = Vec::new();
+    let mut counts = [0u64; 2];
+    let mut errors = 0;
+    let mut reminders = vec![];
+    let mut saved = 0;
+    let mut failed = 0u64;
+    let mut retry_at = start;
+    let mut summary = String::new();
+    let mut serial = 0u64;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let now = Instant::now();
+        let time = crate::now();
+        if now >= retry_at && !pids.is_empty() && monitor.as_ref().is_some_and(|m| m.take_change())
+        {
+            refresh = now;
+            retry_at = now + Duration::from_millis(25);
+        }
+        if now >= refresh {
+            pids = game_pids()?;
+            if let Some(m) = &monitor {
+                m.watch_connections(!pids.is_empty());
+            }
+            owners = owned(&pids)?;
+            filter(&owners);
+            v6flows = owners
+                .iter()
+                .filter(|k| k.0.contains(':'))
+                .cloned()
+                .collect();
+            sessions.retain(|k, _| owners.contains(k));
+            refresh = now + Duration::from_millis(if pids.is_empty() { 750 } else { 150 });
+        }
+        if now >= notify {
+            reminders.clear();
+            for s in sessions.values_mut() {
+                reminders.extend(s.state.reminders(time))
+            }
+            summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    10 秒内到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            let (ipv4, ipv6, _) = source.counts();
+            summary += &format!(
+                "\r\n地址绑定    IPv4 {ipv4}    IPv6 {ipv6}    失败 {}    队列写入失败 {failed}",
+                source.failed
+            );
+            if !owners.is_empty() && stats.frames == 0 && start.elapsed().as_secs() > 10 {
+                summary += "\r\n尚未解出游戏握手。请确认使用 IPv4 回环或尝试画面识别。";
+            }
+            if !emit(summary.clone()) {
+                break;
+            }
+            notify = now + Duration::from_millis(500);
+        }
+        // Drain the supplementary stream without starving raw sockets.
+        let packet = if burst < 32 {
+            monitor.as_ref().and_then(|m| m.recv())
+        } else {
+            None
+        };
+        let raw = if let Some(raw) = packet {
+            burst += 1;
+            raw
+        } else {
+            burst = 0;
+            let Some(d) = source.poll()? else { continue };
+            if pids.is_empty() {
+                continue;
+            }
+            match (d.local, d.sender) {
+                (IpAddr::V6(l), IpAddr::V6(r))
+                    if !(d.data.len() >= 60
+                        && d.data[0] >> 4 == 6
+                        && usize::from(u16::from_be_bytes([d.data[4], d.data[5]])) + 40
+                            == d.data.len()) =>
+                {
+                    let Some(raw) = restore_v6(&d.data, l, r, &v6flows) else {
+                        continue;
+                    };
+                    raw
+                }
+                _ => d.data,
+            }
+        };
+        let Some((src, sp, dst, dp, seq, flags, at, end)) = tcp_header(&raw) else {
+            continue;
+        };
+        let direct = (src.clone(), sp, dst.clone(), dp);
+        let reverse = (dst, dp, src, sp);
+        if !owners.contains(&direct)
+            && !owners.contains(&reverse)
+            && (flags & 2 != 0
+                || (at < end && now >= retry_at && raw[at..end].starts_with(&[19, 0, 1, 0])))
+        {
+            retry_at = now + Duration::from_millis(20);
+            owners = owned(&pids)?;
+            filter(&owners);
+            v6flows = owners
+                .iter()
+                .filter(|k| k.0.contains(':'))
+                .cloned()
+                .collect();
+        }
+        let (k, client) = if owners.contains(&direct) {
+            (direct, false)
+        } else if owners.contains(&reverse) {
+            (reverse, true)
+        } else {
+            continue;
+        };
+        counts[usize::from(client)] += 1;
+        if flags & 4 != 0 {
+            sessions.remove(&k);
+            continue;
+        }
+        if sessions.len() >= 64 && !sessions.contains_key(&k) {
+            continue;
+        }
+        let session = sessions.entry(k.clone()).or_insert_with(|| {
+            serial += 1;
+            Session {
+                name: format!("{time:.6}-{serial}"),
+                ..Default::default()
+            }
+        });
+        match session.wire.feed(client, seq, flags, &raw[at..end], time) {
+            Err(_) => {
+                errors += 1;
+                sessions.remove(&k);
+            }
+            Ok(events) => {
+                for event in events {
+                    match event {
+                        Event::Client(i, d) => session.state.client(&mut stats, time, i, &d),
+                        Event::Server(d) => {
+                            if let Some(payload) =
+                                session.state.server(&mut stats, &session.name, time, &d)
+                            {
+                                match crate::sync::enqueue(queue, &payload, time) {
+                                    Ok(()) => saved += 1,
+                                    Err(_) => failed += 1,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if flags & 1 != 0 {
+            sessions.remove(&k);
+        }
+    }
+    stats.control("end", crate::now());
+    if stats.frames > 0 {
+        let path = crate::history::save(&crate::home()?.join("history"), &stats)?;
+        summary = format!("{}\r\n已保存摘要    {}", stats.summary(), path.display());
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn owns_only_selected_pid_on_real_windows_sockets() {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let l = std::net::TcpListener::bind(host).unwrap();
+            let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (_s, _) = l.accept().unwrap();
+            let (r, b) = (c.peer_addr().unwrap(), c.local_addr().unwrap());
+            let key = (r.ip().to_string(), r.port(), b.ip().to_string(), b.port());
+            assert!(owned(&[std::process::id()].into()).unwrap().contains(&key));
+            assert!(!owned(&[0].into()).unwrap().contains(&key));
+        }
+    }
+}
