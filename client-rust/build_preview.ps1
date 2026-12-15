@@ -36,7 +36,7 @@ try {
     $root = "ClassicWorldRust-$version"
     $dir = Join-Path $OutputDir $root
     $zip = Join-Path $OutputDir "ClassicWorldRust-windows-x64-$version.zip"
-    if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $zip)) { throw 'Output exists' }
+    if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$OutputDir/SHA256SUMS-$version.txt")) { throw 'Output exists' }
     $null = New-Item -ItemType Directory -Path $dir
     Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/ClassicWorldProbe.exe"
     Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/ClassicWorldRust.exe"
@@ -72,6 +72,7 @@ try {
         throw 'Update size limit exceeded'
     }
     $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $zip
-    Set-Content -LiteralPath "$OutputDir/SHA256SUMS-$version.txt" -Value "$($hash.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($zip))" -Encoding ascii -NoClobber
+    "$($hash.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($zip))" |
+        Out-File -LiteralPath "$OutputDir/SHA256SUMS-$version.txt" -Encoding ascii -NoClobber
     $hash
 } finally { Pop-Location }
