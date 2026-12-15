@@ -2,7 +2,7 @@ use crate::{
     business::{self, short, State, Stats},
     Result,
 };
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -30,7 +30,84 @@ pub fn run_with_progress(
 ) -> Result<()> {
     run_files(&[path.to_owned()], stats, &mut progress, None)
 }
+// The input is untrusted. Use a sentinel above the four-bit range and
+// aggregate validation without branching on each individual nibble.
+const HEX: [u8; 256] = {
+    let mut out = [255; 256];
+    let mut i = 0;
+    while i < 16 {
+        if i < 10 {
+            out[48 + i] = i as u8
+        } else {
+            out[55 + i] = i as u8;
+            out[87 + i] = i as u8
+        }
+        i += 1
+    }
+    out
+};
+fn unhex(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if !s.len().is_multiple_of(2) {
+        return false;
+    }
+    out.resize(s.len() / 2, 0);
+    let mut bad = 0;
+    for (pair, byte) in s.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+        let a = HEX[usize::from(pair[0])];
+        let b = HEX[usize::from(pair[1])];
+        bad |= a | b;
+        *byte = a << 4 | b;
+    }
+    bad <= 15
+}
+#[test]
+fn all_hex_bytes_match_reference() {
+    let mut v = Vec::new();
+    assert!(!unhex(b"0", &mut v));
+    for pair in (0..=u16::MAX).map(u16::to_le_bytes) {
+        let expected = hex::decode(pair);
+        assert_eq!(unhex(&pair, &mut v), expected.is_ok());
+        if let Ok(bytes) = expected {
+            assert_eq!(bytes, v)
+        }
+    }
+}
 type States = HashMap<String, (f64, State)>;
+#[test]
+fn local_chart_and_totals_parity() -> Result<()> {
+    let Some(file) = std::env::var_os("CW_REPLAY_SAMPLES") else {
+        return Ok(());
+    };
+    let files: Vec<std::path::PathBuf> = serde_json::from_reader(File::open(file)?)?;
+    assert!(!files.is_empty());
+    let mut full = Stats::default();
+    let mut compact = Stats::totals();
+    for stats in [&mut full, &mut compact] {
+        run_files(&files, stats, &mut |_| true, None)?;
+        assert!(stats.frames > 0 && stats.invalid_uploads == 0);
+    }
+    assert!(!full.runs.is_empty());
+    assert_eq!(full.runs.len(), compact.runs.len());
+    assert_eq!(full.segments.len(), compact.segments.len());
+    let book = crate::prices::Book::default();
+    for (a, b) in full.runs.iter().zip(&compact.runs) {
+        let row = crate::details::row(a, &full, &book, "ended", None, a.last);
+        assert_eq!(row["exp"], b.net_exp());
+        assert_eq!(row["mesos"], b.mesos);
+        assert_eq!(row["kills"], b.kills);
+        assert_eq!(row["active_seconds"], b.active);
+        assert_eq!(a.loot, b.loot);
+        assert_eq!(a.consumption, b.consumption);
+        assert_eq!(a.pet_uses, b.pet_uses);
+        assert_eq!(a.combat.damage, b.combat.damage);
+    }
+    eprintln!(
+        "Detailed and compact replay agree on {} runs from {} frames",
+        full.runs.len(),
+        full.frames
+    );
+    Ok(())
+}
 pub fn run_files(
     paths: &[std::path::PathBuf],
     stats: &mut Stats,
@@ -53,11 +130,14 @@ pub fn run_files(
         let size = file.metadata()?.len();
         let file = file.take(size);
         let input: Box<dyn Read> = if path.extension().is_some_and(|e| e == "gz") {
-            Box::new(MultiGzDecoder::new(BufReader::new(file)))
+            Box::new(MultiGzDecoder::new(BufReader::with_capacity(
+                128 * 1024,
+                file,
+            )))
         } else {
             Box::new(file)
         };
-        let mut reader = BufReader::new(input);
+        let mut reader = BufReader::with_capacity(64 * 1024, input);
         let mut line = Vec::new();
         let mut d = Vec::new();
 
@@ -117,8 +197,7 @@ pub fn run_files(
                 }
                 continue;
             }
-            d.resize(h.len() / 2, 0);
-            if hex::decode_to_slice(h, &mut d).is_err() {
+            if !unhex(h.as_bytes(), &mut d) {
                 stats.rejected += 1;
                 if let Some(ix) = &mut index {
                     ix.gap(last, 4);

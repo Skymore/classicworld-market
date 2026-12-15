@@ -1,8 +1,8 @@
 // Same Promise interface used by the packaged React client. Only the
 // top-level local document receives a bridge. No shell or generic file API.
 (() => {
-  if (window.top !== window || location.origin !== 'https://onebanana.invalid') return;
-  const test = !!document.currentScript.dataset.test;
+  if (window.top !== window || location.origin !== 'http://127.0.0.1:17871') return;
+  const test = document.currentScript.dataset.test;
   const overlay = location.pathname === '/overlay.html';
   const pending = new Map();
   let seq = 0;
@@ -41,7 +41,19 @@
   document.addEventListener('DOMContentLoaded', () => {
     document.title = 'OneBanana';
     let mounted = false;
+    const fitted = new WeakSet();
+    const fit = new ResizeObserver(entries => {
+      for (const {target: frame} of entries) {
+        const box = frame.parentElement;
+        if (!box || !box.clientWidth || !frame.offsetHeight) continue;
+        const scale = Math.min(1, (box.clientWidth - 18) / frame.offsetWidth, (box.clientHeight - 18) / frame.offsetHeight);
+        frame.style.setProperty('--preview-scale', String(scale));
+      }
+    });
     const observer = new MutationObserver(() => {
+      if (!overlay) for (const frame of document.querySelectorAll('.grind-preview:not(.wide)>span')) {
+        if (!fitted.has(frame)) { fitted.add(frame); fit.observe(frame); }
+      }
       if (!mounted && !overlay && document.querySelector('.scan-panel') &&
           document.querySelector('.window-close:not([disabled])')) {
         mounted = true;
@@ -51,20 +63,22 @@
         if (title.textContent === '一根蕉·蕉记') title.textContent = 'OneBanana';
       }
       const brand = document.querySelector('.app-brand strong')?.firstChild;
-      const note = document.querySelector('.manual-mode p');
-      if (note?.lastChild?.nodeType === 3 && note.lastChild.data.includes('自动采集并上传')) note.lastChild.data = '报价采集到本机，按 F1 确认上传。';
-      const route = document.querySelector('.scan-actions .action-note');
-      if (route?.textContent.includes('自动领取洞号')) route.textContent = '按本机进度依次扫描各洞';
       if (brand?.nodeType === 3 && brand.data !== 'OneBanana') brand.data = 'OneBanana';
     });
     observer.observe(document.body, {childList: true, subtree: true, characterData: true});
     if (!test) return;
     let step = 0;
     const shots = new Set();
+    let capturing = '';
+    window.chrome.webview.addEventListener('message', ({data}) => {
+      if (capturing && data.captured === capturing) { shots.add(capturing); capturing = ''; }
+    });
     function snapshot(name) {
       if (shots.has(name)) return false;
-      shots.add(name);
-      window.chrome.webview.postMessage({method:'snapshot',name});
+      if (!capturing) {
+        capturing = name;
+        setTimeout(() => window.chrome.webview.postMessage({method:'snapshot',name}), 350);
+      }
       return true;
     }
     const probes = new Set();
@@ -75,6 +89,8 @@
       clearInterval(timer); clearTimeout(expire);
       window.chrome.webview.postMessage({method:'tested',name});
     }
+    let selected = 0, ready = 0;
+    const pages = [['home',0],['dex',1],['watch',2],['tools',3],['selling',5],['board',6,2],['all',6,3]];
     const timer = setInterval(() => {
       if (overlay) {
         if (document.querySelector('#root > *')) done('ok');
@@ -82,19 +98,47 @@
       }
       const tabs = document.querySelectorAll('.app-tabs button');
       if (tabs.length !== 9 || !document.querySelector('.app-footer') || document.querySelector('.window-close').disabled) return;
+      const close = document.querySelector('.window-close');
+      if (close && close.getBoundingClientRect().right > innerWidth + 1) return done('header overflow');
+      if (test === 'public') {
+        if (step === pages.length) return done('ok');
+        const [name, idx, sub] = pages[step];
+        if (!selected) { tabs[idx].click(); selected = 1; return; }
+        if (selected === 1 && sub) {
+          const target = document.querySelectorAll('.grind-tabs button')[sub];
+          if (!target) return;
+          target.click(); selected = 2; return;
+        }
+        const prefix = name === 'watch' ? 'http://127.0.0.1:17872/watch' : 'https://mxd.ruit.me/';
+        const frame = [...document.querySelectorAll('iframe')].find(f => f.offsetWidth && f.src.startsWith(prefix));
+        if (!frame) return;
+        if (!ready) ready = performance.now() + 3900;
+        if (performance.now() > ready && !snapshot(name)) { step++; selected = ready = 0; }
+        return;
+      }
       if (step === 0 && document.querySelector('.scan-panel')) { if (snapshot('scan')) return; tabs[6].click(); step++; }
       else if (step === 1 && document.querySelectorAll('.grind-tabs button').length === 5) {
+        if (!document.querySelector('.grind-tiles') || !document.querySelector('.party-metrics') || snapshot('live')) return;
+        const live = document.querySelector('.grind-body');
+        if ([...live.querySelectorAll('img[src*="grind-icons/"]')].some(i => i.complete && !i.naturalWidth))
+          return done('missing offline icon');
+        if (live.scrollWidth > live.clientWidth + 1) return done('live overflow ' + (live.scrollWidth - live.clientWidth));
         document.querySelectorAll('.grind-tabs button')[4].click(); step++;
       } else if (step === 2 && document.querySelector('.grind-page input, .grind-page select')) {
         if (snapshot('settings')) return;
         document.querySelectorAll('.grind-tabs button')[1].click(); step++;
       } else if (step === 3 && document.querySelector('.grind-tabs button:nth-child(2)[aria-pressed=true]')) {
-        tabs[4].click(); step++;
+        const run = document.querySelector('.grind-history-panel button.gh-row');
+        if (!run || snapshot('history')) return;
+        run.click(); step = 31;
+      } else if (step === 31 && document.querySelector('.grind-run-page .grind-back')) {
+        if (snapshot('run')) return;
+        tabs[4].click(); step = 4;
       } else if (step === 4 && document.querySelector('.scan-panel')) { tabs[7].click(); step++; }
-      else if (step === 5 && probes.has('sweep')) { tabs[8].click(); step++; }
-      else if (step === 6 && probes.has('account')) done('ok');
+      else if (step === 5 && probes.has('sweep')) { if (snapshot('sweep')) return; tabs[8].click(); step++; }
+      else if (step === 6 && probes.has('account') && probes.has('watch')) { if (!snapshot('account')) done('ok'); }
     }, 100);
     window.addEventListener('error', e => done(String(e.message).slice(0,120)));
-    const expire=setTimeout(() => done('timeout ' + step + ' ' + document.querySelectorAll('#root *').length), 10000);
+    const expire=setTimeout(() => done('timeout ' + step + ' ' + document.querySelectorAll('#root *').length), test === 'public' ? 42000 : 12500);
   });
 })();

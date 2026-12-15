@@ -33,7 +33,7 @@ impl Default for Overlay {
             scale: 1.,
             hide_in_capture: false,
             stream: false,
-            mouse_through: true,
+            mouse_through: false,
             x: None,
             y: None,
             fields: [
@@ -154,6 +154,7 @@ pub fn binding(s: &str) -> Result<Option<(u32, u32)>> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub sweep: SweepLimits,
     pub theme: String,
     pub language: String,
     pub price_basis: String,
@@ -186,6 +187,43 @@ pub struct Settings {
     pub overlay: Overlay,
     pub scan_cycles: u16,
     pub scan_resume: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SweepLimits {
+    pub allow_web_start: bool,
+    pub max_spend: u64,
+    pub max_order: u64,
+    pub reserve_mesos: u64,
+}
+impl SweepLimits {
+    pub fn allows(&self, plan: &serde_json::Value) -> bool {
+        match plan["scan"]["mode"].as_str() {
+            Some("priority") => true,
+            Some("market") => self.allow_web_start && self.max_spend > 0,
+            Some("recent") => {
+                self.allow_web_start
+                    && self.max_spend > 0
+                    && matches!(
+                        plan["scan"]["recent_minutes"].as_u64(),
+                        Some(10 | 30 | 60 | 360 | 1440)
+                    )
+            }
+            _ => false,
+        }
+    }
+    pub fn order(&self, budget: u64, spent: u64) -> u64 {
+        let mut limit = if self.max_spend == 0 {
+            budget
+        } else {
+            budget.min(self.max_spend)
+        };
+        limit = limit.saturating_sub(spent);
+        if self.max_order > 0 {
+            limit = limit.min(self.max_order)
+        }
+        limit
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -220,6 +258,7 @@ impl Default for Settings {
             auto_potion: false,
             hotkeys: Default::default(),
             overlay: Default::default(),
+            sweep: Default::default(),
             scan_cycles: 1,
             scan_resume: true,
         }
@@ -231,6 +270,10 @@ impl Settings {
             return Err("设置文件超过 256 KiB".into());
         }
         let mut v: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
+        if v.get("allow_web_start").is_some() {
+            let prefs: SweepLimits = serde_json::from_value(v)?;
+            v = serde_json::json!({"sweep":prefs});
+        }
         let obj = v.as_object_mut().ok_or("应选择刷图 settings.json")?;
         let known = serde_json::to_value(Self::default())?;
         if !obj.keys().any(|k| known.get(k).is_some()) {
@@ -252,6 +295,12 @@ impl Settings {
             }
         }
         let mut s: Self = serde_json::from_value(v.clone())?;
+        if [s.sweep.max_spend, s.sweep.max_order, s.sweep.reserve_mesos]
+            .iter()
+            .any(|&n| n > 1_000_000_000_000)
+        {
+            return Err("扫货金额超过 1 万亿".into());
+        }
         if v.get("buff_warn_version")
             .is_none_or(|v| v.as_u64().unwrap_or(1) < 2)
         {
@@ -335,15 +384,18 @@ impl Settings {
         let imported = Self::parse(input)?;
         let v: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
         let schema = serde_json::to_value(Self::default())?;
-        let grind = v
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| !matches!(k.as_str(), "theme" | "language") && schema.get(k).is_some());
+        let grind = v.as_object().unwrap().keys().any(|k| {
+            !matches!(k.as_str(), "theme" | "language" | "sweep") && schema.get(k).is_some()
+        });
         let mut next = if grind {
             imported.clone()
         } else {
             self.clone()
+        };
+        next.sweep = if v.get("allow_web_start").is_some() || v.get("sweep").is_some() {
+            imported.sweep
+        } else {
+            self.sweep.clone()
         };
         next.theme = if v.get("theme").is_some() {
             imported.theme
@@ -438,6 +490,35 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_sweep_limits_stay_separate_and_bounded() -> Result<()> {
+        let old = Settings {
+            auto_buff: true,
+            theme: "dark".into(),
+            ..Default::default()
+        };
+        let plan = serde_json::json!({"scan":{"mode":"recent","recent_minutes":10}});
+        assert!(!old.sweep.allows(&plan));
+        let raw = r#"{"allow_web_start":true,"max_spend":100,"max_order":20,"reserve_mesos":7}"#;
+        let next = old.merge_import(raw)?;
+        assert_eq!(next.theme, "dark");
+        assert!(next.auto_buff);
+        assert_eq!(next.sweep.order(200, 0), 20);
+        assert_eq!(next.sweep.order(200, 91), 9);
+        assert_eq!(next.sweep.order(60, 61), 0);
+        assert!(next.sweep.allows(&plan));
+        assert!(!next
+            .sweep
+            .allows(&serde_json::json!({"scan":{"mode":"recent","recent_minutes":90}})));
+        assert_eq!(
+            next.merge_import(r#"{"idle_seconds":100}"#)?.sweep,
+            next.sweep
+        );
+        for val in ["true", "-1", "1000000000001", "null"] {
+            assert!(Settings::parse(&raw.replace(":100,", &format!(":{val},"))).is_err())
+        }
+        Ok(())
+    }
     #[test]
     fn desktop_import_is_independent() {
         let a = Settings::default()

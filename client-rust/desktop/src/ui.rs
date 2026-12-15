@@ -29,6 +29,78 @@ struct Job {
 thread_local! {static JOB:RefCell<Option<Job>>=const{RefCell::new(None)};}
 thread_local! {
  static HUD:Cell<HWND>=const{Cell::new(null_mut())};
+ static CARD_HEIGHT:Cell<Option<f64>>=const{Cell::new(None)};
+}
+pub fn card_height(css: f64) {
+    CARD_HEIGHT.set(Some(css));
+}
+unsafe fn work_area(screen: HMONITOR) -> RECT {
+    let mut monitor: MONITORINFO = std::mem::zeroed();
+    monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(screen, &mut monitor) != 0 {
+        monitor.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+fn bound_window(work: RECT, window: RECT) -> RECT {
+    let w = (window.right - window.left).min(work.right - work.left);
+    let h = (window.bottom - window.top).min(work.bottom - work.top);
+    let left = window.left.clamp(work.left, work.right - w);
+    let top = window.top.clamp(work.top, work.bottom - h);
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+pub unsafe fn place(h: HWND, window: RECT) {
+    let work = work_area(MonitorFromRect(&window, MONITOR_DEFAULTTONEAREST));
+    let r = bound_window(work, window);
+    SetWindowPos(
+        h,
+        null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+}
+#[test]
+fn taskbar_and_secondary_screen() {
+    let work = RECT {
+        left: -1366,
+        top: 0,
+        right: 0,
+        bottom: 720,
+    };
+    let r = bound_window(
+        work,
+        RECT {
+            left: -1200,
+            top: 20,
+            right: -100,
+            bottom: 945,
+        },
+    );
+    assert_eq!((r.left, r.top, r.right, r.bottom), (-1200, 0, -100, 720));
+    let r = bound_window(
+        work,
+        RECT {
+            left: -800,
+            top: -23,
+            right: 80,
+            bottom: 687,
+        },
+    );
+    assert_eq!((r.left, r.top, r.right, r.bottom), (-880, 0, 0, 710));
 }
 unsafe fn overlay(h: HWND, id: usize) {
     if id == 11 {
@@ -109,6 +181,9 @@ fn work(
     control: Receiver<&'static str>,
     send: impl FnMut(String) -> bool,
 ) -> Result<String> {
+    if matches!(id, 1 | 3 | 5 | 9 | 10 | 14 | 18 | 20) {
+        crate::desktop::refresh_pending()
+    }
     match id {
         1 => crate::live::capture(
             24 * 3600,
@@ -122,7 +197,7 @@ fn work(
             let (stats, history) = if file.extension().is_some_and(|e| e == "json") {
                 crate::history::load(&file)?
             } else {
-                let mut stats = crate::business::Stats::configured();
+                let mut stats = crate::business::Stats::totals();
                 crate::replay::run_with_progress(&file, &mut stats, send)?;
                 (stats, String::new())
             };
@@ -161,7 +236,15 @@ fn work(
         17 => crate::identity::register(),
         19 => crate::repair::process(&path.ok_or("未选择历史数据")?, true, send),
         18 => crate::live::relay(bridge.ok_or("缺少配置")?, control, send),
-        14 => crate::sweep::tour(send),
+        14 => crate::sweep::tour(send, None),
+        20 => {
+            let t = crate::buyer::current()
+                .filter(|t| t.valid())
+                .ok_or("本机授权失效")?;
+            let out = crate::sweep::tour(send, Some(t.clone()));
+            t.stop();
+            out
+        }
         9 | 10 => crate::sweep::run(id == 10, send),
         6 => crate::update::upgrade(&crate::home()?.join("updates"), send),
         _ => Err("未知操作".into()),
@@ -220,7 +303,8 @@ pub unsafe fn apply_overlay(h: HWND) {
             0
         };
     SetWindowLongW(panel, GWL_EXSTYLE, style as i32);
-    let scale = |v: f64| MulDivLocal::scale((v * o.scale) as i32);
+    let dpi = GetDpiForWindow(panel) as f64 / 96.;
+    let scale = |v: f64| (v * o.scale * dpi).round() as i32;
     let (w, height) = match o.layout.as_str() {
         "rail" => (310., 365.),
         "compact" => (840., 180.),
@@ -245,7 +329,9 @@ pub unsafe fn apply_overlay(h: HWND) {
         x,
         y,
         scale(w),
-        scale(height),
+        CARD_HEIGHT
+            .get()
+            .map_or_else(|| scale(height), |css| (css * dpi).ceil() as i32),
         SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
     crate::web::resize(panel);
@@ -315,10 +401,13 @@ pub unsafe fn action(h: HWND, id: usize) {
         overlay(h, id);
         return;
     }
-    if !matches!(id, 14 | 16 | 17 | 18 | 19) && !(1..=ACTIONS.len()).contains(&id) {
+    if !matches!(id, 14 | 16 | 17 | 18 | 19 | 20) && !(1..=ACTIONS.len()).contains(&id) {
         return;
     }
     if id == 7 {
+        if job() == Some(20) {
+            crate::buyer::cancel()
+        }
         if JOB.with_borrow(|j| j.as_ref().is_some_and(|v| v.id == 18)) {
             set(h, STATUS, "停止接入，等待已建立的游戏连接自然关闭…")
         }
@@ -329,11 +418,15 @@ pub unsafe fn action(h: HWND, id: usize) {
         });
         return;
     }
+    if crate::diagnostics::active() {
+        set(h, STATUS, "请先结束远程诊断");
+        return;
+    }
     if JOB.with_borrow(|v| v.is_some()) {
         set(h, STATUS, "当前任务还在运行，请先停止或等待完成。");
         return;
     }
-    if matches!(id, 1 | 14 | 18)
+    if matches!(id, 1 | 14 | 18 | 20)
         && crate::settings::current().record_frames
         && MessageBoxW(
             h,
@@ -394,7 +487,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         None
     };
     let member = if id == 16 {
-        if !confirm("请先选择 member.json，再选择录像或摘要。将向 mxd.ruit.me 查询物品编号对应的价格，更新本机缓存。不会上传录像、数量或战斗明细。是否继续？"){return}
+        if !confirm("请先选择 member.json，再选择录像或摘要。将按物品、地图和怪物编号向 mxd.ruit.me 查询名称和价格，更新本机缓存。不会上传录像、数量或战斗明细。是否继续？"){return}
         let Some(p) = choose(h, "采集器身份文件\0member.json\0") else {
             return;
         };
@@ -422,7 +515,7 @@ pub unsafe fn action(h: HWND, id: usize) {
     if matches!(id, 2 | 4 | 5 | 8 | 16 | 19) && path.is_none() {
         return;
     }
-    if matches!(id, 9 | 10 | 14)
+    if matches!(id, 9 | 10 | 14 | 20)
         && RegisterHotKey(h, 15, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.into()) == 0
     {
         set(h, STATUS, "停止热键 Ctrl+Alt+F11 被占用，未启动跑店。");
@@ -433,6 +526,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         TITLE,
         match id {
             14 => "跨房扫描",
+            20 => "云端扫货",
             16 => "查询物价",
             17 => "采集身份",
             18 => "回环兼容",
@@ -440,8 +534,13 @@ pub unsafe fn action(h: HWND, id: usize) {
             _ => ACTIONS[id - 1],
         },
     );
-    if matches!(id, 9 | 10 | 14) {
-        RegisterHotKey(h, 24, MOD_NOREPEAT, VK_F9.into());
+    if matches!(id, 9 | 10 | 14 | 20) {
+        let ok = RegisterHotKey(h, 24, MOD_NOREPEAT, VK_F9.into());
+        if id == 20 && ok == 0 {
+            UnregisterHotKey(h, 15);
+            set(h, STATUS, "F9 被占用，未启动扫货");
+            return;
+        }
     }
     set(h, OUTPUT, "正在读取…");
     set(h, STATUS, "运行中");
@@ -486,7 +585,7 @@ unsafe fn refresh(h: HWND) {
             Err(_) => (true, "工作线程已退出".into()),
         };
         if row.0 {
-            if matches!(j.id, 9 | 10 | 14) {
+            if matches!(j.id, 9 | 10 | 14 | 20) {
                 UnregisterHotKey(h, 15);
                 UnregisterHotKey(h, 24);
             }
@@ -498,6 +597,8 @@ unsafe fn refresh(h: HWND) {
         set(h, STATUS, if done { "已结束" } else { "运行中" });
         if !done && msg == crate::update::SUPERVISING {
             MONITORING.with(|v| v.set(true));
+            crate::cloud::standby(true);
+            crate::watch::close();
             for id in 11..=13 {
                 UnregisterHotKey(h, id);
             }
@@ -514,6 +615,7 @@ unsafe fn refresh(h: HWND) {
         if done && MONITORING.with(|v| v.replace(false)) {
             KillTimer(h, 3);
             let _ = crate::settings::init();
+            crate::cloud::standby(false);
 
             ShowWindow(h, SW_RESTORE);
             apply_keys(h);
@@ -533,8 +635,25 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             crate::web::resize(h);
             0
         }
+        WM_DPICHANGED if l != 0 => {
+            place(h, *(l as *const RECT));
+            crate::web::resize(h);
+            0
+        }
+        WM_DISPLAYCHANGE if IsIconic(h) == 0 && IsZoomed(h) == 0 => {
+            let mut r = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) != 0 {
+                place(h, r);
+            }
+            0
+        }
         WM_TIMER if w == 6 => {
             DestroyWindow(h);
+            0
+        }
+        WM_HOTKEY if w == 25 => {
+            crate::diagnostics::stop(h);
+            crate::desktop::progress(h, false, "");
             0
         }
         WM_HOTKEY if w == 15 || w == 24 => {
@@ -581,6 +700,12 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_TIMER => {
+            crate::services::drain(h);
+            crate::cloud::drain(h);
+            crate::watch::drain();
+            if crate::diagnostics::tick(h) {
+                crate::desktop::progress(h, false, "")
+            }
             refresh(h);
             let idle = IsWindowEnabled(h) != 0
                 && !EDITING.with(Cell::get)
@@ -596,6 +721,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_DESTROY => {
+            crate::diagnostics::stop(h);
             crate::web::close();
             TICK.store(0, Ordering::Release);
             UnregisterHotKey(h, 15);
@@ -660,15 +786,26 @@ pub fn run(test: bool) -> Result<()> {
         if RegisterClassW(&wc) == 0 {
             return Err(io::Error::last_os_error().into());
         }
+        let work = work_area(MonitorFromPoint(
+            POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        ));
+        let (mut width, mut height) = (scale(880), scale(740));
+        if !test {
+            width = width.min(work.right - work.left);
+            height = height.min(work.bottom - work.top);
+        } else if cfg!(debug_assertions) && std::env::var("CW_TEST_SMALL").as_deref() == Ok("1") {
+            (width, height) = (scale(736), scale(520));
+        }
         let win = CreateWindowExW(
             0,
             cls.as_ptr(),
             wide("OneBanana").as_ptr(),
             WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-            ((GetSystemMetrics(SM_CXSCREEN) - scale(880)) / 2).max(0),
-            ((GetSystemMetrics(SM_CYSCREEN) - scale(740)) / 2).max(0),
-            scale(880),
-            scale(740),
+            work.left + ((work.right - work.left - width) / 2).max(0),
+            work.top + ((work.bottom - work.top - height) / 2).max(0),
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -722,7 +859,16 @@ pub fn run(test: bool) -> Result<()> {
         SetTimer(win, 1, 150, None);
         SetTimer(win, 2, 3600000, None);
         if test {
-            SetTimer(win, 6, 15000, None);
+            SetTimer(
+                win,
+                6,
+                if crate::web::public_probe() {
+                    45000
+                } else {
+                    15000
+                },
+                None,
+            );
         } else {
             ShowWindow(win, SW_SHOW);
         }

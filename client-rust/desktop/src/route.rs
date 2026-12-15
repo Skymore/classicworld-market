@@ -130,6 +130,8 @@ pub struct Track {
     pub place: Option<(u8, u8)>,
     pub pos: Option<(Point, Instant)>,
     pub shops: u64,
+    pub listing: serde_json::Value,
+    pub bag: serde_json::Value,
     pub fault: bool,
     pub keys: crate::bindings::Bindings,
     pub grounded: bool,
@@ -144,6 +146,8 @@ impl Track {
             self.keys = Default::default()
         }
         self.epoch += 1;
+        self.listing = serde_json::Value::Null;
+        self.bag = serde_json::Value::Null;
         self.idle = false;
         self.session = Some(session.to_owned());
         self.pos = None;
@@ -161,6 +165,8 @@ impl Track {
     pub fn invalidate(&mut self, name: &str) {
         if self.session.as_deref() == Some(name) {
             self.session = None;
+            self.listing = serde_json::Value::Null;
+            self.bag = serde_json::Value::Null;
             self.place = None;
             self.pos = None;
         }

@@ -132,6 +132,15 @@ impl Recorder {
     pub fn command(&mut self, t: f64, a: &'static str) {
         self.send(Row::Command(t, a))
     }
+    pub fn active(&self) -> bool {
+        self.tx.is_some() && !self.failed
+    }
+    pub fn stop(&mut self, t: f64) {
+        if self.active() {
+            self.command(t, "end");
+            self.tx = None;
+        }
+    }
     pub fn close(&mut self) -> bool {
         self.tx = None;
         if let Some(w) = self.worker.take() {
@@ -153,6 +162,9 @@ fn replay_rotated_frames_and_commands() -> Result<()> {
     r.event(1., "test", &Event::Server(vec![1, 0]));
     r.command(3., "pause");
     r.event(3602., "test", &Event::Client(Some(20), vec![2, 0]));
+    r.stop(3603.);
+    assert!(!r.active());
+    r.event(3604., "test", &Event::Server(vec![1, 0]));
     assert!(r.close());
     let mut s = crate::business::Stats::default();
     let files = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -162,6 +174,6 @@ fn replay_rotated_frames_and_commands() -> Result<()> {
         fs::remove_file(f.path())?
     }
     fs::remove_dir(dir)?;
-    assert_eq!((s.frames, s.client, s.commands, s.rejected), (2, 1, 1, 0));
+    assert_eq!((s.frames, s.client, s.commands, s.rejected), (2, 1, 2, 0));
     Ok(())
 }

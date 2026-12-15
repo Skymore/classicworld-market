@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meter {
+    #[serde(skip)]
+    pub source: Option<(u32, u32)>,
     pub damage: u64,
     pub hits: u64,
     pub attacks: u64,
@@ -39,12 +41,15 @@ impl Meter {
 }
 #[derive(Default)]
 pub struct Battle {
+    pub samples: HashMap<u32, (usize, u32)>,
     party: HashMap<u32, i32>,
+    pub names: HashMap<u32, String>,
     pub mobs: HashMap<u32, u32>,
     pub credit: HashMap<u32, (f64, u32)>,
 }
 impl Battle {
     pub fn reset_map(&mut self) {
+        self.samples.clear();
         self.mobs.clear();
         self.credit.clear()
     }
@@ -57,7 +62,12 @@ impl Battle {
         if !matches!(d.get(2), Some(13 | 16 | 19)) {
             return;
         }
-        self.party = actor.and_then(|id| party(d, id)).unwrap_or_default();
+        let mut names = HashMap::new();
+        self.party = actor
+            .and_then(|id| party(d, id, &mut names))
+            .unwrap_or_default();
+        names.retain(|key, _| self.party.contains_key(key));
+        self.names = names;
     }
     pub fn member(&self, actor: Option<u32>, id: u32) -> bool {
         actor.is_some_and(|a| {
@@ -68,17 +78,40 @@ impl Battle {
                     .is_some_and(|c| self.party.get(&a) == Some(c))
         })
     }
-    pub fn spawn(&mut self, d: &[u8]) {
+    pub fn record(&mut self, hits: &Targets, active: Option<usize>, own: bool) {
+        if !hits.complete {
+            self.samples.clear();
+            return;
+        }
+        for &(id, damage) in &hits.entries[..hits.n] {
+            if !own {
+                self.samples.remove(&id);
+            } else if let Some((_, n)) = self
+                .samples
+                .get_mut(&id)
+                .filter(|(k, _)| Some(*k) == active && damage)
+            {
+                *n = n.saturating_add(1)
+            }
+        }
+    }
+    pub fn spawn(&mut self, d: &[u8], active: Option<usize>) {
         let id = word(d, 8);
         if (1..100_000_000).contains(&id) {
             if self.mobs.len() >= 4000 {
+                self.samples.clear();
                 self.mobs.clear()
             }
-            self.mobs.insert(word(d, 3), id);
+            let oid = word(d, 3);
+            if self.mobs.insert(oid, id).is_none() && short(d, 0) == 0x3c9 {
+                if let Some(n) = active {
+                    self.samples.insert(oid, (n, 0));
+                }
+            }
         }
     }
 }
-fn party(d: &[u8], me: u32) -> Option<HashMap<u32, i32>> {
+fn party(d: &[u8], me: u32, names: &mut HashMap<u32, String>) -> Option<HashMap<u32, i32>> {
     d.get(10)?;
     let start = match d[2] {
         13 if d[3] == 1 => 9,
@@ -127,12 +160,19 @@ fn party(d: &[u8], me: u32) -> Option<HashMap<u32, i32>> {
             {
                 return None;
             }
+            names.insert(id, std::str::from_utf8(&d[i + 6..p]).ok()?.into());
             prev = Some(i);
         }
     }
     rows.contains_key(&me).then_some(rows)
 }
-pub fn action(index: u16, d: &[u8]) -> Option<(u32, Meter)> {
+#[derive(Default)]
+pub struct Targets {
+    entries: [(u32, bool); 15],
+    n: usize,
+    complete: bool,
+}
+pub fn action(index: u16, d: &[u8], targets: &mut Targets) -> Option<(u32, Meter)> {
     let p = match index {
         26..=28 => 4,
         119 => 2,
@@ -148,7 +188,7 @@ pub fn action(index: u16, d: &[u8]) -> Option<(u32, Meter)> {
             casts: 1,
             ..Default::default()
         },
-        26 | 27 => attack(d, true).unwrap_or(Meter {
+        26 | 27 => attack(d, true, targets).unwrap_or(Meter {
             attacks: 1,
             partial: 1,
             ..Default::default()
@@ -161,7 +201,9 @@ pub fn action(index: u16, d: &[u8]) -> Option<(u32, Meter)> {
     };
     Some((skill, m))
 }
-pub fn attack(d: &[u8], own: bool) -> Option<Meter> {
+pub fn attack(d: &[u8], own: bool, targets: &mut Targets) -> Option<Meter> {
+    targets.n = 0;
+    targets.complete = false;
     let (mut p, n, tail) = if own {
         d.get(85)?;
         let len = short(d, 84) as usize;
@@ -199,12 +241,14 @@ pub fn attack(d: &[u8], own: bool) -> Option<Meter> {
         if word(d, p) == 0 || !(1..=30).contains(&count) {
             return None;
         }
+        let mut dealt = false;
         for i in 0..count {
             let a = start + 10 * i;
             let v = u64::from_le_bytes(d.get(a..a + 8)?.try_into().ok()?);
             if v > 1_000_000_000_000 {
                 return None;
             }
+            dealt |= v > 0;
             if own {
                 m.hits += 1;
                 m.damage += v;
@@ -214,10 +258,18 @@ pub fn attack(d: &[u8], own: bool) -> Option<Meter> {
                 m.party_damage += v
             }
         }
+        let oid = word(d, p);
+        if let Some((_, hit)) = targets.entries[..targets.n].iter_mut().find(|v| v.0 == oid) {
+            *hit |= dealt
+        } else {
+            targets.entries[targets.n] = (oid, dealt);
+            targets.n += 1;
+        }
         p += if own { 100 } else { 14 };
         p += count * 10;
     }
-    (p + tail == d.len()).then_some(m)
+    targets.complete = p + tail == d.len();
+    targets.complete.then_some(m)
 }
 pub fn combine(dst: &mut BTreeMap<u32, u64>, src: &BTreeMap<u32, u64>) {
     for (id, n) in src {
@@ -237,21 +289,32 @@ mod tests {
         d[125] = 5;
         d[133] = 2;
         d[136] = 8;
-        let m = action(26, &d).unwrap().1;
+        let mut seen = Targets::default();
+        let m = action(26, &d, &mut seen).unwrap().1;
+        let mut b = Battle::default();
+        b.samples.insert(5, (1, 0));
+        b.record(&seen, Some(1), true);
+        assert_eq!(b.samples[&5].1, 1);
+        d[136] = 0;
+        attack(&d, true, &mut seen).unwrap();
+        b.record(&seen, Some(1), true);
+        assert_eq!(b.samples[&5].1, 1);
+        b.record(&seen, Some(1), false);
+        assert!(b.samples.is_empty());
         assert_eq!((m.damage, m.hits, m.misses), (8, 2, 1));
         for i in 0..d.len() {
-            assert!(attack(&d[..i], true).is_none())
+            assert!(attack(&d[..i], true, &mut seen).is_none())
         }
-        assert_eq!(action(28, &d).unwrap().1.partial, 1);
+        assert_eq!(action(28, &d, &mut seen).unwrap().1.partial, 1);
         let mut r = vec![0; 87];
         r[..2].copy_from_slice(&0x2a8u16.to_le_bytes());
         r[51] = 1;
         r[63] = 1;
         r[67] = 1;
         r[71] = 42;
-        assert_eq!(attack(&r, false).unwrap().party_damage, 42);
+        assert_eq!(attack(&r, false, &mut seen).unwrap().party_damage, 42);
         r.push(0);
-        assert!(attack(&r, false).is_none());
+        assert!(attack(&r, false, &mut seen).is_none());
     }
     #[test]
     fn membership_requires_complete_self_and_channel() {
@@ -269,6 +332,7 @@ mod tests {
         let mut b = Battle::default();
         b.update(&d, Some(11));
         assert!(b.member(Some(11), 12));
+        assert_eq!(b.names[&12], "X");
         d[128] = 6;
         b.update(&d, Some(11));
         assert!(!b.member(Some(11), 12));

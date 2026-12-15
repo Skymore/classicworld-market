@@ -19,12 +19,16 @@ use windows::{
 };
 use windows_sys::Win32::{Foundation::HWND as Handle, UI::WindowsAndMessaging::*};
 pub const WORKSPACE: &str = "http://127.0.0.1:17872/";
-const ROOT: &str = "https://onebanana.invalid/";
+// The site allows embedded views under loopback parents. Both origins
+// are fully served by this WebView, on distinct ports, with no listeners.
+const ROOT: &str = "http://127.0.0.1:17871/";
 const ASSETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 const LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/loader.bin"));
 pub const MESSAGE: u32 = WM_APP + 28;
 struct View {
     host: Handle,
+    overlay: bool,
+    zoom: Cell<f64>,
     controller: ICoreWebView2Controller,
     view: ICoreWebView2,
 }
@@ -41,6 +45,9 @@ pub fn mounted() -> bool {
 pub fn testing() -> bool {
     TEST.get()
 }
+pub fn public_probe() -> bool {
+    cfg!(debug_assertions) && testing() && std::env::var("CW_TEST_PUBLIC").as_deref() == Ok("1")
+}
 pub fn success() -> bool {
     PROBE.get() == 3
 }
@@ -53,12 +60,33 @@ fn response(path: &str) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>
             Cow::Borrowed(include_bytes!("native.js")),
         ));
     }
-    let i = ASSETS.binary_search_by_key(&path, |a| a.0).ok()?;
+    let Ok(i) = ASSETS.binary_search_by_key(&path, |a| a.0) else {
+        // Future IDs may be absent in a given offline asset set. Do not
+        // substitute the icon of another known monster or issue a web request.
+        let key = path
+            .strip_prefix("grind-icons/monsters/")
+            .or_else(|| path.strip_prefix("grind-icons/skills/"))?
+            .strip_suffix(".png")?;
+        if !(1..=10).contains(&key.len()) || !key.bytes().all(|x| x.is_ascii_digit()) {
+            return None;
+        }
+        return Some(("image/svg+xml",Cow::Borrowed(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#f8e9be" stroke="#986233" stroke-width="1.5" d="M12 2 22 8v8l-10 6-10-6V8z"/><path stroke-linecap="round" stroke="#744325" stroke-width="2.2" fill="none" d="M9 9a3 3 0 1 1 5 2l-2 2v.5M12 16.8v.2"/></svg>"##)));
+    };
     let data = ASSETS[i].1;
+    if path == "web/css/client.css" {
+        let mut css = data.to_vec();
+        css.extend_from_slice(include_bytes!("workspace.css"));
+        return Some(("text/css", Cow::Owned(css)));
+    }
     if path == "web/index.html" {
         if testing() {
             let text=std::str::from_utf8(data).ok()?.replace("</body>",r#"<script>
-            const ready=setInterval(()=>{const app=document.querySelector('[data-client-pane]');if(app&&app.querySelector('[data-account-pane]')){clearInterval(ready);window.parent.postMessage({probe:app.dataset.clientPane},'https://onebanana.invalid');}},100);
+            if(location.pathname==='/watch'){
+               fetch('/api/v1/account?stats=0').then(r=>r.json()).then(profile=>{
+                const poll=setInterval(()=>{if(profile.sync_scope==='watch' && document.querySelector('.watch-page')){clearInterval(poll);window.parent.postMessage({probe:'watch'},'http://127.0.0.1:17871');}},100);
+               });
+            }
+            const ready=setInterval(()=>{const app=document.querySelector('[data-client-pane]');if(app&&app.querySelector('[data-account-pane], [data-native-start]')){clearInterval(ready);window.parent.postMessage({probe:app.dataset.clientPane},'http://127.0.0.1:17871');}},100);
             </script></body>"#);
             return Some(("text/html; charset=utf-8", Cow::Owned(text.into_bytes())));
         }
@@ -68,12 +96,22 @@ fn response(path: &str) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>
         "html" => {
             let html = std::str::from_utf8(data).ok()?.replace(
                 "</head>",
-                if testing() {
+                if public_probe() {
+                    r#"<script src="/native.js" data-test="public"></script></head>"#
+                } else if testing() {
                     "<script src=\"/native.js\" data-test=\"1\"></script></head>"
                 } else {
                     "<script src=\"/native.js\"></script></head>"
                 },
             );
+            let html = if path == "index.html" {
+                html.replace(
+                    "</head>",
+                    &format!("<style>{}</style></head>", include_str!("desktop.css")),
+                )
+            } else {
+                html
+            };
             return Some(("text/html; charset=utf-8", Cow::Owned(html.into_bytes())));
         }
         "js" => "application/javascript",
@@ -223,7 +261,11 @@ unsafe fn create(
     let e = env.clone();
     view.cast::<ICoreWebView2_22>()?
         .AddWebResourceRequestedFilterWithRequestSourceKinds(
-            w!("https://onebanana.invalid/*"),
+            if testing() && !public_probe() {
+                w!("*")
+            } else {
+                w!("http://127.0.0.1:17871/*")
+            },
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
         )?;
@@ -239,8 +281,9 @@ unsafe fn create(
  let url=CoTaskMemPWSTR::from(p).to_string();
  let path=url.split('?').next().unwrap_or("");
  let asset=if let Some(local)=path.strip_prefix(WORKSPACE){
+   if local.starts_with("api/"){return crate::watch::handle(&e,&a,&url[WORKSPACE.len()-1..])}
    match local{
-      "client/account"|"client/sweep"=>response("web/index.html"),
+      "watch"|"client/account"|"client/sweep"=>response("web/index.html"),
       x if x.starts_with("web/")=>response(x),
       _=>None,
    }
@@ -265,7 +308,9 @@ unsafe fn create(
                 let mut raw = PWSTR::null();
                 a.WebMessageAsJson(&mut raw)?;
                 let msg = CoTaskMemPWSTR::from(raw).to_string();
-                if msg.len() <= 262144 {
+                if msg.len() <= 262144
+                    || (msg.len() <= 1410000 && !overlay && msg.contains("\"report_bug\""))
+                {
                     if let Ok(req) = serde_json::from_str::<Value>(&msg) {
                         PENDING.with_borrow_mut(|q| {
                             if q.len() < 64 {
@@ -282,6 +327,8 @@ unsafe fn create(
     )?;
     let x = View {
         host: h,
+        overlay,
+        zoom: Cell::new(1.0),
         controller,
         view,
     };
@@ -290,10 +337,28 @@ unsafe fn create(
     x.view.Navigate(PCWSTR(wide(&url).as_ptr()))?;
     Ok(x)
 }
+fn fit_zoom(width: i32, height: i32, dpi: u32) -> f64 {
+    let logical = 96. / f64::from(dpi.max(1));
+    ((width as f64 / 880.).min(height as f64 / 620.) * logical).clamp(0.25, 1.)
+}
+#[test]
+fn compact_work_area() {
+    assert_eq!(fit_zoom(880, 740, 96), 1.);
+    assert_eq!(fit_zoom(1320, 1110, 144), 1.);
+    assert!(fit_zoom(1366, 720, 120) < 1.);
+    assert!(fit_zoom(736, 520, 96) * 880. <= 736.);
+}
 impl View {
     unsafe fn resize(&self) {
         let mut r = std::mem::zeroed();
         GetClientRect(self.host, &mut r);
+        if !self.overlay && r.right > 0 && r.bottom > 0 {
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.host);
+            let zoom = fit_zoom(r.right, r.bottom, dpi);
+            if zoom != self.zoom.get() && self.controller.SetZoomFactor(zoom).is_ok() {
+                self.zoom.set(zoom);
+            }
+        }
         let _ = self.controller.SetBounds(RECT {
             left: 0,
             top: 0,
@@ -322,6 +387,7 @@ pub unsafe fn resize(h: Handle) {
     })
 }
 pub unsafe fn close() {
+    crate::watch::close();
     let list = VIEWS.take();
     for x in list {
         let _ = x.controller.Close();
@@ -329,10 +395,16 @@ pub unsafe fn close() {
     CoUninitialize();
 }
 pub fn post(overlay: bool, msg: Value) {
+    post_encoded(overlay, wide(&msg.to_string()))
+}
+pub fn post_encoded(overlay: bool, data: Vec<u16>) {
+    if data.last() != Some(&0) {
+        return;
+    }
     let view = VIEWS.with_borrow(|v| v.get(usize::from(overlay)).map(|x| x.view.clone()));
     if let Some(v) = view {
         unsafe {
-            let _ = v.PostWebMessageAsJson(PCWSTR(wide(&msg.to_string()).as_ptr()));
+            let _ = v.PostWebMessageAsJson(PCWSTR(data.as_ptr()));
         }
     }
 }
@@ -347,8 +419,20 @@ pub unsafe fn receive(h: Handle) {
     if testing() && m["method"] == "snapshot" {
         if let Some(folder) = std::env::var_os("CW_UI_TEST_DIR") {
             let file = match m["name"].as_str() {
+                Some("watch") if public_probe() => "watch.png",
+                Some("home") if public_probe() => "home.png",
+                Some("dex") if public_probe() => "dex.png",
+                Some("selling") if public_probe() => "selling.png",
+                Some("tools") if public_probe() => "tools.png",
+                Some("board") if public_probe() => "board.png",
+                Some("all") if public_probe() => "all.png",
                 Some("scan") => "scan.png",
+                Some("account") => "account.png",
+                Some("sweep") => "sweep.png",
                 Some("settings") => "settings.png",
+                Some("live") => "live.png",
+                Some("history") => "history.png",
+                Some("run") => "run.png",
                 _ => return,
             };
             let path = std::path::PathBuf::from(folder).join(file);
@@ -358,6 +442,7 @@ pub unsafe fn receive(h: Handle) {
                 }
             }
         }
+        post(false, json!({"captured":m["name"]}));
         return;
     }
     if testing() && m["method"] == "tested" {
@@ -373,6 +458,10 @@ pub unsafe fn receive(h: Handle) {
         return;
     }
     let Some(id) = m["id"].as_u64() else { return };
+    if !o && !testing() && (crate::services::dispatch(id, &m) || crate::cloud::dispatch(h, id, &m))
+    {
+        return;
+    }
     let result = crate::desktop::command(
         h,
         o,
@@ -390,7 +479,18 @@ pub unsafe fn receive(h: Handle) {
 }
 #[test]
 fn only_compiled_resources() {
+    assert!(ROOT.starts_with("http://127.0.0.1:") && ROOT != WORKSPACE);
+    assert!(include_str!("native.js").contains(ROOT.trim_end_matches('/')));
     assert!(response("index.html").is_some());
+    assert_eq!(
+        response("grind-icons/monsters/1.png").unwrap().0,
+        "image/png"
+    );
+    assert_eq!(
+        response("grind-icons/monsters/4294967295.png").unwrap().0,
+        "image/svg+xml"
+    );
+    assert!(response("grind-icons/monsters/../1.png").is_none());
     assert!(response("../settings.json").is_none());
     assert!(response("https://mxd.ruit.me").is_none());
 }

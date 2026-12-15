@@ -37,6 +37,40 @@ fn check(rc: i32) -> io::Result<()> {
         Ok(())
     }
 }
+fn price_path(path: &str) -> bool {
+    let Some(query) = path.strip_prefix("/api/v1/grind/prices?ids=") else {
+        return false;
+    };
+    let Some((items, tail)) = query.split_once("&maps=") else {
+        return false;
+    };
+    let Some((maps, mobs)) = tail.split_once("&mobs=") else {
+        return false;
+    };
+    query.len() <= 3100
+        && ![items, maps, mobs].iter().all(|s| s.is_empty())
+        && [items, maps, mobs].into_iter().all(|s| {
+            s.is_empty()
+                || s.split(',').count() <= 100
+                    && s.split(',').all(|v| {
+                        v.bytes().all(|b| b.is_ascii_digit())
+                            && v.parse::<u32>()
+                                .is_ok_and(|id| (1..1_000_000_000).contains(&id))
+                    })
+        })
+}
+#[test]
+fn prices_require_three_numeric_lists() {
+    assert!(price_path("/api/v1/grind/prices?ids=1,2&maps=3&mobs="));
+    for path in [
+        "ids=&maps=&mobs=",
+        "ids=1&maps=4&mobs=3&x=0",
+        "ids=x&maps=&mobs=",
+        "ids=1&maps=0&mobs=2",
+    ] {
+        assert!(!price_path(&format!("/api/v1/grind/prices?{path}")))
+    }
+}
 pub fn request(
     host: &str,
     path: &str,
@@ -53,20 +87,19 @@ pub fn request(
     }
     let mut header = String::from("Cache-Control: no-cache\r\n");
     if token.is_none() && !body.is_empty() {
-        if host != "mxd.ruit.me" || path != "/api/v1/register" || body != b"{}" {
+        if host != "mxd.ruit.me"
+            || (path != "/api/v1/device/token" && (path != "/api/v1/register" || body != b"{}"))
+        {
             return Err("无效的注册请求".into());
         }
         header.push_str("Content-Type: application/json\r\n");
     }
     if let Some(t) = token {
         if host != "mxd.ruit.me"
-            || !(matches!(path, MARKET | BATCH | GRIND | ROSTER) && !body.is_empty()
-                || body.is_empty()
-                    && path
-                        .strip_prefix("/api/v1/grind/prices?ids=")
-                        .is_some_and(|v| {
-                            !v.is_empty() && v.bytes().all(|x| x.is_ascii_digit() || x == b',')
-                        }))
+            || !(body.is_empty() && crate::watch::collector_path(path)
+                || crate::cloud::route(path, !body.is_empty())
+                || matches!(path, MARKET | BATCH | GRIND | ROSTER) && !body.is_empty()
+                || body.is_empty() && price_path(path))
             || !(30..=512).contains(&t.len())
             || !t.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -87,7 +120,11 @@ pub fn request(
             null(),
             0,
         ))?;
-        check(WinHttpSetTimeouts(s.0, 5000, 8000, 12000, 15000))?;
+        if crate::cloud::route(path, !body.is_empty()) {
+            check(WinHttpSetTimeouts(s.0, 3000, 4000, 4000, 6000))?;
+        } else {
+            check(WinHttpSetTimeouts(s.0, 5000, 8000, 12000, 15000))?;
+        }
         let conn = handle(WinHttpConnect(s.0, wide(host).as_ptr(), 443, 0))?;
         let req = handle(WinHttpOpenRequest(
             conn.0,
@@ -173,25 +210,34 @@ pub fn enqueue(dir: &Path, v: &Value, now: f64) -> Result<()> {
     if !screen && (id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err("观测编号无效".into());
     }
-    store(dir, id, &serde_json::to_vec(&clean)?)
+    if store(dir, id, &serde_json::to_vec(&clean)?)? && dir.ends_with("pending") {
+        crate::desktop::queued(clean["items"].as_array().map_or(0, Vec::len), now);
+    }
+    Ok(())
 }
 pub fn enqueue_extra(dir: &Path, event: &Evidence, t: f64) -> Result<()> {
     event.clean(t)?;
-    store(dir, &event.filename(), &serde_json::to_vec(event)?)
+    store(dir, &event.filename(), &serde_json::to_vec(event)?).map(|_| ())
 }
-fn store(dir: &Path, id: &str, data: &[u8]) -> Result<()> {
+fn store(dir: &Path, id: &str, data: &[u8]) -> Result<bool> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.json"));
     if path.exists() || path.with_extension("sent").exists() {
-        return Ok(());
+        return Ok(false);
     }
     let tmp = path.with_extension(format!("{}.part", std::process::id()));
     let mut f = File::create_new(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(tmp, path)?;
-    Ok(())
+    let result = (|| -> Result<bool> {
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(true)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 const MARKET: &str = "/api/v1/observations";
 const BATCH: &str = "/api/v1/observations/batch";
@@ -352,6 +398,9 @@ pub fn upload(
             1024 * 1024,
         )?)?)
     })?;
+    if dir.ends_with("pending") {
+        crate::desktop::uploaded(n);
+    }
     Ok(format!("官网确认了 {n} 条记录"))
 }
 #[cfg(test)]

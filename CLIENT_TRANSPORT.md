@@ -1,6 +1,6 @@
 # Windows 客户端采集和离线验证
 
-## OneBanana 独立 Rust 测试版 v0.8.38
+## OneBanana 独立 Rust 测试版 v0.8.39
 
 [本机使用说明](client-rust/desktop/README.md) 记录本机兼容性结果及缺口。新入口在 `client-rust/desktop`，依赖传输库时关闭默认的 Python 适配层。Winsock 和可选的系统 Packet Monitor 独立会话输出到同一条连接状态机，无需 WinDivert。只有进程所有权确认的流才进入解码。新 SYN 触发所有权刷新，不缓存未确认的载荷。协议、背包、账本、重算、读屏、上传、更新和 Win32 窗口分别放在独立模块。既有 Python 包保留供兼容性对照。
 
@@ -13,6 +13,14 @@ cargo clippy --locked --manifest-path client-rust/desktop/Cargo.toml --all-targe
 ```
 
 三个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 仅传入本机刚构建的可信测试包绝对路径，测试会解压并启动其中的隐藏窗口自检，校验正确与错误的启动信号。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+
+### v0.8.39 设备授权、扫货与实时明细
+
+- account 处理浏览器授权、回环回调校验和本机凭据保护。cloud 异步刷新设备和扫货状态，watch 仅转发关注页所需请求。WebView2 通过请求拦截区分主界面与嵌入页，两者不监听固定 TCP 端口。登录时临时打开本机回调端口。
+- buyer、checkout、priority 和 purchase 处理本机同意、租约、规则、优先目标与结算。普通扫描不购买。diagnostics 处理限时只读会话。services 处理历史、对比、分享、反馈与标定。实际联网、购买和授权边界见包内说明。
+- 回放版本 r28-2026-12-15。wire 处理缺少 SYN 时分片到达的握手。repair 核对历史分段。details、party 与 timeline 维护有界的实时明细，回放汇总和批量修复省略实时图表，恢复摘要通过单个后台写任务保存。
+- --self-test 用隔离数据加载原版 React 主界面与悬浮窗。可将 CW_UI_TEST_DIR 设为本机空目录，输出 scan、settings、live、history、run、sweep、account 七张 PNG，CW_TEST_LINKED=1 可显示模拟授权态。--check-loopback 检查 16 条主动转接路径。纯被动 IPv6 回环仍有缺口。未验证特定商业加速器。
+- 保留 Python 版作离线对照。没有发布正式版或更改网站服务。
 
 ### v0.8.38 旧版界面
 

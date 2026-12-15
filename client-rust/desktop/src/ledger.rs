@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy)]
 pub enum Event {
     Gain(u64),
+    Loss(u64),
     Money(u64),
     Spent(u64),
     Item(u32, u64),
@@ -32,6 +33,7 @@ pub struct Ledger {
     last: f64,
     paused_at: Option<f64>,
     manual: bool,
+    map_pause: bool,
     parts: Vec<usize>,
     staged: VecDeque<(f64, Event)>,
     gains: VecDeque<f64>,
@@ -42,13 +44,25 @@ pub struct Segment {
     #[serde(skip)]
     pub actor: Option<u32>,
     pub combat: Meter,
+    #[serde(skip)]
+    pub team: crate::party::Team,
     pub gear: Vec<crate::gear::Piece>,
     pub loot: BTreeMap<u32, u64>,
     pub consumption: BTreeMap<u32, u64>,
     pub mobs: BTreeMap<u32, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub distribution: BTreeMap<u32, BTreeMap<u32, u64>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub finds: Vec<(f64, u32, Option<bool>)>,
     pub skills: BTreeMap<u32, u64>,
     pub active: f64,
-    #[serde(skip)]
+    pub track: crate::timeline::Track,
+    pub lost: u64,
+    pub deaths: u64,
+    pub hp_drops: u64,
+    pub bridged: u64,
+    pub pet_uses: u64,
+    pub casts: BTreeMap<u32, u64>,
     pub indices: Vec<usize>,
     // Local identity of one continuous run, before splitting by map.
     #[serde(skip)]
@@ -72,6 +86,10 @@ impl std::fmt::Debug for Ledger {
     }
 }
 impl Segment {
+    pub fn net_exp(&self) -> i64 {
+        (i128::from(self.exp) - i128::from(self.lost)).clamp(i64::MIN.into(), i64::MAX.into())
+            as i64
+    }
     pub fn duration(&self) -> f64 {
         (self.last - self.start).max(0.)
     }
@@ -126,6 +144,7 @@ impl Ledger {
         if let Some(i) = self.active.take() {
             parts[i].last = t;
             self.paused_at = Some(t);
+            self.map_pause = false;
         }
     }
     fn finish(&mut self, parts: &[Segment], runs: &mut Vec<Segment>, min: u32) {
@@ -181,10 +200,26 @@ impl Ledger {
 impl Segment {
     pub fn absorb(&mut self, seg: &Self) {
         self.combat.merge(seg.combat);
+        self.team.merge(&seg.team);
+        self.lost = self.lost.saturating_add(seg.lost);
+        self.deaths += seg.deaths;
+        self.hp_drops += seg.hp_drops;
+        self.bridged += seg.bridged;
+        self.pet_uses += seg.pet_uses;
+        combine(&mut self.casts, &seg.casts);
         self.gear.extend_from_slice(&seg.gear);
         combine(&mut self.loot, &seg.loot);
         combine(&mut self.consumption, &seg.consumption);
         combine(&mut self.mobs, &seg.mobs);
+        for (mob, counts) in &seg.distribution {
+            combine(self.distribution.entry(*mob).or_default(), counts)
+        }
+        self.finds.extend(
+            seg.finds
+                .iter()
+                .take(512usize.saturating_sub(self.finds.len()))
+                .copied(),
+        );
         combine(&mut self.skills, &seg.skills);
         self.indices.extend_from_slice(&seg.indices);
         self.active += seg.active;
@@ -199,9 +234,25 @@ impl Segment {
     }
 }
 impl Stats {
+    pub fn active_index(&self, actor: Option<u32>) -> Option<usize> {
+        self.ledgers.get(&actor?)?.active
+    }
     pub fn phase(&self, actor: Option<u32>) -> Option<bool> {
         let l = self.ledgers.get(&actor?)?;
         (!l.parts.is_empty()).then_some(l.active.is_some())
+    }
+    pub fn pause_reason(&self, actor: Option<u32>) -> Option<&'static str> {
+        let l = self.ledgers.get(&actor?)?;
+        if l.active.is_some() || l.parts.is_empty() {
+            return None;
+        }
+        Some(if l.manual {
+            "manual"
+        } else if l.map_pause {
+            "map"
+        } else {
+            "idle"
+        })
     }
     pub fn current_run(&self, t: f64) -> Option<Segment> {
         let l = self
@@ -209,6 +260,19 @@ impl Stats {
             .values()
             .filter(|l| !l.parts.is_empty())
             .max_by(|a, b| a.last.total_cmp(&b.last))?;
+        self.assemble(l, t)
+    }
+    pub fn live_runs(&self, t: f64) -> Vec<Segment> {
+        let mut runs = self
+            .ledgers
+            .values()
+            .filter(|l| !l.parts.is_empty())
+            .filter_map(|l| self.assemble(l, t))
+            .collect::<Vec<_>>();
+        runs.sort_by(|a, b| b.last.total_cmp(&a.last));
+        runs
+    }
+    fn assemble(&self, l: &Ledger, t: f64) -> Option<Segment> {
         let mut run = Segment {
             level: self.level,
             job: self.job,
@@ -221,6 +285,7 @@ impl Stats {
                 run.start = seg.start;
             }
             run.map = seg.map;
+            run.indices.push(i);
             run.absorb(seg);
             run.active += if l.active == Some(i) {
                 (t.min(l.last + f64::from(self.rules.idle_seconds)) - seg.start).max(0.)
@@ -268,7 +333,13 @@ impl Stats {
         let Some(gap) = total.checked_sub(previous).filter(|x| *x > 0) else {
             return;
         };
-        self.segments[n].exp = self.segments[n].exp.saturating_add(gap);
+        let part = &mut self.segments[n];
+        part.exp = part.exp.saturating_add(gap);
+        part.bridged = part.bridged.saturating_add(gap);
+        if !self.totals_only {
+            part.track.push(part.last, Event::Gain(gap));
+            part.team.push(part.last, Event::Gain(gap));
+        }
         self.exp = self.exp.saturating_add(gap);
         self.exp_bridged = self.exp_bridged.saturating_add(gap);
     }
@@ -434,7 +505,8 @@ impl Stats {
                 l.anchor = None
             }
             if new_session || l.map != Some(map) {
-                l.pause(&mut self.segments, t)
+                l.pause(&mut self.segments, t);
+                l.map_pause = true;
             }
             l.staged.clear();
             l.gains.clear();
@@ -451,7 +523,7 @@ impl Stats {
             self.apply(n, t, event);
             return;
         }
-        if matches!(event,Event::Action(_,m) if m.hp_lost>0) {
+        if matches!(event, Event::Loss(_)) || matches!(event,Event::Action(_,m) if m.hp_lost>0) {
             return;
         }
         l.gains
@@ -496,7 +568,15 @@ impl Stats {
     fn apply(&mut self, n: usize, when: f64, e: Event) {
         let seg = &mut self.segments[n];
         seg.last = when;
+        if !self.totals_only {
+            seg.track.push(when, e);
+            seg.team.push(when, e);
+        }
         match e {
+            Event::Loss(n) => {
+                seg.lost = seg.lost.saturating_add(n);
+                seg.deaths += 1;
+            }
             Event::Map(..) => {}
             Event::Gain(g) => {
                 self.exp = self.exp.saturating_add(g);
@@ -533,13 +613,20 @@ impl Stats {
                 seg.used += m;
                 *self.consumption.entry(id).or_default() += m;
                 if pet {
+                    seg.pet_uses += m;
                     self.pet_used += m
                 }
             }
             Event::Action(skill, meter) => {
                 seg.combat.merge(meter);
                 self.combat.merge(meter);
-                if meter.casts + meter.attacks > 0 {
+                if meter.hp_lost > 0 {
+                    seg.hp_drops += 1;
+                }
+                if meter.casts > 0 {
+                    *seg.casts.entry(skill).or_default() += meter.casts;
+                }
+                if meter.attacks > 0 {
                     *seg.skills.entry(skill).or_default() += 1;
                 }
             }
@@ -630,8 +717,10 @@ fn reconnect_accounts_once_and_never_across_maps() {
     update(&mut s, 7., 8);
     assert_eq!((s.mesos, s.mesos_spent, s.estimated_changes), (2, 4, 2));
     s.control("pause", 8.);
+    assert_eq!(s.pause_reason(a), Some("manual"));
     update(&mut s, 9., 19);
     s.control("resume", 10.);
+    assert_eq!(s.pause_reason(a), None);
     update(&mut s, 11., 30);
     update(&mut s, 3700., 60);
     s.account(a, 3701., Event::Map(2, true));

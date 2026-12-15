@@ -1,0 +1,139 @@
+/* OneBanana host only. Keep the original market palette and controls. */
+html:not([data-theme=dark]) {
+  --sheet: #f6ebd1;
+  --sheet-hi: #fff9eb;
+  --rule: #dac79f;
+  --ink-3: #665844;
+  --bar: #365d89;
+  --edge: #453929;
+  --hard: 0 2px 0 #66533540;
+}
+.desktop-app { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif }
+.app-header { padding: 0 12px 0 22px; gap: 10px; background: var(--sheet-hi) }
+.app-brand strong { letter-spacing: -.02em; font-size: 16px }
+.app-brand .app-site { font-size: 10px; letter-spacing: .03em }
+.app-tabs { gap: 10px; margin-left: 5px }
+.app-tabs .tab-group { gap: 6px }
+.app-tabs .tab-group.client { padding-left: 11px }
+.app-tabs button { padding-inline: 6px; color: var(--ink-2) }
+.app-tabs button[aria-pressed=true] {
+  background: linear-gradient(transparent 40%, color-mix(in srgb,var(--maple) 9%,transparent));
+  color: var(--maple-ink)
+}
+.app-tabs button:hover, .mode-tabs button:hover { background-color: var(--sheet); color: var(--ink) }
+.header-tools { gap: 8px }
+.window-controls { padding-left: 7px }
+.app-footer { font-size: 12px; padding: 10px 0; color: var(--ink-2) }
+.app-footer kbd { font: 600 11px "Segoe UI"; padding: 1px 6px; box-shadow: 0 1px var(--rule) }
+.app-footer summary:hover { color: var(--maple-ink) }
+.desktop-main .stall-bar h2, .mode-tabs button { font-size: 14px; letter-spacing: 0 }
+.scan-main .stall-bar { min-height: 39px; padding-inline: 16px }
+.stall-bar .connection,.stall-bar .phase,.stall-bar .bar-meta { font-size: 12px }
+.stall-bar .connection { padding-right: 0 }
+.stall-bar .connection i { height: 7px; width: 7px }
+.scan-body { padding: 15px 18px 17px }
+.mode-tabs { gap: 24px; margin-bottom: 13px }
+.field-label { font-size: 12px; margin-bottom: 6px; color: var(--ink-2); font-weight: 600 }
+.window-picker { border-color: var(--ink-3); border-radius: 3px; box-shadow: none }
+.window-picker:focus-within { outline: 2px solid var(--mark); outline-offset: 2px }
+.window-picker select { padding-block: 9px }
+.window-picker .refresh { background: var(--sheet); height: 39px; color: var(--bar-text) }
+.scan-actions { gap: 16px; margin-top: 14px }
+.scan-actions .action-note { margin-left: 0; font-size: 12px }
+.scan-actions .ui-btn { font-size: 14px; min-width: 122px; border-radius: 3px }
+.scan-actions .ui-btn.primary:disabled {
+  opacity: 1; box-shadow: none; color: var(--ink-3); border: 1px solid var(--rule);
+  background-color: var(--sheet-lo); padding-block: 9px
+}
+.scan-panel .metrics { background: var(--sheet-hi); padding: 14px 0 }
+.metrics>div { padding-inline: 18px }
+.metrics>div>span { gap: 7px; color: var(--ink-2); font-size: 13px }
+.metrics>div>span svg { color: var(--bar-text); width: 16px; height: 16px }
+.metrics strong { color: var(--bar-text); font-size: 27px; margin-top: 3px }
+.metrics strong small { font-size: 12px; margin-left: 5px; color: var(--ink-3) }
+.activity-list { background: var(--sheet-hi); padding-inline: 18px }
+.activity { padding-block: 8px; font-size: 13px }
+.activity time { font-size: 12px }
+.activity-empty {
+  min-height: 100%; display: flex; flex-direction: column; align-items:center;
+  justify-content:center; gap: 13px; padding: 12px; font-size: 14px; color: var(--ink-3)
+}
+.activity-empty::before {
+  content:""; width: 116px; height: 44px;
+  background: url("/brand.svg") center/40px 42px no-repeat,
+     linear-gradient(var(--rule),var(--rule)) left center / 26px 1px no-repeat,
+     linear-gradient(var(--rule),var(--rule)) right center / 26px 1px no-repeat
+}
+.grind-head .grind-tabs button { font-size: 13px }
+.grind-settings .well { gap: 11px; padding-bottom: 14px }
+.grind-settings .well > *:not(.well-h) { margin-inline: 15px }
+.grind-settings .well-h { font-size: 14px; padding-inline: 15px; color: var(--bar-text) }
+.grind-presets { gap: 12px }
+.grind-preset { border-radius: 4px; overflow: hidden; border: 1px solid var(--rule) }
+.grind-preset > b { padding: 8px 12px; font-size: 14px }
+.grind-preset[aria-checked=true] { border-color: var(--mark); box-shadow: 0 0 0 1px var(--mark) }
+.grind-preset[aria-checked=true]>b { color: var(--bar-ink); background: var(--bar) }
+.grind-preset[aria-checked=true]>b::before { border-color: #fff; background: radial-gradient(#fff 43%,transparent 48%) }
+.grind-preview:not(.wide) {
+  height: 235px; align-items: center; padding: 10px;
+  background: linear-gradient(145deg,#6a889e,#455e78)
+}
+.grind-preview:not(.wide)>span { transform: scale(var(--preview-scale,1)) }
+.grind-settings .grind-field, .grind-settings .check { font-size: 13px }
+.grind-settings input[type=checkbox] { width: 15px; height: 15px }
+.grind-settings input[type=range] { min-width: 185px }
+@media(max-width:860px), (min-width:861px) and (max-width:1010px) {
+  html[lang=en] .app-brand strong, html[lang=ko] .app-brand strong { font-size:14px }
+  html[lang=en] .app-tabs button, html[lang=ko] .app-tabs button { padding-inline: 3px; font-size: 12px }
+}
+@media(max-width:860px) {
+  .app-tabs .tab-group { gap: 3px }
+  .app-tabs button { padding-inline: 3px }
+  .app-header { gap: 6px; padding-inline: 12px }
+  .app-footer { font-size: 11px; margin-inline: 14px }
+}
+@media(max-height:650px) {
+  .scan-body { padding: 9px 14px }
+  .mode-tabs,.scan-actions { margin-block: 5px }
+  .scan-panel .metrics { padding: 7px 0 }
+  .activity-empty::before { display:none }
+}
+
+/* Live metrics share the same surface and tabular figures as the scan view.
+   Space around each chart accommodates its outermost point and peak label. */
+.grind-body { scrollbar-width:thin; scrollbar-color:var(--rule) transparent }
+.grind-body:has(>.grind-who) { gap:9px; padding-right:4px }
+.grind-body .grind-who { flex-wrap:wrap; align-items:center; column-gap:14px }
+.grind-who b { color:var(--bar-text); font-size:17px }
+.grind-who span { font-size:13px }
+.grind-tile,.grind-rate-panels .rate-metrics {
+  border:1px solid var(--rule); border-radius:3px;
+  box-shadow:0 1px 0 var(--bevel-lo); background:var(--sheet-hi)
+}
+.grind-tile { padding:8px 12px; gap:0 }
+.grind-tile small,.grind-tile span { font-size:12px }
+.grind-tile b { color:var(--bar-text); line-height:1.35 }
+.grind-rate-panels { gap:9px; margin:0 }
+.grind-rate-panels .rate-metrics { padding:9px 14px 10px }
+.grind-rate-panels .rate-title { font-size:14px; font-weight:650; color:var(--bar-text) }
+.grind-rate-panels .rate-values { margin-top:6px }
+.grind-rate-panels .rate-values small { font-size:12px; color:var(--ink-3); opacity:1 }
+.grind-rate-panels .rate-values b { font-size:17px }
+.grind-rate-panels .rate-chart { color:var(--bar-text) }
+html[data-theme=dark] .grind-rate-panels :is(.rate-values>div:nth-child(2) b,.rate-peak,.rate-metrics.folded>span:nth-of-type(1) b) { color:#ffd27a }
+.grind-accounts .well-h,.grind-combat .party-heading { color:var(--bar-text); background:var(--sheet) }
+.grind-accounts .grind-account-row { grid-template-columns:24px minmax(0,1fr) auto auto; gap:7px }
+.grind-accounts .grind-account-row .quantity { color:var(--ink-3); min-width:28px }
+.grind-accounts .grind-account-row .amount { min-width:48px }
+.grind-body .grind-combat th { font-size:12px; padding:6px 9px; color:var(--ink-2) }
+.grind-combat .ov-team-row.own td { background:color-mix(in srgb,var(--bar) 6%,var(--sheet-hi)) }
+.grind-history-panel .gh-row { font-size:13px; font-variant-numeric:tabular-nums }
+.grind-history-panel .gh-row .who b + small { margin-left:6px }
+.grind-history-panel .gh-row .who small { color:var(--ink-3);font-size:12px }
+.grind-run-page .grind-back:focus-visible, .grind-history-panel .gh-row:focus-visible {
+  outline:2px solid var(--bar-text);outline-offset:-2px
+}
+.grind-history-panel button.gh-row:hover { background:var(--sheet-hi) }
+.grind-history-panel .gh-row.head { font-size:12px; color:var(--ink-2); background:var(--sheet-lo) }
+.grind-run-page .grind-back { font-weight:600; color:var(--bar-text); padding:3px 0 }
+.grind-run-page .ui-btn.primary { border-radius:3px }

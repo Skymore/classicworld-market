@@ -4,6 +4,9 @@ use crate::business::{short, word};
 use std::collections::HashMap;
 #[derive(Default)]
 struct Pet {
+    item: u32,
+    level: u8,
+    name: String,
     closeness: u16,
     full: u8,
     last: Option<f64>,
@@ -44,6 +47,15 @@ impl Pets {
                         pet.home = None
                     }
                 }
+                pet.item = word(d, p + 1);
+                pet.level = d[p + 40];
+                pet.name = String::from_utf8_lossy(
+                    d[p + 27..p + 40]
+                        .split(|b| *b == 0)
+                        .next()
+                        .unwrap_or_default(),
+                )
+                .into_owned();
                 pet.full = full;
                 pet.closeness = close;
                 p += 44;
@@ -55,6 +67,17 @@ impl Pets {
             self.0.retain(|k, _| keys.contains(k));
         }
         keys.len() as u64
+    }
+    pub fn view(&self, t: f64) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let mut pets = self.0.iter().collect::<Vec<_>>();
+        pets.sort_by_key(|(k, _)| *k);
+        let mut rows=pets.into_iter().enumerate().map(|(i,(_,p))|{
+        let out=p.last.is_some_and(|v|(0.0..=180.).contains(&(t-v)));
+        json!({"serial":format!("pet-{i}"),"item_id":p.item,"name":p.name,"level":p.level,"fullness":p.full,"out":out,"hungry":out&&p.full<20})
+      }).collect::<Vec<_>>();
+        rows.sort_by_key(|v| v["out"] != true);
+        rows
     }
     pub fn hungry(&self, t: f64) -> usize {
         self.0

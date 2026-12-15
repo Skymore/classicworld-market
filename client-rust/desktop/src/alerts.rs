@@ -1,6 +1,26 @@
 //! Bounded, live-only presentation. Replay and synthetic tests never speak.
 use crate::{business::Stats, prices::Book};
 use std::sync::mpsc::{self, SyncSender};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+// The overlay already speaks drops and Buff warnings on its one-second poll.
+// Use native speech for headless capture or if the WebView stops responding.
+static LAST_OVERLAY: Mutex<Option<Instant>> = Mutex::new(None);
+pub fn overlay_poll() {
+    *LAST_OVERLAY.lock().unwrap() = Some(Instant::now());
+}
+fn overlay_speaking(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(3))
+}
+#[test]
+fn speech_fallback() {
+    let now = Instant::now();
+    assert!(!overlay_speaking(None, now));
+    assert!(overlay_speaking(Some(now), now + Duration::from_secs(2)));
+    assert!(!overlay_speaking(Some(now), now + Duration::from_secs(3)));
+}
 fn speaker() -> SyncSender<String> {
     let (tx, rx) = mpsc::sync_channel::<String>(4);
     std::thread::spawn(move || {
@@ -29,7 +49,7 @@ fn speaker() -> SyncSender<String> {
     });
     tx
 }
-fn tier(id: u32, price: Option<f64>, tiers: bool) -> u8 {
+pub fn tier(id: u32, price: Option<f64>, tiers: bool) -> u8 {
     let shown = id / 1_000_000 == 1 || matches!(id / 10000, 204 | 207 | 233);
     if !tiers {
         return if shown || price.is_some_and(|n| n >= 500000.) {
@@ -76,8 +96,9 @@ impl Display {
     pub fn render(&mut self, s: &mut Stats, t: f64, buffs: &[i32], out: &mut String) {
         let rules = &s.rules;
         let field = |key: &str| rules.overlay.fields.iter().any(|f| f == key);
+        let has_overlay = overlay_speaking(*LAST_OVERLAY.lock().unwrap(), Instant::now());
         for &id in buffs {
-            if rules.buff_sound && !self.buffs.contains(&id) {
+            if rules.buff_sound && !(has_overlay && field("buffs")) && !self.buffs.contains(&id) {
                 self.say(format!("{} 即将结束", crate::assist::name(id)))
             }
         }
@@ -111,7 +132,7 @@ impl Display {
                 "掉落"
             };
             let name = self.book.name(id);
-            if stars >= 2 && rules.drop_voice {
+            if stars >= 2 && rules.drop_voice && !has_overlay {
                 self.say(format!("{what} {name}"))
             }
             self.recent = format!(

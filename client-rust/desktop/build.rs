@@ -2,6 +2,34 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
     desktop_assets();
+    println!("cargo:rerun-if-changed=../../grind_mob_exp.py");
+    let source = fs::read_to_string("../../grind_mob_exp.py").unwrap();
+    let table = source
+        .split_once("MOB_EXP = {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    let mut values = table
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (k, v) = s.split_once(':').unwrap();
+            (
+                k.trim().parse::<u32>().unwrap(),
+                v.trim().parse::<u64>().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    assert!(values.len() > 100 && values.windows(2).all(|a| a[0].0 != a[1].0));
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mob_exp.rs"),
+        format!("&{values:?}"),
+    )
+    .unwrap();
     println!("cargo:rerun-if-changed=../../grind_potions.py");
     println!("cargo:rerun-if-changed=../../grind_skills.py");
     let mut potions = Vec::new();
@@ -177,10 +205,17 @@ fn desktop_assets() {
     entries.sort();
     entries.dedup();
     let mut table = String::from("&[\n");
-    for (name, path) in entries {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for (i, (name, mut path)) in entries.into_iter().enumerate() {
+        if name.ends_with(".js") {
+            let mut text = fs::read_to_string(&path).unwrap();
+            if host_copy(&mut text) {
+                path = out.join(format!("host-{i}.js"));
+                fs::write(&path, text).unwrap();
+            }
+        }
         table += &format!("({name:?},include_bytes!({path:?}) as &[u8]),\n");
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("assets.rs"), table + "]").unwrap();
     let meta = std::process::Command::new(env::var_os("CARGO").unwrap())
         .args([
@@ -209,4 +244,61 @@ fn desktop_assets() {
         .with_file_name("x64")
         .join("WebView2Loader.dll");
     fs::copy(path, out.join("loader.bin")).unwrap();
+}
+
+// Localize the packaged React strings for the preview without changing the
+// website, React handlers, or patching React-owned text nodes at run time.
+fn host_copy(text: &mut String) -> bool {
+    let mut changed = false;
+    // The legacy bundle installs the website dictionary into a private module.
+    // Extend its literal only in our packaged copy. Web routes keep their own dictionary.
+    const ANCHOR: &str = "扫描采集:`스캔 수집`";
+    if text.contains(ANCHOR) {
+        let extra: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("src/ko-desktop.json")).unwrap();
+        let site: serde_json::Value = serde_json::from_str(include_str!(
+            "../../server/crates/market-web/src/i18n/ko.json"
+        ))
+        .unwrap();
+        let mut fields = String::new();
+        for (key, value) in extra {
+            if site.get(&key).is_none() {
+                fields.push_str(&format!(
+                    "{}:{value},",
+                    serde_json::to_string(&key).unwrap()
+                ));
+            }
+        }
+        fields.push_str(ANCHOR);
+        *text = text.replacen(ANCHOR, &fields, 1);
+        changed = true;
+    }
+    for (old,new) in [
+        ("游戏报文格式可能已变化，部分数字暂不可信；已自动开始录制，请把客户端更新到最新版。","经验或击杀报文可能缺失，请检查采集连接和版本。"),
+        ("The game messages may have changed; some numbers are unreliable. Recording started; update the collector.","Experience or kill events may be missing. Check your connection and version."),
+        ("allow-admin-powershell-15-minutes","allow-readonly-diagnostics-15-minutes"),
+        ("允许一根蕉运维执行管理员 PowerShell 命令，持续 15 分钟","允许运维查看只读诊断信息，持续 15 分钟"),
+        ("Let One Banana support run administrator PowerShell commands for 15 minutes","Allow read-only diagnostics for 15 minutes"),
+        ("바나나 하나 운영자가 15분 동안 관리자 PowerShell 명령을 실행하도록 허용","15분 동안 읽기 전용 진단 허용"),
+        ("可读取和修改电脑上的文件与设置。授权后停止扫描，命令与结果记录保留 7 天；终止会话不会撤销已完成的修改。","仅提供版本、运行状态和采集计数。按 F9 随时终止。"),
+        ("Support can read and change files and settings on this PC. Scanning stops; commands and results are kept for 7 days. Ending the session does not undo finished changes.","Shares version, health and capture counts only. Press F9 to end."),
+        ("PC의 파일과 설정을 읽고 바꿀 수 있습니다. 허용하면 스캔이 멈추고, 명령과 결과 기록은 7일간 보관됩니다. 세션을 끝내도 이미 한 변경은 되돌려지지 않습니다.","버전, 실행 상태와 수집 건수만 공유합니다. F9로 종료합니다."),
+        ("管理员远程调试中","只读远程诊断中"),("Administrator remote debugging","Read-only diagnostics"),("관리자 원격 디버깅 중","읽기 전용 진단 중"),
+        ("截图将与诊断日志一起提交，保留 7 天。","提交所选截图和采集计数，保留 7 天。"),
+        ("The screenshot is sent with the diagnostic logs and kept for 7 days.","Sends the selected image and capture counts. Kept for 7 days."),
+        ("스크린샷은 진단 로그와 함께 보내지며 7일간 보관됩니다.","선택한 이미지와 수집 건수는 7일간 보관됩니다."),
+        ("自动更新已开启","按F1检查更新"),("Automatic updates on","F1 to check for updates"),("자동 업데이트 켜짐","F1로 업데이트 확인"),
+        ("报价会自动采集并上传。","报价采集到本机，按 F1 确认上传。"),
+        ("Prices are collected and uploaded automatically.","Prices stay on this PC. Press F1 to upload."),
+        ("매물은 자동으로 수집해 업로드합니다.","매물은 로컬에 저장됩니다. F1로 업로드하세요."),
+        ("自动领取洞号 · 扫完接着扫","按本机进度依次扫描各洞"),
+        ("Rooms are assigned automatically · keeps going","Scan rooms from your last stop"),
+        ("방 번호 자동 배정 · 끝나면 이어서 스캔","마지막 방부터 순서대로 스캔"),
+    ] {
+        if text.contains(old) {
+            *text = text.replace(old, new);
+            changed = true;
+        }
+    }
+    changed
 }

@@ -1,5 +1,7 @@
 //! Typed translation at the boundary with the existing desktop React build.
-use crate::{business::Stats, ledger::Segment, prices::Book, settings, ui, web, wide, Result};
+use crate::{
+    business::State, business::Stats, details, prices::Book, settings, ui, web, wide, Result,
+};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::VecDeque, sync::Mutex};
 use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
@@ -12,60 +14,117 @@ struct Shell {
     paused: bool,
     last: usize,
     updates: String,
+    diagnostics: Value,
+    calibration: Value,
+    calibrating: bool,
 }
 thread_local! {static SHELL:RefCell<Shell>=RefCell::new(Shell::default());}
-static LIVE: Mutex<Option<Value>> = Mutex::new(None);
-fn row(s: &Segment, book: &Book, status: &str) -> Value {
-    let (loot, cost, pending) = book.value(s);
-    let net = s.mesos as f64 + loot as f64 - cost as f64 - s.mesos_spent as f64;
-    let rate = |v: f64| (s.active > 0.).then(|| v * 3600. / s.active);
-    let items=s.loot.iter().map(|(&id,&qty)|{
- let unit=book.price(id,false);
- json!({"item_id":id,"quantity":qty,"name":book.name(id),"unit":unit.unwrap_or(0.),"value":qty as f64*unit.unwrap_or(0.),"t":s.last,"kind":"loot","priced":unit.is_some(),"notable":false})
- }).collect::<Vec<_>>();
-    let used=s.consumption.iter().map(|(&id,&n)|json!({"item_id":id,"used":n,"cost":n as f64*book.price(id,true).unwrap_or(0.),"name":book.name(id),"per_hour":rate(n as f64),"remaining":null,"minutes_left":null})).collect::<Vec<_>>();
-    let mobs = s
-        .mobs
-        .iter()
-        .map(|(&id, &kills)| json!({"mob_id":id,"name":format!("#{id}"),"kills":kills}))
-        .collect::<Vec<_>>();
-    let skills = s
-        .skills
-        .iter()
-        .map(|(&id, &count)| json!({"skill":id,"name":format!("#{id}"),"count":count}))
-        .collect::<Vec<_>>();
-    let mut data = json!({"id":format!("rust-{}-{}",s.start,s.last),"status":status,"character":{"key":null,"name":null,"level":s.level,"job":s.job},"level":s.level,"level_start":s.level,"job_name":s.job.map(|v|v.to_string()),"map_id":s.map,"started_at":s.start,"ended_at":(status=="ended").then_some(s.last),"active_seconds":s.active,"idle_seconds":(s.last-s.start-s.active).max(0.),"exp":s.exp,"exp_per_hour":rate(s.exp as f64),"mesos":s.mesos,"mesos_spent":s.mesos_spent,"item_value":loot,"basic_value":book.basic(s),"consume_cost":cost,"net":net,"net_per_hour":rate(net),"cash_per_hour":rate(s.mesos as f64),"pending_prices":pending});
-    let rest = json!({"kills":s.kills,"kills_per_hour":rate(s.kills as f64),"kills_estimated":false,"gaps":s.estimated_changes,"deaths":0,"exp_lost":0,"damage":s.combat.damage,"attack_count":s.combat.attacks,"hp_lost":s.combat.hp_lost,"hp_drops":0,"mobs":mobs,"recent":[],"drops":[],"loot":items,"consumables":used,"buffs":[],"pets":[],"combat":[],"segments":[{"map_id":s.map,"level":s.level,"job":s.job,"started_at":s.start,"active_seconds":s.active,"exp":s.exp,"kills":s.kills,"mesos":s.mesos}],"attacks":skills,"casts":[]});
-    data.as_object_mut()
-        .unwrap()
-        .extend(rest.as_object().unwrap().clone());
-    data
+static LIVE: Mutex<Option<std::sync::Arc<Value>>> = Mutex::new(None);
+static UPLOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Default)]
+struct Scans {
+    pending: usize,
+    shops: usize,
+    items: usize,
+    last: Option<f64>,
 }
-pub fn publish(s: &Stats, book: &Book, t: f64, buffs: Vec<Value>) {
-    let mut runs = vec![];
-    if let Some(seg) = s.current_run(t) {
-        let mut r = row(
-            &seg,
-            book,
-            if s.phase(seg.actor) == Some(true) {
+static COUNTS: Mutex<Scans> = Mutex::new(Scans {
+    pending: 0,
+    shops: 0,
+    items: 0,
+    last: None,
+});
+pub fn refresh_pending() {
+    let Ok(dir) = crate::home().map(|h| h.join("pending")) else {
+        return;
+    };
+    let n = dir
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| {
+            f.path().extension().is_some_and(|x| x == "json")
+                && f.file_type().is_ok_and(|t| t.is_file())
+        })
+        .count();
+    let mut c = COUNTS.lock().unwrap();
+    *c = Scans {
+        pending: n,
+        ..Default::default()
+    };
+}
+pub fn queued(items: usize, t: f64) {
+    let mut c = COUNTS.lock().unwrap();
+    c.pending += 1;
+    c.shops += 1;
+    c.items += items;
+    c.last = Some(t)
+}
+pub fn uploaded(n: usize) {
+    let mut c = COUNTS.lock().unwrap();
+    c.pending = c.pending.saturating_sub(n);
+    UPLOADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn publish<'a>(s: &Stats, book: &Book, t: f64, states: impl Iterator<Item = &'a State>) {
+    let mut actors = std::collections::BTreeMap::<u32, &State>::new();
+    let mut seen = false;
+    for st in states {
+        if !(0.0..=15.).contains(&(t - st.assist.last_frame)) {
+            continue;
+        }
+        seen = true;
+        if let Some(id) = st.actor {
+            if actors
+                .get(&id)
+                .is_none_or(|old| st.assist.last_frame > old.assist.last_frame)
+            {
+                actors.insert(id, st);
+            }
+        }
+    }
+    let runs = s
+        .live_runs(t)
+        .iter()
+        .map(|seg| {
+            let status = if s.phase(seg.actor) == Some(true) {
                 "active"
             } else {
                 "paused"
-            },
-        );
-        r["buffs"] = json!(buffs);
-        if let Some([hp, max]) = s.hp {
-            r["vitals"] = json!({"hp":hp,"max_hp":max,"mp":s.mp.map(|m|m[0]),"max_mp":s.mp.map(|m|m[1]),"danger":max/4})
-        }
-        runs.push(r)
-    }
-    let v = json!({"runs":runs,"finished":[],"characters":[{"name":null,"level":s.level,"job":s.job,"map_id":s.map,"buffs":buffs,"pets":[],"drops":[]}],"recording":s.rules.record_frames,"alive_at":t,"stale":false,"calibration":[],"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":s.frames>0});
-    *LIVE.lock().unwrap() = Some(v)
+            };
+            details::row(
+                seg,
+                s,
+                book,
+                status,
+                seg.actor.and_then(|id| actors.get(&id).copied()),
+                t,
+            )
+        })
+        .collect::<Vec<_>>();
+    let characters = actors
+        .values()
+        .map(|st| details::character(st, book, t))
+        .collect::<Vec<_>>();
+    let holdings = if actors.len() == 1 {
+        details::holdings(actors.values().next().unwrap())
+    } else {
+        Value::Null
+    };
+    let finished = s
+        .runs
+        .iter()
+        .rev()
+        .take(3)
+        .map(|seg| details::row(seg, s, book, "ended", None, seg.last))
+        .collect::<Vec<_>>();
+    let v = json!({"runs":runs,"finished":finished,"characters":characters,"holdings":holdings,"recording":s.rules.record_frames,"alive_at":t,"stale":!seen,"calibration":crate::services::checks(s),"protocol_warning":s.protocol_warning(),"frames":s.frames,"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":seen});
+    *LIVE.lock().unwrap() = Some(std::sync::Arc::new(v))
 }
-fn history() -> Result<Value> {
+pub fn history() -> Result<Value> {
     let dir = crate::home()?.join("history");
     if web::testing() {
-        return Ok(json!([]));
+        return Ok(json!([example("ended")]));
     }
     let book = Book::load();
     let mut paths = dir
@@ -87,15 +146,17 @@ fn history() -> Result<Value> {
             .starts_with("repaired-")
         {
             if !repaired {
-                if let Ok(v) = crate::sync::read(&path) {
-                    if let Some(rows) = v["repaired"].as_array() {
-                        runs.extend(rows.iter().cloned());
-                        repaired = true
-                    }
+                if let Ok(rows) = crate::history::repaired(&path) {
+                    runs.extend(rows);
+                    repaired = true
                 }
             }
         } else if let Ok((s, _)) = crate::history::load(&path) {
-            runs.extend(s.runs.iter().map(|seg| row(seg, &book, "ended")));
+            runs.extend(
+                s.runs
+                    .iter()
+                    .map(|seg| details::row(seg, &s, &book, "ended", None, seg.last)),
+            );
         }
     }
     let db = crate::home()?
@@ -113,6 +174,15 @@ fn history() -> Result<Value> {
             );
         }
     }
+    // Checkpoints and repeated imports have a stable run id. The most
+    // recently modified snapshot wins without discarding id-less old rows.
+    let mut seen = std::collections::HashSet::new();
+    runs.retain(|r| {
+        r["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| seen.insert(id.to_owned()))
+    });
     runs.sort_by(|a, b| {
         b["started_at"]
             .as_f64()
@@ -149,16 +219,77 @@ pub fn notice(text: &str) {
         s.events.truncate(40)
     })
 }
+pub fn connected() -> bool {
+    LIVE.lock().unwrap().as_ref().is_some_and(|v| {
+        v["connected"] == true
+            && (0.0..=15.).contains(&(crate::now() - v["alive_at"].as_f64().unwrap_or_default()))
+    })
+}
+pub fn holdings() -> Value {
+    let live = LIVE.lock().unwrap();
+    live.as_ref()
+        .filter(|v| {
+            (0.0..=15.).contains(&(crate::now() - v["alive_at"].as_f64().unwrap_or_default()))
+        })
+        .map(|v| v["holdings"].clone())
+        .unwrap_or_default()
+}
+pub fn counters() -> Value {
+    let live = LIVE.lock().unwrap();
+    let v = live.as_deref().unwrap_or(&Value::Null);
+    json!({"shops":v["shops"].as_u64(),"items":v["items"].as_u64(),"frames":v["frames"].as_u64()})
+}
 fn state(h: HWND) -> Value {
     let cfg = settings::current();
     let running = ui::job();
     let live = LIVE.lock().unwrap();
-    let v = live.as_ref().unwrap_or(&Value::Null);
-    SHELL.with_borrow(|s|{
- let scan=matches!(running,Some(9|10|14));
- let connected=running.is_some()&&v["connected"]==true;
- json!({"version":env!("CARGO_PKG_VERSION"),"phase":if scan{"scanning"}else if s.paused{"paused"}else{"idle"},"mode":if s.manual&&running==Some(1){"manual"}else{"scan"},"message":s.events.front().map(|e|&e["text"]),"room":v["room"],"channel":v["channel"],"visited":0,"uploaded":0,"run_shops":v["shops"].as_u64().unwrap_or(0),"run_items":v["items"].as_u64().unwrap_or(0),"run_started_at":s.started.filter(|_|running.is_some()),"capture":if connected{"capturing"}else if running.is_some(){"waiting"}else{"no_game"},"upload":"ready","updates":if s.updates.is_empty(){"current"}else{&s.updates},"windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),"theme":cfg.theme,"language":cfg.language,"activities":s.events,"maximized":unsafe{IsZoomed(h)!=0}})
- })
+    let v = live.as_deref().unwrap_or(&Value::Null);
+    let c = COUNTS.lock().unwrap();
+    SHELL.with_borrow(|s| {
+        let scan = matches!(running, Some(9 | 10 | 14 | 20));
+        let connected = running.is_some() && v["connected"] == true;
+        let recording = matches!(running, Some(1 | 3 | 9 | 10 | 14 | 18 | 20));
+        let pending = if web::testing() { 0 } else { c.pending };
+        let phase = if scan {
+            "scanning"
+        } else if s.paused {
+            "paused"
+        } else {
+            "idle"
+        };
+        let screen = matches!(s.last, 3 | 9 | 10);
+        let mut data = json!({
+            "diagnostics":s.diagnostics,"remote_debug":crate::diagnostics::status(),
+            "version":env!("CARGO_PKG_VERSION"),"phase":phase,
+            "mode":if s.manual&&running==Some(1){"manual"}else{"scan"},
+            "message":s.events.front().map(|e|&e["text"]),
+            "room":v["room"],"channel":v["channel"],
+            "visited":c.shops,"pending_uploads":pending,
+            "last_progress_at":c.last,"last_shop_at":c.last,
+            "uploaded":UPLOADED.load(std::sync::atomic::Ordering::Relaxed),
+            "run_shops":if screen{c.shops as u64}else{v["shops"].as_u64().unwrap_or(0)},
+            "run_items":if screen{c.items as u64}else{v["items"].as_u64().unwrap_or(0)},
+            "run_started_at":s.started.filter(|_|recording),
+            "capture":if connected{"capturing"}else if recording{"waiting"}else{"no_game"},
+            "upload":if running==Some(5){"uploading"}else{"ready"},
+            "updates":if s.updates.is_empty(){"current"}else{&s.updates},
+            "windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),
+            "theme":cfg.theme,"language":cfg.language,
+            "activities":s.events,"maximized":unsafe{IsZoomed(h)!=0}
+        });
+        if cfg!(debug_assertions) && web::testing() {
+            if let Ok(lang) = std::env::var("CW_TEST_LANGUAGE") {
+                if matches!(lang.as_str(), "ko" | "en" | "zh") {
+                    data["language"] = lang.into();
+                    data["theme"] = "dark".into();
+                }
+            }
+        }
+        if v["protocol_warning"] == true && recording {
+            data["capture_warning"] = "部分报文缺失，请确认新连接".into();
+        }
+        data
+    })
 }
 pub fn progress(h: HWND, done: bool, msg: &str) {
     if done && SHELL.with_borrow(|s| matches!(s.last, 2 | 4 | 16 | 17 | 19)) {
@@ -177,14 +308,105 @@ pub fn progress(h: HWND, done: bool, msg: &str) {
     }
     web::post(false, json!({"state":state(h)}));
 }
+pub fn calibrating(value: bool) {
+    SHELL.with_borrow_mut(|s| s.calibrating = value)
+}
+pub fn on_response(h: HWND, name: &str, v: Value) -> Value {
+    match name {
+        "report_bug" => {
+            SHELL.with_borrow_mut(|s| s.diagnostics = v);
+            state(h)
+        }
+        "calibrate" => {
+            SHELL.with_borrow_mut(|s| s.calibration = v);
+            json!(true)
+        }
+        _ => v,
+    }
+}
+// Exercise the original live and history React components without reading a
+// local recording or starting collection. Use the same Rust view projection.
+fn example(status: &str) -> Value {
+    use crate::ledger::{Event, Segment};
+    let t = crate::now();
+    let mut s = Segment {
+        start: t - 360.,
+        last: t,
+        active: 360.,
+        map: Some(100000000),
+        level: Some(35),
+        job: Some(100),
+        mesos: 0,
+        kills: 36,
+        ..Default::default()
+    };
+    let mut player = State::default();
+    player.actor = Some(1);
+    player.name = Some("离线示例".into());
+    player.bag = Some(Default::default());
+    player.level = 35;
+    player.job = s.job;
+    player.hp = Some([1210, 1500]);
+    player.mp = Some([280, 450]);
+    player.experience = Some(50000);
+    player.client_at = Some(t);
+    for i in 1..=36 {
+        let at = s.start + f64::from(i * 10);
+        let n = 668 + (i as u64 * 113) % 70;
+        s.exp += n;
+        let money = 210 + (i as u64 * 83) % 360;
+        s.mesos += money;
+        s.track.push(at, Event::Money(money));
+        if i % 5 == 0 {
+            *s.loot.entry(4000159).or_default() += 1;
+            s.track.push(at, Event::Item(4000159, 1));
+        }
+        if i % 10 == 0 {
+            *s.consumption.entry(2020027).or_default() += 1;
+            s.track.push(at, Event::Used(2020027, 1, false));
+        }
+        for e in [
+            Event::Gain(n),
+            Event::Kill(1),
+            Event::Action(
+                0,
+                crate::combat::Meter {
+                    damage: 4600,
+                    hits: 2,
+                    attacks: 1,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            s.track.push(at, e);
+            s.team.push(at, e);
+        }
+    }
+    s.combat.damage = 4600 * 36;
+    s.combat.hits = 72;
+    s.skills.insert(0, 36);
+    s.mobs.insert(1, 36);
+    let mut book: Book = serde_json::from_value(json!({"items":{
+        "4000159":{"name":"示例材料","typical":550.0,"npc_sell":50.0},
+        "2020027":{"name":"示例药水","typical":750.0}
+    }}))
+    .unwrap();
+    book.mobs.insert(1, json!({"name":"示例怪物"}));
+    book.maps.insert(100000000, json!({"name":"离线测试地图"}));
+    details::row(&s, &Stats::default(), &book, status, Some(&player), t)
+}
 fn grind_state() -> Value {
     let cfg = settings::current();
-    let live = if ui::job().is_some() {
+    let live = if web::testing() {
+        Some(std::sync::Arc::new(
+            json!({"runs":[example("active")],"finished":[],"characters":[],"calibration":[],"alive_at":crate::now(),"stale":false,"recording":false}),
+        ))
+    } else if ui::job().is_some() {
         LIVE.lock().unwrap().clone()
     } else {
         None
     };
-    json!({"live":live,"settings":&*cfg,"language":cfg.language,"calibrating":false,"calibration":null})
+    SHELL.with_borrow(|s|json!({"live":live.as_deref(),"settings":&*cfg,"language":cfg.language,"calibrating":s.calibrating,"calibration":s.calibration}))
 }
 fn page(v: &Value) -> Result<Value> {
     let page = v["page"].as_str().unwrap_or("");
@@ -211,6 +433,11 @@ fn page(v: &Value) -> Result<Value> {
         "light"
     };
     let sep = if path.contains('?') { "&" } else { "?" };
+    if page == "watch" {
+        return Ok(
+            json!({"url":format!("{}watch?lang={lang}&theme={theme}&embed=1",web::WORKSPACE)}),
+        );
+    }
     if matches!(page, "account" | "sweep") {
         return Ok(
             json!({"url":format!("{}client/{page}?lang={lang}&theme={theme}&embed=1&own=1",web::WORKSPACE)}),
@@ -247,7 +474,15 @@ unsafe fn save(h: HWND, v: Value) -> Result<Value> {
     let next = update(&v)?;
     let s = settings::Settings::parse(&next.to_string())?;
     if !web::testing() {
+        let old = settings::current();
+        let needs_restart = matches!(ui::job(), Some(1 | 14 | 18 | 20))
+            && (s.record_frames && !old.record_frames
+                || s.auto_buff && !old.auto_buff
+                || s.auto_potion && !old.auto_potion);
         s.save()?;
+        if needs_restart {
+            notice("录制或辅助已设置，停止后重新启动采集并确认生效");
+        }
         if v.get("hotkeys").is_some() {
             ui::apply_keys(h)
         }
@@ -316,9 +551,14 @@ unsafe fn tools(h: HWND) -> Result<()> {
     if selected == 20 {
         if let Some(path) = ui::choose(h, "设置文件\0*.json\0") {
             let s = settings::current().import(&path)?;
+            let mut msg = "将导入所选设置并更新本机测试版，原文件保持不变。".to_owned();
+            if s.sweep != settings::current().sweep {
+                msg.push_str(&format!("\n网页发起普通扫货 {}，单轮限额 {}，单笔限额 {}，保留金币 {}。每轮仍需本机确认。",if s.sweep.allow_web_start{"开启"}else{"关闭"},s.sweep.max_spend,s.sweep.max_order,s.sweep.reserve_mesos))
+            }
+            msg.push_str("\n继续吗？");
             if MessageBoxW(
                 h,
-                wide("将导入所选设置并更新本机测试版，原文件保持不变。继续吗？").as_ptr(),
+                wide(&msg).as_ptr(),
                 wide("OneBanana").as_ptr(),
                 MB_YESNO | MB_DEFBUTTON2,
             ) == IDYES
@@ -346,15 +586,12 @@ unsafe fn window(h: HWND, v: &Value) -> Result<()> {
             .clamp(740., 4320.);
         let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h) as f64 / 96.;
         if IsZoomed(h) == 0 {
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                0,
-                0,
-                (width * scale) as i32,
-                (height * scale) as i32,
-                SWP_NOMOVE | SWP_NOZORDER,
-            );
+            let mut r = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) != 0 {
+                r.right = r.left + (width * scale) as i32;
+                r.bottom = r.top + (height * scale) as i32;
+                ui::place(h, r);
+            }
         }
     } else {
         match v.as_str() {
@@ -398,7 +635,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             (method, name),
             ("ready" | "state" | "fit" | "regions", _)
                 | ("grind", "state" | "history")
-                | ("workspace", "status" | "page")
+                | ("workspace", "status" | "page" | "devices" | "inventory")
         )
     {
         return Err("离线自检".into());
@@ -423,7 +660,10 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
     }
     if o {
         return match method {
-            "state" => Ok(grind_state()),
+            "state" => {
+                crate::alerts::overlay_poll();
+                Ok(grind_state())
+            }
             "command" => run_control(name),
             "toggle" if name == "buff_sound" => {
                 let on = !settings::current().buff_sound;
@@ -436,6 +676,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
                 GetWindowRect(p, &mut r);
                 let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(p);
                 let height = v.as_f64().unwrap_or(100.).clamp(20., 1200.);
+                ui::card_height(height);
                 SetWindowPos(
                     p,
                     std::ptr::null_mut(),
@@ -475,6 +716,11 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
         ("command", "theme" | "language") => {
             save(h, json!({(name):v}))?;
         }
+        ("command", "website") => crate::account::site(None)?,
+        ("grind", "open_share") => {
+            crate::account::site(Some(v.as_str().ok_or("编号无效")?))?;
+            return Ok(json!(true));
+        }
         ("command", "window") => window(h, v)?,
         ("command", "mode") => {
             let manual = v == "manual";
@@ -498,18 +744,43 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             SHELL.with_borrow_mut(|s| s.paused = name == "pause");
             ui::action(h, 7)
         }
+        ("command", "debug_start") => crate::diagnostics::start(h, v)?,
+        ("command", "debug_stop") => crate::diagnostics::stop(h),
         ("command", "update") => ui::action(h, 6),
         ("workspace", "page")
-            if web::testing() && !matches!(v["page"].as_str(), Some("account" | "sweep")) =>
+            if web::testing()
+                && !web::public_probe()
+                && !matches!(v["page"].as_str(), Some("account" | "sweep" | "watch")) =>
         {
             return Err("offline".into())
         }
         ("workspace", "page") => return page(v),
-        ("workspace", "devices") => return Ok(json!({"devices":[]})),
-        ("workspace", "status") => {
+        ("workspace", "devices") if web::testing() => {
+            return Ok(
+                json!({"devices":[{"id":"offline","name":"离线测试设备","online":true,"state":{"sweep":{"shared_sweep":true,"executor":{"ready":false}}}}]}),
+            );
+        }
+        ("workspace", "status")
+            if web::testing() && std::env::var("CW_TEST_LINKED").as_deref() == Ok("1") =>
+        {
+            return Ok(
+                json!({"linked":true,"account":{"id":"demo","nickname":"离线测试账号"},"device":{"id":"offline","name":"离线测试设备"},"sweep":{"settings":{"allow_web_start":false,"max_spend":0,"max_order":0,"reserve_mesos":0},"holdings":{"mesos":1250000},"run":null,"rules":{"watches":[]},"executor":{"ready":false,"reason":"离线自检"},"recent":[]}}),
+            );
+        }
+        ("workspace", "status") if web::testing() => {
             return Ok(json!({"linked":false,"account":null,"device":null,"sweep":null}))
         }
-        ("workspace", "inventory") => return Ok(json!({"holdings":[]})),
+        ("workspace", "inventory") if web::testing() => {
+            let mut s = State::default();
+            s.balance = Some(1250000);
+            s.observed = crate::now();
+            s.revision = 1;
+            s.bag = Some(Default::default());
+            let mut bag = details::holdings(&s);
+            bag["equipment"] = json!([{"item_id":1002000,"slot":1,"decoded":false,"stats":[]}]);
+            return Ok(json!({"holdings":bag}));
+        }
+        ("workspace", "inventory") => return Ok(json!({"holdings":holdings()})),
         ("grind", "state") => return Ok(grind_state()),
         ("grind", "history") => return history(),
         ("grind", "settings") => return save(h, v.clone()),

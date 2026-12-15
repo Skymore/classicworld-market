@@ -1,0 +1,657 @@
+//! A lease is valid for one locally confirmed run. It is never restored from disk.
+use crate::{account, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+pub const JOIN: &str = "/api/v1/device/sweep/join";
+pub const BEAT: &str = "/api/v1/device/sweep/heartbeat";
+pub const RESERVE: &str = "/api/v1/device/sweep/reserve";
+pub const SETTLE: &str = "/api/v1/device/sweep/settle";
+pub const LEAVE: &str = "/api/v1/device/sweep/leave";
+type SendApi = fn(&str, Option<&str>, Option<Value>) -> Result<Value>;
+pub struct Trade {
+    pub run: String,
+    // Retain the server plan separately from the one with local equipment bases.
+    source: Value,
+    initiator: String,
+    ends_at: String,
+    pub plan: Value,
+    pub targets: Mutex<crate::priority::Targets>,
+    pub version: u64,
+    pub checked: AtomicU64,
+    stopped: AtomicBool,
+    expires: Mutex<Instant>,
+    lease: String,
+    token: String,
+    send: SendApi,
+    device: String,
+    pub budget: u64,
+    pub limits: crate::settings::SweepLimits,
+    pub recent_only: bool,
+    pub recent: Mutex<VecDeque<Value>>,
+}
+static CURRENT: Mutex<Option<Arc<Trade>>> = Mutex::new(None);
+pub fn available() -> bool {
+    !cfg!(test)
+        && !crate::web::testing()
+        && unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+pub fn current() -> Option<Arc<Trade>> {
+    CURRENT.lock().unwrap().clone()
+}
+pub fn install(trade: Arc<Trade>) -> Result<()> {
+    let mut slot = CURRENT.lock().unwrap();
+    if slot.is_some() {
+        return Err("本机扫货仍在结束".into());
+    }
+    *slot = Some(trade);
+    Ok(())
+}
+pub fn cancel() {
+    if let Some(t) = current() {
+        t.stop()
+    }
+}
+pub fn remove() {
+    if let Some(t) = CURRENT.lock().unwrap().take() {
+        t.stop()
+    }
+}
+fn until(at: Instant, ttl: u64) -> Instant {
+    at + Duration::from_secs(ttl.saturating_sub(10).min(15))
+}
+impl Trade {
+    pub fn join(r: &Value, record: &account::Record, budget: u64, send: SendApi) -> Result<Self> {
+        Self::join_from(r, record, budget, &record.device.id, send)
+    }
+    pub fn join_from(
+        r: &Value,
+        record: &account::Record,
+        budget: u64,
+        initiator: &str,
+        send: SendApi,
+    ) -> Result<Self> {
+        let run = r["id"]
+            .as_str()
+            .filter(|s| account::identifier(s))
+            .ok_or("无效轮次")?;
+        let version = r["plan_version"].as_u64().ok_or("缺少规则版本")?;
+        let limits = crate::settings::current().sweep.clone();
+        if r["status"] != "running"
+            || r["budget"] != budget
+            || budget == 0
+            || r["started_by"] != initiator
+            || !account::identifier(initiator)
+            || r["plan_stale"] != false
+            || version == 0
+            || r["participant"]["state"] != "invited"
+            || !limits.allows(&r["plan"])
+            || (initiator == record.device.id && r["plan"]["scan"]["mode"] != "priority")
+            || !valid_plan(&r["plan"])
+        {
+            return Err("轮次或规则未通过本机校验".into());
+        }
+        let recent_only = r["plan"]["scan"]["mode"] == "recent";
+        let ends_at = r["ends_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("缺少结束时间")?;
+        let plan = enrich(&r["plan"], crate::watch::bases)?;
+        let now = Instant::now();
+        let answer = send(
+            JOIN,
+            Some(&record.token),
+            Some(json!({"run":run,"plan_version":version})),
+        )?;
+        let lease = answer["lease"]
+            .as_str()
+            .filter(|s| (30..=512).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or("无效租约")?;
+        let ttl = answer["expires_in"]
+            .as_u64()
+            .filter(|n| *n >= 20)
+            .ok_or("租约时长无效")?;
+        Ok(Self {
+            send,
+            source: r["plan"].clone(),
+            initiator: initiator.into(),
+            ends_at: ends_at.into(),
+            run: run.into(),
+            plan,
+            targets: Default::default(),
+            version,
+            lease: lease.into(),
+            token: record.token.clone(),
+            device: record.device.id.clone(),
+            expires: Mutex::new(until(now, ttl)),
+            stopped: AtomicBool::new(false),
+            checked: AtomicU64::new(0),
+            budget,
+            limits,
+            recent_only,
+            recent: Mutex::new(VecDeque::new()),
+        })
+    }
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release)
+    }
+    pub fn accepts(&self, r: &Value) -> bool {
+        self.valid()
+            && r["status"] == "running"
+            && r["id"] == self.run
+            && r["participant"]["state"] == "active"
+            && r["plan_stale"] == false
+            && r["plan_version"] == self.version
+            && r["budget"] == self.budget
+            && r["started_by"] == self.initiator
+            && r["ends_at"] == self.ends_at
+            && r["plan"] == self.source
+    }
+    pub fn valid(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && Instant::now() < *self.expires.lock().unwrap()
+            && self.limits == crate::settings::current().sweep
+    }
+    pub fn beat(&self) -> Result<()> {
+        if !self.valid() {
+            return Err("本机购买授权已结束".into());
+        }
+        let now = Instant::now();
+        let response = (self.send)(
+            BEAT,
+            Some(&self.token),
+            Some(
+                json!({"run":self.run,"lease":self.lease,"status":{"checked":self.checked.load(Ordering::Acquire),"message":"正在核对店铺"}}),
+            ),
+        )?;
+        if response["plan_version"] != self.version || !self.valid() {
+            self.stop();
+            return Err("规则变化或授权失效".into());
+        }
+        *self.expires.lock().unwrap() = now + Duration::from_secs(10);
+        Ok(())
+    }
+    pub fn leave(&self) {
+        self.stop();
+        let _ = (self.send)(
+            LEAVE,
+            Some(&self.token),
+            Some(json!({"run":self.run,"lease":self.lease,"reason":"stopped"})),
+        );
+    }
+    pub fn reserve(
+        &self,
+        packet: &Value,
+        row: &Value,
+        key: &str,
+        qty: u64,
+    ) -> Result<Option<Order>> {
+        if !self.valid() {
+            return Err("租约已结束".into());
+        }
+        let body = json!({"run":self.run,"lease":self.lease,"plan_version":self.version,"listing":key,"item_id":row["item_id"],"price":row["price"],"bundle":row["bundle"],"stock":row["stock"],"quantity":qty,
+     "location":{"room":packet["location"]["room"],"channel":packet["location"]["channel"],"shop_id":packet["shop_id"],"owner":packet["owner"]["name"],"category":row["category"],"slot":row["slot"]}});
+        let start = Instant::now();
+        let response = (self.send)(RESERVE, Some(&self.token), Some(body))?;
+        let n = response["granted"].as_u64().ok_or("无效的预留响应")?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > qty {
+            return Err("预留超出本机限额".into());
+        }
+        let id = response["reservation"]
+            .as_str()
+            .filter(|s| account::identifier(s))
+            .ok_or("预留编号无效")?;
+        let price = row["price"].as_u64().ok_or("缺少价格")?;
+        let bundle = row["bundle"].as_u64().ok_or("缺少数量")?;
+        let deadline = start
+            + Duration::from_secs(
+                response["expires_in"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_sub(5)
+                    .min(10),
+            );
+        Ok(Some(Order {
+            id: id.into(),
+            qty: n,
+            total: n.checked_mul(price).ok_or("金额超限")?,
+            units: n.checked_mul(bundle).ok_or("数量超限")?,
+            deadline,
+        }))
+    }
+    pub fn settle(&self, o: &Order, status: &str, reason: &str) -> Result<()> {
+        self.settle_in(&crate::home()?, o, status, reason)
+    }
+    fn settle_in(
+        &self,
+        home: &std::path::Path,
+        o: &Order,
+        status: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let bought = status == "bought";
+        let b = json!({"reservation":o.id,"status":status,"quantity":if bought{o.qty}else{0},"spent":if bought{o.total}else{0},"reason":reason});
+        let dir = home.join("settlements").join(&self.device);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.json", o.id));
+        use std::io::Write;
+        let mut f = std::fs::File::create_new(&path)?;
+        f.write_all(&serde_json::to_vec(&b)?)?;
+        f.sync_all()?;
+        drop(f);
+        (self.send)(SETTLE, Some(&self.token), Some(b))?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
+pub fn retry(dir: &std::path::Path, r: &account::Record, send: SendApi) -> Result<()> {
+    for entry in dir
+        .join("settlements")
+        .join(&r.device.id)
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(8)
+    {
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| account::identifier(s))
+        else {
+            continue;
+        };
+        if path.extension().is_none_or(|e| e != "json") || entry.metadata()?.len() > 512 {
+            continue;
+        }
+        let Ok(b) = crate::sync::read(&path) else {
+            continue;
+        };
+        if b["reservation"] != id
+            || !matches!(
+                b["status"].as_str(),
+                Some("bought" | "unknown" | "not_bought")
+            )
+        {
+            continue;
+        }
+        let body = json!({"reservation":id,"status":b["status"],"spent":b["spent"],"quantity":b["quantity"],"reason":b["reason"]});
+        send(SETTLE, Some(&r.token), Some(body))?;
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+pub struct Order {
+    pub id: String,
+    pub qty: u64,
+    pub total: u64,
+    pub units: u64,
+    pub deadline: Instant,
+}
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub(crate) fn valid_plan(v: &Value) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    let w = rows(&v["watches"]);
+    (1..=100).contains(&w.len())
+        && w.iter().all(|r| {
+            let groups = rows(&r["groups"]);
+            r["item_id"]
+                .as_u64()
+                .is_some_and(|id| (1_000_000..=5_999_999).contains(&id) && ids.insert(id))
+                && r["limit"].as_u64().is_some_and(|n| n <= 9999)
+                && (1..=12).contains(&groups.len())
+                && groups
+                    .iter()
+                    .all(|g| g["cap"].as_f64().is_some_and(|n| n > 0. && n <= 1e15))
+        })
+}
+fn enrich(plan: &Value, fetch: impl FnOnce(&str) -> Result<Value>) -> Result<Value> {
+    let mut plan = plan.clone();
+    let list = plan["watches"].as_array_mut().ok_or("缺少关注列表")?;
+    let needs = |w: &Value| {
+        rows(&w["groups"])
+            .iter()
+            .any(|g| g["buy"] == true && g["reminder"]["equipment"] == "bonus")
+    };
+    let ids = list
+        .iter()
+        .filter(|w| needs(w))
+        .map(|w| w["item_id"].to_string())
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(plan);
+    }
+    let reference = fetch(&ids.join(","))?;
+    for w in list.iter_mut().filter(|w| needs(w)) {
+        let table = &reference[w["item_id"].to_string()];
+        let pairs = table
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 32)
+            .ok_or("缺少装备基础属性，已停止")?;
+        let mut keys = std::collections::HashSet::new();
+        let mut filtered = vec![];
+        for pair in pairs {
+            let tag = pair[0].as_str().ok_or("装备属性名称错误")?;
+            if !crate::gear::KEYS.contains(&tag) || tag.is_empty() {
+                continue;
+            }
+            if !keys.insert(tag) || pair[1].as_u64().is_none_or(|n| n > 65535) {
+                return Err("装备属性值错误".into());
+            }
+            filtered.push(pair.clone())
+        }
+        if filtered.is_empty() {
+            return Err("无法验证装备基础属性".into());
+        }
+        w["base_stats"] = Value::Array(filtered)
+    }
+    Ok(plan)
+}
+fn matches(g: &Value, row: &Value, base: &Value, stock: u64) -> Option<bool> {
+    let f = &g["reminder"];
+    if !f.is_null() && !f.is_object() {
+        return None;
+    }
+    let eq = &row["equipment"];
+    let known = eq["status"] == "candidate";
+    let unit = row["price"].as_f64()? / row["bundle"].as_f64()?;
+    if g["buy"] != true
+        || g["unpriced"] == true
+        || unit <= 0.
+        || unit > g["cap"].as_f64()?
+        || !matches!(f["percentile"].as_str(), None | Some("all"))
+        || !matches!(f["stock"].as_str(), None | Some("all" | "known"))
+    {
+        return None;
+    }
+    if f.get("percentile").is_some_and(|v| v != "all")
+        || ["equipment", "stock"]
+            .iter()
+            .any(|key| f.get(key).is_some_and(|v| !v.is_string()))
+        || !f["minPrice"].is_null() && unit < f["minPrice"].as_f64()?
+        || !f["minStock"].is_null() && stock < f["minStock"].as_u64()?
+    {
+        return None;
+    }
+    let stats = rows(&eq["stats"]);
+    match f["equipment"].as_str().unwrap_or("all") {
+        "all" => {}
+        "captured" if known => {}
+        "bonus"
+            if known
+                && !rows(base).is_empty()
+                && stats.iter().any(|s| {
+                    let key = &s["key"];
+                    key.as_str()
+                        .is_some_and(|k| !k.is_empty() && crate::gear::KEYS.contains(&k))
+                        && !matches!(key.as_str(), Some("weapon_defense" | "magic_defense"))
+                        && s["value"].as_u64()
+                            > Some(
+                                rows(base)
+                                    .iter()
+                                    .find(|x| x[0] == *key)
+                                    .and_then(|x| x[1].as_u64())
+                                    .unwrap_or_default(),
+                            )
+                }) => {}
+        _ => return None,
+    }
+    if !f["stats"].is_null() && !f["stats"].is_array() {
+        return None;
+    }
+    for demand in rows(&f["stats"]) {
+        let n = if demand["min"].is_null() {
+            1
+        } else {
+            demand["min"].as_u64()?
+        };
+        if !known
+            || !stats
+                .iter()
+                .any(|s| s["key"] == demand["stat"] && s["value"].as_u64() >= Some(n))
+        {
+            return None;
+        }
+    }
+    for k in ["minUpgrades", "maxUpgrades"] {
+        if !f[k].is_null() {
+            let left = eq["remaining_upgrades"].as_u64()?;
+            if !known
+                || left > 15
+                || if k == "minUpgrades" {
+                    left < f[k].as_u64()?
+                } else {
+                    left > f[k].as_u64()?
+                }
+            {
+                return None;
+            }
+        }
+    }
+    Some(true)
+}
+pub fn amount(plan: &Value, row: &Value, funds: u64, units: u64) -> Option<u64> {
+    quantity(plan, row, funds, units, row["stock"].as_u64()?)
+}
+// Only minimum-stock filters see the combined quantity. A reservation and
+// the readback must stay within the selected slot's own stock.
+pub fn in_shop(plan: &Value, items: &[Value], row: &Value, funds: u64, units: u64) -> Option<u64> {
+    let stock = items
+        .iter()
+        .filter(|r| {
+            ["item_id", "price", "bundle", "equipment"]
+                .iter()
+                .all(|&k| r[k] == row[k])
+        })
+        .try_fold(0u64, |sum, r| sum.checked_add(r["stock"].as_u64()?))?;
+    quantity(plan, row, funds, units, stock)
+}
+fn quantity(plan: &Value, row: &Value, funds: u64, units: u64, stock: u64) -> Option<u64> {
+    let id = row["item_id"].as_u64()?;
+    let bundle = row["bundle"].as_u64().filter(|n| (1..=9999).contains(n))?;
+    let price = row["price"].as_u64().filter(|n| *n > 0)?;
+    if matches!(id / 10000, 207 | 233) || id / 1000000 == 1 && bundle != 1 {
+        return None;
+    }
+    let w = rows(&plan["watches"]).iter().find(|w| w["item_id"] == id)?;
+    if !rows(&w["groups"])
+        .iter()
+        .any(|g| matches(g, row, &w["base_stats"], stock) == Some(true))
+    {
+        return None;
+    }
+    let lim = w["limit"].as_u64()?;
+    let cap = if lim > 0 {
+        lim.saturating_sub(units)
+    } else {
+        9999
+    };
+    let mut n = row["stock"].as_u64()?.min(cap / bundle).min(funds / price);
+    if id / 1000000 == 1 {
+        n = n.min(1)
+    }
+    (n > 0).then_some(n)
+}
+// Python json.dumps(sort_keys=True) separator spacing is part of the
+// cross-device listing identity. The equipment schema uses ASCII keys/values.
+fn spaced(v: &Value) -> String {
+    match v {
+        Value::Array(list) => format!(
+            "[{}]",
+            list.iter().map(spaced).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, x)| format!("{}: {}", json!(k), spaced(x)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => v.to_string(),
+    }
+}
+pub fn key(p: &Value, r: &Value) -> String {
+    let a = json!([
+        p["location"]["room"],
+        p["location"]["channel"],
+        p["owner"]["character_id"],
+        r["category"],
+        r["slot"],
+        r["item_id"],
+        r["price"],
+        r["bundle"],
+        r["equipment"]
+    ]);
+    hex::encode(Sha256::digest(spaced(&a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn plan() -> Value {
+        json!({"scan":{"mode":"priority"},"watches":[{"item_id":2000001,"limit":15,"groups":[{"id":"one","buy":true,"cap":50,"reminder":{"minStock":2}}]}]})
+    }
+    fn row() -> Value {
+        json!({"category":2,"slot":3,"item_id":2000001,"bundle":2,"price":100,"stock":10,"equipment":null})
+    }
+    fn packet() -> Value {
+        json!({"location":{"channel":1,"room":2},"owner":{"character_id":123,"name":"test"},"shop_id":4})
+    }
+    #[test]
+    fn listing_matches_old_client_and_caps() {
+        let mut r = row();
+        let mut p = plan();
+        assert!(valid_plan(&p));
+        assert_eq!(
+            key(&packet(), &r),
+            "4e309f11f052b3daf1c413efe7d6c340fab6feefa95065fe34efdb2df5cc0864"
+        );
+        assert_eq!(amount(&p, &r, 1000, 0), Some(7));
+        assert_eq!(amount(&p, &r, 1000, 13), Some(1));
+        assert_eq!(amount(&p, &r, 150, 0), Some(1));
+        assert_eq!(amount(&p, &r, 99, 0), None);
+        r["price"] = 101.into();
+        assert_eq!(amount(&p, &r, 1000, 0), None);
+        r["price"] = 100.into();
+        p["watches"][0]["groups"][0]["reminder"]["stats"] = json!([{"stat":"dex","min":10}]);
+        assert_eq!(amount(&p, &r, 1000, 0), None);
+        p["watches"][0]["groups"][0]["buy"] = false.into();
+        assert_eq!(amount(&p, &r, 1000, 0), None)
+    }
+    #[test]
+    fn match_equal_stock_and_verify_equipment() -> Result<()> {
+        let mut a = row();
+        a["stock"] = 1.into();
+        let mut b = a.clone();
+        b["slot"] = 7.into();
+        assert_eq!(amount(&plan(), &a, 1000, 0), None);
+        assert_eq!(
+            in_shop(&plan(), &[a.clone(), b.clone()], &a, 1000, 0),
+            Some(1)
+        );
+        b["price"] = 80.into();
+        assert_eq!(in_shop(&plan(), &[a.clone(), b], &a, 1000, 0), None);
+        let gear = json!({"watches":[{"item_id":1002000,"limit":1,"groups":[{"buy":true,"cap":100,"reminder":{"equipment":"bonus"}}]}]});
+        let mut r = json!({"item_id":1002000,"price":92,"bundle":1,"stock":1,"equipment":{"status":"candidate","stats":[{"key":"dex","value":5}]}});
+        assert!(enrich(&gear, |_| Ok(json!({}))).is_err());
+        let checked = enrich(&gear, |ids| {
+            assert_eq!(ids, "1002000");
+            Ok(json!({"1002000":[["dex",5]]}))
+        })?;
+        assert_eq!(amount(&checked, &r, 1000, 0), None);
+        r["equipment"]["stats"][0]["value"] = 6.into();
+        assert_eq!(amount(&checked, &r, 1000, 0), Some(1));
+        Ok(())
+    }
+    fn mock(path: &str, token: Option<&str>, b: Option<Value>) -> Result<Value> {
+        assert!(token.is_some());
+        let b = b.unwrap();
+        assert!(crate::cloud::route(path, true));
+        assert_eq!(b["run"], "run1");
+        Ok(match path {
+            JOIN => json!({"lease":"a".repeat(43),"expires_in":30}),
+            BEAT => json!({"plan_version":1}),
+            RESERVE => {
+                assert_eq!(b["quantity"], 3);
+                assert_eq!(b["location"]["room"], 2);
+                json!({"granted":2,"reservation":"r1","expires_in":30})
+            }
+            LEAVE => json!({"ok":true}),
+            _ => panic!("unexpected endpoint"),
+        })
+    }
+    #[test]
+    fn lease_scope_and_partial_grant() -> Result<()> {
+        let r = account::Record::parse(
+            json!({"token":format!("cwd_{}","x".repeat(43)),"device":{"id":"local","name":"test"},"account":{"id":"abc","nickname":"test"}}),
+        )?;
+        let mut v = json!({"plan":plan(),"plan_version":1,"plan_stale":false,"id":"run1","participant":{"state":"invited"},"status":"running","started_by":"web","budget":300,"ends_at":"2030-01-01T00:00:00Z"});
+        assert!(Trade::join(&v, &r, 300, mock).is_err());
+        v["started_by"] = "local".into();
+        assert!(Trade::join(&v, &r, 400, mock).is_err());
+        let mut t = Trade::join(&v, &r, 300, mock)?;
+        v["participant"]["state"] = "active".into();
+        assert!(t.accepts(&v));
+        for (key, value) in [
+            ("plan_stale", json!(true)),
+            ("plan_stale", Value::Null),
+            ("plan", json!({})),
+            ("budget", json!(301)),
+            ("ends_at", json!("later")),
+            ("started_by", json!("other")),
+            ("plan_version", json!(2)),
+        ] {
+            let mut changed = v.clone();
+            changed[key] = value;
+            assert!(!t.accepts(&changed));
+        }
+        t.beat()?;
+        let k = key(&packet(), &row());
+        let o = t.reserve(&packet(), &row(), &k, 3)?.unwrap();
+        assert_eq!((o.qty, o.total, o.units), (2, 200, 4));
+        let home =
+            std::env::temp_dir().join(format!("ob-settle-{}-{}", std::process::id(), crate::now()));
+        t.send = |path, _, _| {
+            assert_eq!(path, SETTLE);
+            Err("offline".into())
+        };
+        assert!(t.settle_in(&home, &o, "bought", "").is_err());
+        let dir = home.join("settlements").join("local");
+        let path = dir.join("r1.json");
+        assert!(!std::fs::read_to_string(&path)?.contains(&r.token));
+        retry(&home, &r, |p, _, v| {
+            assert_eq!(p, SETTLE);
+            assert_eq!(
+                v.unwrap(),
+                json!({"reservation":"r1","status":"bought","quantity":2,"spent":200,"reason":""})
+            );
+            Ok(json!({}))
+        })?;
+        retry(&home, &r, |_, _, _| panic!("second settlement"))?;
+        assert!(!path.exists());
+        std::fs::remove_dir(dir)?;
+        std::fs::remove_dir(home.join("settlements"))?;
+        std::fs::remove_dir(home)?;
+        t.send = mock;
+        t.leave();
+        assert!(!t.valid());
+        assert!(t.reserve(&packet(), &row(), &k, 3).is_err());
+        Ok(())
+    }
+}

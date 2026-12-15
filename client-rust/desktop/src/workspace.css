@@ -1,0 +1,39 @@
+/* Embedded account and sweep panes only. */
+.client-pane.native-workspace {
+  --edge: #534530;
+  font-family: "Segoe UI","Microsoft YaHei UI",sans-serif;
+}
+html:not([data-theme=dark]) .client-pane.native-workspace {
+  --sheet: #f6ebd1;
+  --sheet-hi: #fff9eb;
+  --ink-3: #665844;
+  --bar: #365d89;
+  --rule: #dac79f;
+}
+html[data-theme=dark] .client-pane.native-workspace { --edge:var(--rule) }
+.client-pane .workspace-scroll { padding:16px 20px 14px }
+.client-pane .sweep-status { grid-template-columns: repeat(3,minmax(0,1fr)); border-radius:3px; overflow:hidden; margin-bottom:16px }
+.client-pane .sweep-status>span { padding:11px 14px; font-size:13px }
+.client-pane .sweep-status b { font-size:16px; color:var(--bar-text) }
+.client-pane .native-block { padding:10px 0 10px }
+.client-pane .native-block-head { gap:12px; margin-bottom:5px }
+.client-pane .native-block-head b { color:var(--bar-text); font-size:14px }
+.client-pane .sweep-form { gap:12px; font-size:13px }
+.client-pane .workspace-scroll .sweep-form input:not([type=checkbox]) {
+  border:1px solid var(--ink-3); border-radius:3px; width:188px; font-variant-numeric:tabular-nums
+}
+.client-pane .workspace-scroll .ui-btn, .client-pane .quick button,
+.client-pane .seg button { border-width:1px; border-radius:3px; box-shadow:none }
+.client-pane .seg { gap:4px }
+.client-pane .workspace-scroll button.ui-btn:disabled {
+  background:var(--sheet-lo); border-color:var(--rule); color:var(--ink-3); opacity:1; cursor:default
+}
+.client-pane .workspace-scroll button:enabled:hover { outline:1px solid var(--mark) }
+.client-pane .account-head { padding:4px 0 17px }
+.client-pane .account-head .avatar { color:var(--bar-ink); background:var(--bar); border-radius:50%; border:0 }
+.client-pane .workspace-note { font-size:13px }
+.client-pane .native-account { padding:40px 0 }
+@media(max-width:650px) {
+  .client-pane .workspace-scroll { padding:12px }
+  .client-pane .sweep-status { grid-template-columns:1fr }
+}

@@ -12,7 +12,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-const JOBS: &[(u16, &str)] = include!(concat!(env!("OUT_DIR"), "/jobs.rs"));
+pub(crate) const JOBS: &[(u16, &str)] = include!(concat!(env!("OUT_DIR"), "/jobs.rs"));
 #[derive(Default)]
 pub struct Index {
     gaps: Vec<f64>,
@@ -179,6 +179,11 @@ struct Report {
     boundary: usize,
     duplicate: usize,
     equal_totals: usize,
+    aligned_segments: usize,
+    overlap_notes: usize,
+    estimated_kill_notes: usize,
+    bridge_notes: usize,
+    inventory_notes: usize,
 }
 fn item_id(v: &Value) -> Option<u32> {
     u32::try_from(v["item_id"].as_u64()?).ok()
@@ -331,6 +336,11 @@ fn restore(row: &mut Value, f: &Facts) -> bool {
 fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: &mut Report) {
     let mut taken = std::collections::HashSet::new();
     for (i, r) in rows.iter_mut().enumerate() {
+        if let Some(record) = r.as_object_mut() {
+            for key in ["rebuilt", "rebuilt_parts", "replay_notes", "replay_status"] {
+                record.remove(key);
+            }
+        }
         let (Some(start), Some(end)) = (r["started_at"].as_f64(), r["ended_at"].as_f64()) else {
             continue;
         };
@@ -363,6 +373,7 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                         .iter()
                         .any(|(_, x)| x.last > end + 10. || x.last < x.start)
                 {
+                    r["replay_status"] = "边界不一致".into();
                     report.boundary += 1
                 } else if matches.windows(2).any(|w| {
                     let (a, b) = (w[0].1, w[1].1);
@@ -389,18 +400,21 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                         r["rebuilt_parts"] = json!(pieces);
                         report.split += 1;
                     }
-                    if [("exp", run.exp), ("mesos", run.mesos), ("kills", run.kills)]
-                        .iter()
-                        .all(|(k, n)| r[*k].as_u64() == Some(*n))
+                    if r["exp"].as_i64() == Some(run.net_exp())
+                        && [("mesos", run.mesos), ("kills", run.kills)]
+                            .iter()
+                            .all(|(k, n)| r[*k].as_u64() == Some(*n))
                     {
                         report.equal_totals += 1
                     }
                     // Keep original evidence and exclusions even for a covered
                     // interval. A changed total is reviewable, not silently added.
                     r["rebuilt"] = json!(run);
+                    r["rebuilt"]["exp_net"] = run.net_exp().into();
                     report.rebuilt += 1;
                 }
             } else {
+                r["replay_status"] = "无独立场次".into();
                 report.missing_candidate += 1
             }
         }
@@ -435,7 +449,114 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
         }
         reprice(r, book, report);
     }
+    align_and_explain(rows, index, s, report);
     report.uncovered = rows.len() - report.rebuilt;
+}
+// Some pre-split histories ended long after play stopped. A contiguous chain
+// can contain a separate complete segment. Never use money or EXP to *select*
+// it, and never claim a segment twice, even when old summaries overlap.
+fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut Report) {
+    let mut used = std::collections::HashSet::new();
+    let mut spans = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(a) = row["rebuilt"]["indices"].as_array() {
+            used.extend(a.iter().filter_map(Value::as_u64).map(|k| k as usize));
+        }
+        if let (Some(Some(f)), Some(a), Some(b)) = (
+            index.evidence.get(&i),
+            row["started_at"].as_f64(),
+            row["ended_at"].as_f64(),
+        ) {
+            spans.push((i, f.actor, a, b));
+        }
+    }
+    for &(i, actor, start, end) in &spans {
+        let row = &mut rows[i];
+        let status = row["replay_status"].as_str().unwrap_or_default();
+        if matches!(status, "边界不一致" | "无独立场次")
+            && row["segments"].as_array().is_some_and(|a| a.len() == 1)
+            && index
+                .spans
+                .get(&actor)
+                .is_some_and(|&(a, b)| a <= start && b >= end)
+            && !index.gaps.iter().any(|t| *t >= start && *t <= end)
+        {
+            let seg = &row["segments"][0];
+            let mut found = s.segments.iter().enumerate().filter(|(_, x)| {
+                x.actor == Some(actor)
+                    && (x.start - start).abs() <= 0.002
+                    && x.last <= end + 0.5
+                    && x.last > x.start
+                    && x.map.is_some_and(|id| seg["map_id"] == id)
+                    && seg["active_seconds"]
+                        .as_f64()
+                        .is_some_and(|d| (x.duration() - d).abs() <= 0.51)
+            });
+            if let Some((k, p)) = found.next().filter(|_| found.next().is_none()) {
+                let unique = !spans
+                    .iter()
+                    .any(|&(j, a, t, _)| j != i && actor == a && (t - start).abs() <= 0.002);
+                if unique && used.insert(k) {
+                    let equal = row["exp"] == p.net_exp()
+                        && row["mesos"] == p.mesos
+                        && row["kills"] == p.kills;
+                    if status == "边界不一致" {
+                        report.boundary -= 1
+                    } else {
+                        report.missing_candidate -= 1
+                    }
+                    report.aligned_segments += 1;
+                    report.rebuilt += 1;
+                    report.equal_totals += usize::from(equal);
+                    row["rebuilt"] = json!(p);
+                    row["rebuilt"]["active"] = json!(p.duration());
+                    row["rebuilt"]["indices"] = json!([k]);
+                    row["rebuilt"]["exp_net"] = p.net_exp().into();
+                    row["replay_status"] = "按独立分段核对".into();
+                }
+            }
+        }
+        let r = &row["rebuilt"];
+        if r.is_object()
+            && row["exp"] == r["exp_net"]
+            && row["mesos"] == r["mesos"]
+            && row["kills"] == r["kills"]
+        {
+            continue;
+        }
+        let mut flags = vec![];
+        if let Some(status) = row["replay_status"].as_str() {
+            flags.push(status)
+        }
+        if spans
+            .iter()
+            .any(|&(j, a, b, e)| j != i && actor == a && end.min(e) - start.max(b) > 0.5)
+        {
+            report.overlap_notes += 1;
+            flags.push("与相邻记录的时间重叠")
+        }
+        if row["kills_estimated"] == true {
+            report.estimated_kill_notes += 1;
+            flags.push("原击杀为估算")
+        }
+        if let (Some(old), Some(new)) = (row["active_seconds"].as_f64(), r["active"].as_f64()) {
+            if (old - new).abs() > 1. {
+                flags.push("有效时长不同")
+            }
+        }
+        if r["bridged"].as_u64().unwrap_or_default() > 0 && r["exp_net"] != row["exp"] {
+            report.bridge_notes += 1;
+            flags.push("存在重连经验补记")
+        }
+        if r["estimated_changes"].as_u64().unwrap_or_default() > 0 && r["mesos"] != row["mesos"] {
+            report.inventory_notes += 1;
+            flags.push("存在背包或余额补记")
+        }
+        if flags.is_empty() {
+            flags.push("原始事件和场次边界待核对")
+        }
+        row["replay_notes"] = json!(flags);
+    }
 }
 pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) -> Result<String> {
     let base = db.parent().ok_or("历史目录缺失")?;
@@ -451,7 +572,7 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
         Book::load()
     };
     let paths = files(&base.join("frames"))?;
-    let mut stats = Stats::configured();
+    let mut stats = Stats::totals();
     crate::replay::run_files(&paths, &mut stats, &mut progress, Some(&mut index))?;
     let mut report = Report {
         history: rows.len(),
@@ -500,6 +621,58 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
 mod tests {
     use super::*;
     #[test]
+    fn segment_alignment_requires_unique_continuous_evidence() {
+        for (count, gap, duplicate, expected) in [
+            (1, false, false, 1),
+            (2, false, false, 0),
+            (1, true, false, 0),
+            (1, false, true, 0),
+        ] {
+            let mut rows = vec![
+                json!({"started_at":10.0,"ended_at":100.0,"exp":12,"mesos":0,"kills":0,"replay_status":"边界不一致","segments":[{"map_id":42,"active_seconds":89}]});
+                count
+            ];
+            let mut ix = Index::new(&rows);
+            for i in 0..count {
+                ix.evidence.insert(
+                    i,
+                    Some(Facts {
+                        actor: 22,
+                        key: "a".into(),
+                        job: 100,
+                        level: 30,
+                        map: 42,
+                    }),
+                );
+            }
+            ix.spans.insert(22, (9., 101.));
+            if gap {
+                ix.gap(50., 0);
+            }
+            let mut stats = Stats::totals();
+            stats.segments = vec![
+                crate::ledger::Segment {
+                    actor: Some(22),
+                    map: Some(42),
+                    start: 10.,
+                    last: 99.,
+                    exp: 12,
+                    ..Default::default()
+                };
+                1 + usize::from(duplicate)
+            ];
+            let mut report = Report {
+                boundary: count,
+                ..Default::default()
+            };
+            align_and_explain(&mut rows, &ix, &stats, &mut report);
+            assert_eq!(report.aligned_segments, expected);
+            assert_eq!(report.equal_totals, expected);
+            assert_eq!(report.boundary, count - expected);
+            assert_eq!(rows[0]["exp"], 12);
+        }
+    }
+    #[test]
     fn strict_start_evidence_and_preserved_exclusions() {
         let mut rows = vec![
             json!({"started_at":10.0,"ended_at":100,"status":"ended","character":{},"exp":10,"mesos":1000,"mesos_spent":200,"active_seconds":90,"excluded":{"loot":[2020027]},"loot":[{"item_id":2020027,"quantity":5}],"consumables":[{"item_id":2020027,"used":1}],"segments":[{"started_at":10,"active_seconds":90}]}),
@@ -523,7 +696,7 @@ mod tests {
         ix.observe("s", &st, 101.);
         assert_eq!(ix.evidence.len(), 1);
         let mut report = Report::default();
-        let mut s = Stats::configured();
+        let mut s = Stats::totals();
         s.runs.push(crate::ledger::Segment {
             actor: Some(22),
             start: 10.,
@@ -586,7 +759,7 @@ mod tests {
         )?;
         let paths = files(&dir)?;
         assert_eq!(paths.len(), 2);
-        let mut stats = Stats::configured();
+        let mut stats = Stats::totals();
         crate::replay::run_files(&paths, &mut stats, &mut |_| true, None)?;
         assert_eq!((stats.frames, stats.rejected), (2, 2));
         for p in [a, b, other] {

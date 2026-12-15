@@ -162,11 +162,9 @@ impl Connection {
         // A greeting can be the first owned packet of a fast loopback flow.
         if side.stream.is_none()
             && (!client
-                && (data.starts_with(&[19, 0, 1, 0])
-                    || data.starts_with(&[5, 0])
-                    || data.starts_with(&[5, 2])
-                    || data.starts_with(&[0, 90])
-                    || data.starts_with(b"HTTP/1."))
+                && [&[19, 0, 1, 0][..], &[5, 0], &[5, 2], &[0, 90], b"HTTP/1."]
+                    .iter()
+                    .any(|p| data.starts_with(p) || p.starts_with(data))
                 || client && side.iv.is_some())
         {
             side.stream = Some(Stream::new(seq.into()));
@@ -273,6 +271,34 @@ mod tests {
         }
         assert!(greeting_at(b"HTTP/1.1 403 Denied\r\n\r\n").is_err());
         assert!(greeting_at(&[5, 0, 5, 1, 0, 4]).is_err());
+    }
+    #[test]
+    fn fast_loopback_connection_before_owner_refresh() {
+        for header in [
+            &[][..],
+            &[0, 90, 0, 0, 0, 0, 0, 0],
+            &[5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            b"HTTP/1.1 200 OK\r\n\r\n",
+        ] {
+            let mut data = header.to_vec();
+            data.extend(GREETING);
+            data.extend(b"abcdabcd00");
+            for split in 1..data.len() {
+                let mut c = Connection::default();
+                let seq = u32::MAX - 5;
+                c.feed(false, seq, 16, &data[..split], 0.).unwrap();
+                assert!(c.sides[1].iv.is_none());
+                c.feed(
+                    false,
+                    seq.wrapping_add(split as u32),
+                    16,
+                    &data[split..],
+                    0.01,
+                )
+                .unwrap();
+                assert_eq!(c.sides[1].iv, Some(*b"abcd"));
+            }
+        }
     }
     #[test]
     fn fragmented_greeting_both_directions_and_duplicate() {

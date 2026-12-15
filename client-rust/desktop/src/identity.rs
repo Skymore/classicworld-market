@@ -11,6 +11,14 @@ use std::{
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 const SITE: &str = "https://mxd.ruit.me";
 fn crypt(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
+    protect_bytes(bytes, protect, &[])
+}
+pub(crate) fn protect_bytes(bytes: &[u8], protect: bool, salt: &[u8]) -> Result<Vec<u8>> {
+    let extra = CRYPT_INTEGER_BLOB {
+        cbData: salt.len() as u32,
+        pbData: salt.as_ptr().cast_mut(),
+    };
+    let entropy = if salt.is_empty() { null() } else { &extra };
     if bytes.is_empty() || bytes.len() > 4096 {
         return Err("身份数据长度无效".into());
     }
@@ -29,7 +37,7 @@ fn crypt(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
             CryptProtectData(
                 &input,
                 null(),
-                null(),
+                entropy,
                 null(),
                 null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -39,7 +47,7 @@ fn crypt(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
             CryptUnprotectData(
                 &input,
                 null_mut(),
-                null(),
+                entropy,
                 null(),
                 null(),
                 CRYPTPROTECT_UI_FORBIDDEN,

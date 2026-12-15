@@ -165,6 +165,13 @@ impl Gear {
         }
         Some(Self(Some(Arc::new(entries))))
     }
+    pub fn view(&self) -> Option<Vec<serde_json::Value>> {
+        use serde_json::json;
+        Some(self.0.as_ref()?.iter().filter(|(slot,_)|**slot>0).map(|(slot,(id,p))|{
+          let stats=p.as_ref().map(crate::details::stats).unwrap_or_default();
+          json!({"slot":slot,"item_id":id,"decoded":p.is_some(),"stats":stats,"remaining_upgrades":p.and_then(|p|p.remaining_upgrades),"enhancements":p.and_then(|p|p.enhancements)})
+        }).collect())
+    }
     pub fn counts(&self) -> Option<(usize, usize, usize)> {
         let s = self.0.as_ref()?;
         let worn = s.keys().filter(|x| **x < 0).count();

@@ -194,100 +194,119 @@ pub fn check_loopback() -> Result<()> {
         ("127.0.0.1:0", "[::1]:0"),
         ("127.0.0.1:0", "127.0.0.1:0"),
     ] {
-        let l = TcpListener::bind(first)?;
-        let up = TcpListener::bind(last)?;
-        let addr = l.local_addr()?;
-        let mut b = Bridge::new(l, up.local_addr()?)?;
-        let mut client = TcpStream::connect(addr)?;
-        b.accept(|l, p| live::verified(l, p, &[std::process::id()].into()))?;
-        if b.seq != 1 {
-            return Err("测试连接归属未确认".into());
+        for mode in ["direct", "connect", "socks4", "socks5"] {
+            exercise(first, last, mode)?;
         }
-        up.set_nonblocking(true)?;
-        let start = std::time::Instant::now();
-        let mut server = loop {
-            match up.accept() {
-                Ok((s, _)) => break s,
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(4) =>
-                {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                _ => return Err("测试上游连接失败".into()),
+    }
+    Ok(())
+}
+fn exercise(first: &str, last: &str, mode: &str) -> Result<()> {
+    let l = TcpListener::bind(first)?;
+    let up = TcpListener::bind(last)?;
+    let addr = l.local_addr()?;
+    let mut b = Bridge::new(l, up.local_addr()?)?;
+    let mut client = TcpStream::connect(addr)?;
+    b.accept(|l, p| live::verified(l, p, &[std::process::id()].into()))?;
+    if b.seq != 1 {
+        return Err("测试连接归属未确认".into());
+    }
+    up.set_nonblocking(true)?;
+    let start = std::time::Instant::now();
+    let mut server = loop {
+        match up.accept() {
+            Ok((s, _)) => break s,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(4) =>
+            {
+                thread::sleep(Duration::from_millis(5))
             }
+            _ => return Err("测试上游连接失败".into()),
+        }
+    };
+    server.set_nonblocking(false)?;
+    let mut decoder = crate::wire::Connection::default();
+    let mut events = vec![];
+    let mut transfer = |out: bool, data: &[u8]| -> Result<()> {
+        let (from, to) = if out {
+            (&mut client, &mut server)
+        } else {
+            (&mut server, &mut client)
         };
-        server.set_nonblocking(false)?;
-        let mut decoder = crate::wire::Connection::default();
-        let mut events = vec![];
-        let mut transfer = |out: bool, data: &[u8]| -> Result<()> {
-            let (from, to) = if out {
-                (&mut client, &mut server)
-            } else {
-                (&mut server, &mut client)
-            };
-            to.set_read_timeout(Some(Duration::from_secs(2)))?;
-            from.write_all(data)?;
-            let mut got = vec![0; data.len()];
-            to.read_exact(&mut got)?;
-            if data != got {
-                return Err("双向测试内容不符".into());
+        to.set_read_timeout(Some(Duration::from_secs(2)))?;
+        from.write_all(data)?;
+        let mut got = vec![0; data.len()];
+        to.read_exact(&mut got)?;
+        if data != got {
+            return Err("双向测试内容不符".into());
+        }
+        let mut n = 0;
+        while n < data.len() {
+            let chunk = b.rx.recv_timeout(Duration::from_secs(2))?;
+            if chunk.client != out {
+                return Err("方向错误".into());
             }
-            let mut n = 0;
-            while n < data.len() {
-                let chunk = b.rx.recv_timeout(Duration::from_secs(2))?;
-                if chunk.client != out {
-                    return Err("方向错误".into());
-                }
-                n += chunk.bytes.len();
-                events.extend(decoder.ordered(out, &chunk.bytes, 0.)?);
-            }
-            Ok(())
-        };
-        transfer(true, &[5, 1, 0])?;
-        transfer(false, &[5, 0])?;
-        let mut req = vec![5, 1, 0, 4];
-        req.extend([0; 18]);
-        transfer(true, &req)?;
-        req[1] = 0;
-        transfer(false, &req)?;
-        let mut greet = vec![19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
-        greet.extend(b"abcdabcd00");
-        for part in greet.chunks(3) {
-            transfer(false, part)?
+            n += chunk.bytes.len();
+            events.extend(decoder.ordered(out, &chunk.bytes, 0.)?);
         }
-        for out in [true, false] {
-            let h = u16::from_le_bytes(*b"cd") ^ if out { 223 } else { 65534 };
-            let mut data = h.to_le_bytes().to_vec();
-            data.extend((h ^ 4).to_le_bytes());
-            let mut body = [97, 97, 98, 99];
-            if out {
-                cw_transport::protocol::decode(
-                    &mut body,
-                    b"test",
-                    b"abcd",
-                    Some(&crate::profile::KEY),
-                )
-            }
-            data.extend(body);
-            transfer(out, &data)?;
+        Ok(())
+    };
+    match mode {
+        "direct" => {}
+        "connect" => {
+            transfer(
+                true,
+                b"CONNECT localhost:8500 HTTP/1.1\r\nHost: localhost:8500\r\n\r\n",
+            )?;
+            transfer(false, b"H")?;
+            transfer(false, b"TTP/1.1 200 Connection established\r\n\r\n")?;
         }
-        if !matches!(&events[..],[crate::wire::Event::Client(None,v),crate::wire::Event::Server(d)] if v==b"test"&&d==&[0,0,1,2])
-        {
-            return Err("测试帧解码不符".into());
+        "socks4" => {
+            transfer(true, &[4, 1, 33, 52, 127, 0, 0, 1, 0])?;
+            transfer(false, &[0, 90, 0, 0, 0, 0, 0, 0])?;
         }
-        b.stop();
-        client.shutdown(Shutdown::Write)?;
-        server.shutdown(Shutdown::Write)?;
-        for _ in 0..100 {
-            if b.active() == 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10))
+        "socks5" => {
+            transfer(true, &[5, 1, 0])?;
+            transfer(false, &[5, 0])?;
+            let mut req = vec![5, 1, 0, 4];
+            req.extend([0; 18]);
+            transfer(true, &req)?;
+            req[1] = 0;
+            transfer(false, &req)?;
         }
-        if b.active() != 0 {
-            return Err("测试转接未关闭".into());
+        _ => unreachable!(),
+    }
+    let mut greet = vec![19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
+    greet.extend(b"abcdabcd00");
+    for part in greet.chunks(3) {
+        transfer(false, part)?
+    }
+    for out in [true, false] {
+        let h = u16::from_le_bytes(*b"cd") ^ if out { 223 } else { 65534 };
+        let mut data = h.to_le_bytes().to_vec();
+        data.extend((h ^ 4).to_le_bytes());
+        let mut body = [97, 97, 98, 99];
+        if out {
+            cw_transport::protocol::decode(&mut body, b"test", b"abcd", Some(&crate::profile::KEY))
         }
+        data.extend(body);
+        transfer(out, &data)?;
+    }
+    if !matches!(&events[..],[crate::wire::Event::Client(None,v),crate::wire::Event::Server(d)] if v==b"test"&&d==&[0,0,1,2])
+    {
+        return Err("测试帧解码不符".into());
+    }
+    b.stop();
+    client.shutdown(Shutdown::Write)?;
+    server.shutdown(Shutdown::Write)?;
+    for _ in 0..100 {
+        if b.active() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10))
+    }
+    if b.active() != 0 {
+        return Err("测试转接未关闭".into());
     }
     Ok(())
 }

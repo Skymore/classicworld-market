@@ -15,6 +15,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::ClientToScreen,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+#[path = "checkout.rs"]
+mod checkout;
+#[path = "purchase.rs"]
+mod purchase;
 type Point = (i32, i32);
 macro_rules! asset {
     ($name:literal) => {
@@ -629,9 +633,12 @@ impl Window {
     }
 }
 pub fn run(cycle: bool, mut send: impl FnMut(String) -> bool) -> Result<String> {
-    scan(cycle, &mut send, None)
+    scan(cycle, &mut send, None, None)
 }
-pub fn tour(mut send: impl FnMut(String) -> bool) -> Result<String> {
+pub fn tour(
+    mut send: impl FnMut(String) -> bool,
+    trade: Option<std::sync::Arc<crate::buyer::Trade>>,
+) -> Result<String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tracking = crate::route::Feed::default();
     let finished = AtomicBool::new(false);
@@ -648,7 +655,7 @@ pub fn tour(mut send: impl FnMut(String) -> bool) -> Result<String> {
             tracking.lock().unwrap().fault = true;
             r
         });
-        let result = scan(false, &mut send, Some(&tracking));
+        let result = scan(false, &mut send, Some(&tracking), trade.as_deref());
         finished.store(true, Ordering::Release);
         worker.join().map_err(|_| "采集线程异常")??;
         result
@@ -658,7 +665,9 @@ fn scan(
     cycle: bool,
     send: &mut impl FnMut(String) -> bool,
     route: Option<&crate::route::Feed>,
+    trade: Option<&crate::buyer::Trade>,
 ) -> Result<String> {
+    let mut buyer = trade.map(purchase::Purchaser::new).transpose()?;
     let vision = Vision::new()?;
     let mut plan = Plan::new(cycle);
     let dir = crate::home()?.join("pending");
@@ -672,12 +681,13 @@ fn scan(
         sleep(Duration::from_secs(1))
     }
     let window = Window::current()?;
-    let mut tour = if route.is_some() {
+    let regular = if route.is_some() && !trade.is_some_and(|t| t.recent_only) {
         crate::channels::Tour::load()?
     } else {
         Default::default()
     };
-    let mut target = tour.room;
+    let mut tour = crate::priority::Navigation::new(regular, trade);
+    let mut target = tour.current.room;
     let mut changing: Option<Change> = None;
     let mut any_sign = false;
     let mut expected = None;
@@ -695,6 +705,12 @@ fn scan(
     let mut saved = None;
     let mut count = 0;
     for _ in 0..if route.is_some() { 864000 } else { 2400 } {
+        if tour.recent_done {
+            return Ok("近期目标房间已核对完毕".into());
+        }
+        if trade.is_some_and(|t| !t.valid()) {
+            return Ok("本机扫货已停止".into());
+        }
         window.check()?;
         let (data, w, h) = pixels(window.hwnd)?;
         if (w, h) != (1920, 1080) {
@@ -755,15 +771,15 @@ fn scan(
             if fault {
                 return Err("采集已退出".into());
             }
-            if !send(format!("第 {} 轮    目标 {target} 房    CH.{}    已记录 {shops} 家\r\n{}    Ctrl+Alt+F11 停止",tour.cycle,tour.channel,if changing.is_some(){"正在核对换线"}else if keys.is_none(){"等待连接、键位与坐标"}else{"等待画面和报文确认"})){return Ok("已停止".into())}
+            if !send(format!("第 {} 轮    目标 {target} 房    CH.{}    已记录 {shops} 家\r\n{}    Ctrl+Alt+F11 停止",tour.current.cycle,tour.current.channel,if changing.is_some(){"正在核对换线"}else if keys.is_none(){"等待连接、键位与坐标"}else{"等待画面和报文确认"})){return Ok("已停止".into())}
             if let Some(change) = &mut changing {
                 match change.step(&view, place, target, epoch, last)? {
                     ChangeStep::Key(key) => window.act(Action::Key(key))?,
                     ChangeStep::Wait => (),
                     ChangeStep::Accepted | ChangeStep::Refused => {
-                        if place != Some((tour.channel, target)) {
-                            tour.advance(false, true)?;
-                            tour.save()?
+                        if place != Some((tour.current.channel, target)) {
+                            tour.advance(false, true, trade)?;
+                            target = tour.current.room;
                         }
                         expected = place.map(|v| v.0);
                         changing = None;
@@ -877,14 +893,14 @@ fn scan(
                 }));
                 continue;
             }
-            if tour.complete {
+            if tour.current.complete {
                 tour.save()?;
                 return Ok(format!(
                     "已返回 1 房，完成 {} 轮，共记录 {shops} 家",
-                    tour.cycle - 1
+                    tour.current.cycle - 1
                 ));
             }
-            if ch != tour.channel {
+            if ch != tour.current.channel {
                 if view.shop
                     || view.channel.is_some()
                     || view.menu
@@ -893,16 +909,16 @@ fn scan(
                 {
                     return Err("换线前请关闭商店和菜单".into());
                 }
-                changing = Some(Change::new(ch, tour.channel, epoch));
+                changing = Some(Change::new(ch, tour.current.channel, epoch));
                 since = Instant::now();
                 window.act(Action::Key(VK_ESCAPE))?;
                 sleep(Duration::from_millis(250));
                 continue;
             }
-            if tour.returning {
-                tour.depart(cycles);
-                target = tour.room;
-                if !tour.complete {
+            if tour.current.returning {
+                tour.current.depart(cycles);
+                target = tour.current.room;
+                if !tour.current.complete {
                     tour.save()?
                 }
                 reached = false;
@@ -935,6 +951,12 @@ fn scan(
             } else if shops > last_shop && view.shop {
                 saved = step.frame.title_hash;
                 count = shops;
+                if let Some(buyer) = &mut buyer {
+                    if buyer.visit(&window, feed, shops, epoch, &f)? {
+                        since = Instant::now();
+                        continue;
+                    }
+                }
             }
         }
         if plan.phase == Phase::Search {
@@ -971,8 +993,8 @@ fn scan(
         }
         if a == Action::Done {
             if route.is_some() {
-                tour.advance(!any_sign && plan.seen.is_empty(), false)?;
-                tour.save()?;
+                tour.advance(!any_sign && plan.seen.is_empty(), false, trade)?;
+                target = tour.current.room;
                 plan = Plan::new(false);
                 reached = false;
                 since = Instant::now();

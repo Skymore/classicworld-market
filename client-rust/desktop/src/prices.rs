@@ -24,7 +24,12 @@ pub struct Book {
     pub rules: std::sync::Arc<crate::settings::Settings>,
     #[serde(default)]
     pub maps: BTreeMap<u32, serde_json::Value>,
+    #[serde(default)]
+    pub mobs: BTreeMap<u32, serde_json::Value>,
     items: BTreeMap<u32, Quote>,
+}
+pub fn basic_drop(id: u32) -> bool {
+    matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004)
 }
 impl Book {
     pub fn name(&self, id: u32) -> String {
@@ -38,12 +43,46 @@ impl Book {
     pub fn load() -> Self {
         crate::home()
             .ok()
-            .and_then(|p| crate::sync::read(&p.join("prices.json")).ok())
+            .and_then(|p| {
+                let local = p.join("prices.json");
+                if local.exists() {
+                    crate::sync::read(&local).ok()
+                } else {
+                    crate::sync::read(
+                        &p.with_file_name("ClassicWorldMarket")
+                            .join("captures/grind/prices.json"),
+                    )
+                    .ok()
+                }
+            })
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_else(|| Self {
                 rules: crate::settings::current(),
                 ..Self::default()
             })
+    }
+    pub fn basis(&self, id: u32) -> &'static str {
+        if id == 2020027 {
+            return "固定价";
+        }
+        let quote = self.items.get(&id);
+        let npc = quote.and_then(|q| q.npc_sell).or_else(|| {
+            NPC.binary_search_by_key(&id, |x| x.0)
+                .ok()
+                .map(|i| NPC[i].1 as f64)
+        });
+        if self.rules.price_basis != "npc"
+            && quote
+                .and_then(|q| q.typical)
+                .is_some_and(|p| p > 0. && (id / 10000 != 400 || npc.is_none_or(|n| p > n * 1.3)))
+        {
+            return "典型价";
+        }
+        if npc.is_some() {
+            "NPC 回收价"
+        } else {
+            "无价格"
+        }
     }
     pub fn price(&self, id: u32, cost: bool) -> Option<f64> {
         if cost && matches!(id / 10000, 207 | 233) {
@@ -144,9 +183,7 @@ impl Book {
     pub fn basic(&self, seg: &Segment) -> f64 {
         seg.loot
             .iter()
-            .filter(|&(&id, _)| {
-                matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004)
-            })
+            .filter(|&(&id, _)| basic_drop(id))
             .map(|(&id, &qty)| self.price(id, false).unwrap_or(0.) * qty as f64)
             .sum()
     }
@@ -205,12 +242,35 @@ impl Book {
             .into_iter()
             .collect::<Vec<_>>();
         let mut book = Book::load();
-        for group in ids.chunks(100) {
-            let q = group
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
+        let maps = stats
+            .segments
+            .iter()
+            .filter_map(|s| s.map)
+            .chain(stats.map)
+            .filter(|id| (1..1_000_000_000).contains(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mobs = stats
+            .segments
+            .iter()
+            .flat_map(|s| s.mobs.keys().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let chunk =
+            |list: &Vec<u32>, i: usize| list.iter().skip(i).take(100).copied().collect::<Vec<_>>();
+        let ids_csv = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        for i in (0..ids.len().max(maps.len()).max(mobs.len())).step_by(100) {
+            let group = chunk(&ids, i);
+            let world = chunk(&maps, i);
+            let monsters = chunk(&mobs, i);
+            let q = format!(
+                "{}&maps={}&mobs={}",
+                ids_csv(&group),
+                ids_csv(&world),
+                ids_csv(&monsters)
+            );
             let data = crate::sync::request(
                 "mxd.ruit.me",
                 &format!("/api/v1/grind/prices?ids={q}"),
@@ -220,7 +280,17 @@ impl Book {
             )?;
             let values: serde_json::Value = serde_json::from_slice(&data)?;
             let rows = values["prices"].as_object().ok_or("价格格式错误")?;
-            for id in group {
+            for (kind, keys, dest) in [
+                ("maps", &world, &mut book.maps),
+                ("mobs", &monsters, &mut book.mobs),
+            ] {
+                for key in keys {
+                    if let Some(row) = values[kind].get(key.to_string()).filter(|r| r.is_object()) {
+                        dest.insert(*key, row.clone());
+                    }
+                }
+            }
+            for id in &group {
                 if let Some(v) = rows.get(&id.to_string()) {
                     book.items.insert(*id, serde_json::from_value(v.clone())?);
                 }
