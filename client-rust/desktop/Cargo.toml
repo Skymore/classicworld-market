@@ -1,6 +1,6 @@
 [package]
 name = "classicworld-desktop"
-version = "0.8.37"
+version = "0.8.38"
 edition = "2021"
 publish = false
 license = "GPL-3.0-or-later"
@@ -17,8 +17,12 @@ png = "0.17"
 zip = {version="0.6.6", default-features=false,features=["deflate"]}
 des = "0.8"
 windows-sys = { version="0.59", features=["Win32_Foundation","Win32_System_Registry","Win32_Globalization","Win32_Security_Cryptography","Win32_System_Threading","Win32_System_LibraryLoader","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock","Win32_Networking_WinHttp","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Controls_Dialogs","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_Storage_FileSystem"] }
-windows = { version = "0.58.0", features = ["Win32_Media_Speech", "Win32_System_Com"] }
+windows = { version = "0.58.0", features = ["Win32_UI_Shell","Win32_Media_Speech", "Win32_System_Com"] }
+webview2-com = "=0.33.0"
 
 [profile.release]
 strip = true
 lto = "thin"
+
+[build-dependencies]
+serde_json = "1"

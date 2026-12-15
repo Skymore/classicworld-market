@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod alerts;
-mod appearance;
+
 mod assist;
 mod bindings;
 mod bridge;
@@ -40,7 +40,9 @@ fn wide(s: &str) -> Vec<u16> {
 mod replay;
 mod route;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+mod desktop;
 mod ui;
+mod web;
 fn home() -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?,

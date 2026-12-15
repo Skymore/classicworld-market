@@ -54,7 +54,7 @@ fn tier(id: u32, price: Option<f64>, tiers: bool) -> u8 {
     }
 }
 pub struct Display {
-    book: Book,
+    pub(crate) book: Book,
     voice: Option<SyncSender<String>>,
     buffs: Vec<i32>,
     recent: String,

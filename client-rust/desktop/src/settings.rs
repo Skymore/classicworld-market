@@ -420,6 +420,18 @@ pub fn init() -> Result<()> {
     let path = crate::home()?.join("settings.json");
     if path.try_exists()? {
         *ACTIVE.write().unwrap() = Arc::new(Settings::read(&path)?)
+    } else if let Some(base) = path.parent() {
+        // Only inherit appearance. Never arm input, uploads or recording on first run.
+        let prefs = base
+            .with_file_name("ClassicWorldMarket")
+            .join("desktop-settings.json");
+        if let Ok(s) = Settings::read(&prefs) {
+            *ACTIVE.write().unwrap() = Arc::new(Settings {
+                theme: s.theme,
+                language: s.language,
+                ..Default::default()
+            })
+        }
     }
     Ok(())
 }

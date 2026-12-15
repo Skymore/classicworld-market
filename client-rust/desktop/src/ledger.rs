@@ -216,6 +216,11 @@ impl Stats {
         };
         for &i in &l.parts {
             let seg = &self.segments[i];
+            if run.actor.is_none() {
+                run.actor = seg.actor;
+                run.start = seg.start;
+            }
+            run.map = seg.map;
             run.absorb(seg);
             run.active += if l.active == Some(i) {
                 (t.min(l.last + f64::from(self.rules.idle_seconds)) - seg.start).max(0.)

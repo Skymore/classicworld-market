@@ -1,6 +1,6 @@
 # Windows 客户端采集和离线验证
 
-## OneBanana 独立 Rust 测试版 v0.8.37
+## OneBanana 独立 Rust 测试版 v0.8.38
 
 [本机使用说明](client-rust/desktop/README.md) 记录本机兼容性结果及缺口。新入口在 `client-rust/desktop`，依赖传输库时关闭默认的 Python 适配层。Winsock 和可选的系统 Packet Monitor 独立会话输出到同一条连接状态机，无需 WinDivert。只有进程所有权确认的流才进入解码。新 SYN 触发所有权刷新，不缓存未确认的载荷。协议、背包、账本、重算、读屏、上传、更新和 Win32 窗口分别放在独立模块。既有 Python 包保留供兼容性对照。
 
@@ -9,10 +9,16 @@
 ```powershell
 cargo test --locked --release --manifest-path client-rust/desktop/Cargo.toml
 cargo clippy --locked --manifest-path client-rust/desktop/Cargo.toml --all-targets -- -D warnings
-./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/onebanana-037"
+./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/onebanana-038"
 ```
 
 三个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 仅传入本机刚构建的可信测试包绝对路径，测试会解压并启动其中的隐藏窗口自检，校验正确与错误的启动信号。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+
+### v0.8.38 旧版界面
+
+- 使用仓库已有 desktop_ui 页面、语音与样式，按 web/react/.vite/manifest.json 打包本地客户端页。WebView2 从内存接收资源，不开启 HTTP 监听端口。仅固定本地主文档可调用原生接口。外部页面保留原版 iframe 限制，不能访问 Rust 调用接口。独立浏览器资料保存在测试版目录下。
+- 主程序和数据处理仍为 Rust，复用原版 React/JS 展示层。COPYING.WebView2 包含 webview2-rs MIT 声明及 Microsoft.Web.WebView2 1.0.2592.51 的许可证与通知。COPYING.Frontend 汇总前端依赖许可，两者随打包合入现有声明文件。
+- --self-test 在隐藏窗口中加载主界面和悬浮窗，检查扫描、刷图、设置、历史、扫货与账号未登录面板。仅测试时可设置 CW_UI_TEST_DIR 到本机空目录，导出不含私人数据的 scan.png 和 settings.png。未修改解析和历史计账，仍用 r27。详见包内 README 的联网能力说明。
 
 ### v0.8.37 验收范围
 

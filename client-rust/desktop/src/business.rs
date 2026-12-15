@@ -226,6 +226,9 @@ impl State {
         }
         self.deaths.push_back((t, id, party));
     }
+    pub fn desktop_buffs(&self, t: f64) -> impl Iterator<Item = Value> + '_ {
+        self.buffs.iter().filter(move |(_,v)|v.0>t).map(move|(&id,v)|json!({"source":id,"seconds":v.0-t,"total":v.0-t,"name":crate::assist::name(id),"item_id":null}))
+    }
     pub fn active_buffs(&self, t: f64) -> impl Iterator<Item = i32> + '_ {
         self.buffs
             .iter()

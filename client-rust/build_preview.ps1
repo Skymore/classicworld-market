@@ -41,6 +41,8 @@ try {
     Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/OneBananaProbe.exe"
     Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/OneBanana.exe"
     Copy-Item -LiteralPath 'desktop/README.md','../COPYING.MapleLib','../THIRD_PARTY_NOTICES.md' -Destination $dir
+    Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value (Get-Content -LiteralPath 'desktop/COPYING.Frontend' -Raw) -Encoding utf8NoBOM
+    Copy-Item -LiteralPath '../assets/app-icon.ico' -Destination "$OutputDir/OneBanana.ico"
     # Keep the existing updater allowlist while including scanner attribution.
     Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value "`n## Scanner source notices`n" -Encoding utf8NoBOM
     Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value (Get-Content -LiteralPath '../scanner/THIRD_PARTY_NOTICES.md' -Raw) -Encoding utf8NoBOM
@@ -52,6 +54,9 @@ try {
         $pkg = $packages[$key]
         $files = @(Get-ChildItem -LiteralPath (Split-Path $pkg.manifest_path) -File |
             Where-Object Name -Match '^(LICEN[CS]E|COPYING|UNLICENSE|NOTICE)' | Sort-Object Name)
+        if ($pkg.name -in @('webview2-com','webview2-com-macros','webview2-com-sys')) {
+            $files = @(Get-Item -LiteralPath 'desktop/COPYING.WebView2')
+        }
         if (!$files.Count) { throw "Missing license for $key" }
         $null = $notices.AppendLine("`n== $key | $($pkg.license) | $($pkg.repository) ==")
         foreach ($f in $files) {

@@ -364,6 +364,16 @@ pub fn capture(
                 reminders.extend(s.state.reminders(time, stats.rules.buff_warn_seconds))
             }
             summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    即将到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            display.book.rules = crate::settings::current();
+            crate::desktop::publish(
+                &stats,
+                &display.book,
+                time,
+                sessions
+                    .values()
+                    .flat_map(|s| s.state.desktop_buffs(time))
+                    .collect(),
+            );
             let hungry: usize = sessions.values().map(|s| s.state.hungry(time)).sum();
             if hungry > 0 {
                 summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
@@ -611,6 +621,16 @@ pub fn relay(
                 summary += "\r\n本机录像已停止，写入失败或队列过载"
             }
             stats.tick(time);
+            display.book.rules = crate::settings::current();
+            crate::desktop::publish(
+                &stats,
+                &display.book,
+                time,
+                sessions
+                    .values()
+                    .flat_map(|s| s.0.state.desktop_buffs(time))
+                    .collect(),
+            );
             display.render(&mut stats, time, &buff, &mut summary);
             if !emit(summary.clone()) && !stopping {
                 bridge.stop();
