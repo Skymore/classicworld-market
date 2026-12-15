@@ -180,6 +180,10 @@ struct Report {
     duplicate: usize,
     equal_totals: usize,
     aligned_segments: usize,
+    manual_bridge_notes: usize,
+    balance_bridge_notes: usize,
+    idle_coin_notes: usize,
+    review_only: usize,
     overlap_notes: usize,
     estimated_kill_notes: usize,
     bridge_notes: usize,
@@ -334,10 +338,27 @@ fn restore(row: &mut Value, f: &Facts) -> bool {
     changed
 }
 fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: &mut Report) {
+    // Each lookup is limited to one actor and the original time window.
+    let mut runs = HashMap::<u32, Vec<_>>::new();
+    for (i, x) in s.runs.iter().enumerate() {
+        if let Some(actor) = x.actor {
+            runs.entry(actor).or_default().push((i, x));
+        }
+    }
+    for group in runs.values_mut() {
+        group.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+    }
     let mut taken = std::collections::HashSet::new();
     for (i, r) in rows.iter_mut().enumerate() {
         if let Some(record) = r.as_object_mut() {
-            for key in ["rebuilt", "rebuilt_parts", "replay_notes", "replay_status"] {
+            for key in [
+                "rebuilt",
+                "rebuilt_parts",
+                "replay_notes",
+                "replay_status",
+                "replay_delta",
+                "review_only",
+            ] {
                 record.remove(key);
             }
         }
@@ -356,15 +377,10 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                 .spans
                 .get(&f.actor)
                 .is_some_and(|&(a, b)| a <= start && b >= end);
-            let mut matches: Vec<_> = s
-                .runs
-                .iter()
-                .enumerate()
-                .filter(|(_, x)| {
-                    x.actor == Some(f.actor) && x.start >= start - 5. && x.start < end - 1.
-                })
-                .collect();
-            matches.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+            let group = runs.get(&f.actor).map_or(&[][..], Vec::as_slice);
+            let lo = group.partition_point(|(_, x)| x.start < start - 5.);
+            let hi = group.partition_point(|(_, x)| x.start < end - 1.);
+            let matches = &group[lo..hi];
             if let Some(&(_, head)) = matches.first() {
                 if !covered || index.gaps.iter().any(|t| *t >= start && *t <= end) {
                     report.incomplete += 1
@@ -452,6 +468,84 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
     align_and_explain(rows, index, s, report);
     report.uncovered = rows.len() - report.rebuilt;
 }
+fn difference(row: &Value, report: &mut Report) -> (Option<Value>, Vec<&'static str>) {
+    let r = &row["rebuilt"];
+    let mut notes = vec![];
+    let diff = |new: &str, old: &str| r[new].as_i64()?.checked_sub(row[old].as_i64()?);
+    let (Some(x), Some(m), Some(k)) = (
+        diff("exp_net", "exp"),
+        diff("mesos", "mesos"),
+        diff("kills", "kills"),
+    ) else {
+        return (None, notes);
+    };
+    let has = |key: &str, n: i64| {
+        r[key]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v.as_u64() == Some(n.unsigned_abs())))
+    };
+    let a = row["exp_bridged"].as_u64().unwrap_or_default();
+    let b = r["bridged"].as_u64().unwrap_or_default();
+    if x != 0 && a != b {
+        report.bridge_notes += 1;
+        if i128::from(b) - i128::from(a) == i128::from(x) {
+            notes.push("经验差额与重连补记差额相同");
+        } else {
+            notes.push("重连经验补记不同")
+        }
+    }
+    if m > 0 && has("balance_bridges", m) {
+        report.inventory_notes += 1;
+        report.balance_bridge_notes += 1;
+        notes.push("金币差额与重连余额增量相同，缺少逐笔拾取证据");
+    } else if m < 0 && has("idle_coins", m) {
+        report.idle_coin_notes += 1;
+        notes.push("空闲阈值后五秒内有同额金币，旧版检查时机可能不同");
+    } else if m != 0 && r["estimated_changes"].as_u64().unwrap_or_default() > 0 {
+        report.inventory_notes += 1;
+        notes.push("存在背包或余额补记")
+    }
+    if let (Some(before), Some(after)) = (row["started_at"].as_f64(), r["start"].as_f64()) {
+        if (before - after).abs() > 0.005 {
+            notes.push("重算与原记录起点不同")
+        }
+    }
+    (Some(json!({"exp":x,"mesos":m,"kills":k})), notes)
+}
+
+// Keep the longest prior interval per actor. An overlap with any shorter
+// interval also overlaps the longest. Ignore contacts of <= 500 ms.
+fn conflicts(spans: &mut [(usize, u32, f64, f64)], n: usize) -> (Vec<bool>, Vec<bool>) {
+    spans.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)));
+    let (mut overlap, mut duplicate) = (vec![false; n], vec![false; n]);
+    let mut prior: Option<(usize, u32, f64)> = None;
+    let mut prev: Option<(usize, u32, f64)> = None;
+    for &(id, actor, start, end) in spans.iter() {
+        if let Some((i, key, t)) = prev {
+            if key == actor && start - t <= 0.002 {
+                duplicate[i] = true;
+                duplicate[id] = true;
+            }
+        }
+        prev = Some((id, actor, start));
+        if end - start <= 0.5 {
+            continue;
+        }
+        if let Some((i, key, t)) = prior {
+            if key == actor {
+                if t - start > 0.5 {
+                    overlap[i] = true;
+                    overlap[id] = true;
+                }
+                if t >= end {
+                    continue;
+                }
+            }
+        }
+        prior = Some((id, actor, end));
+    }
+    (overlap, duplicate)
+}
 // Some pre-split histories ended long after play stopped. A contiguous chain
 // can contain a separate complete segment. Never use money or EXP to *select*
 // it, and never claim a segment twice, even when old summaries overlap.
@@ -470,6 +564,7 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
             spans.push((i, f.actor, a, b));
         }
     }
+    let (overlap, duplicate) = conflicts(&mut spans, rows.len());
     for &(i, actor, start, end) in &spans {
         let row = &mut rows[i];
         let status = row["replay_status"].as_str().unwrap_or_default();
@@ -493,10 +588,7 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
                         .is_some_and(|d| (x.duration() - d).abs() <= 0.51)
             });
             if let Some((k, p)) = found.next().filter(|_| found.next().is_none()) {
-                let unique = !spans
-                    .iter()
-                    .any(|&(j, a, t, _)| j != i && actor == a && (t - start).abs() <= 0.002);
-                if unique && used.insert(k) {
+                if !duplicate[i] && used.insert(k) {
                     let equal = row["exp"] == p.net_exp()
                         && row["mesos"] == p.mesos
                         && row["kills"] == p.kills;
@@ -517,22 +609,32 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
             }
         }
         let r = &row["rebuilt"];
+        let legacy_pause = r["manual_xp"].as_array().is_some_and(|v| !v.is_empty());
+        if legacy_pause {
+            report.manual_bridge_notes += 1;
+        }
         if r.is_object()
             && row["exp"] == r["exp_net"]
             && row["mesos"] == r["mesos"]
             && row["kills"] == r["kills"]
         {
+            if legacy_pause {
+                row["replay_notes"] =
+                    json!(["按旧版规则对照了手动暂停期间的重连经验，新版实时统计不计入"]);
+            }
             continue;
         }
-        let mut flags = vec![];
+        let (delta, mut flags) = difference(row, report);
+        if legacy_pause {
+            flags.push("旧版重算含手动暂停期间的重连经验");
+        }
+        let mut review_only = false;
         if let Some(status) = row["replay_status"].as_str() {
             flags.push(status)
         }
-        if spans
-            .iter()
-            .any(|&(j, a, b, e)| j != i && actor == a && end.min(e) - start.max(b) > 0.5)
-        {
+        if overlap[i] {
             report.overlap_notes += 1;
+            review_only = true;
             flags.push("与相邻记录的时间重叠")
         }
         if row["kills_estimated"] == true {
@@ -544,18 +646,27 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
                 flags.push("有效时长不同")
             }
         }
-        if r["bridged"].as_u64().unwrap_or_default() > 0 && r["exp_net"] != row["exp"] {
-            report.bridge_notes += 1;
-            flags.push("存在重连经验补记")
+        if row["gaps"].as_u64().unwrap_or_default() > 0 {
+            review_only = true;
+            flags.push("旧记录有采集缺口");
         }
-        if r["estimated_changes"].as_u64().unwrap_or_default() > 0 && r["mesos"] != row["mesos"] {
-            report.inventory_notes += 1;
-            flags.push("存在背包或余额补记")
+        if review_only && r.is_object() {
+            report.review_only += 1;
+        }
+        if !r.is_object() {
+            review_only = true;
         }
         if flags.is_empty() {
             flags.push("原始事件和场次边界待核对")
         }
-        row["replay_notes"] = json!(flags);
+        let notes = json!(flags);
+        row["replay_notes"] = notes;
+        if let Some(v) = delta {
+            row["replay_delta"] = v
+        }
+        if review_only {
+            row["review_only"] = true.into()
+        }
     }
 }
 pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) -> Result<String> {
@@ -573,6 +684,7 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     };
     let paths = files(&base.join("frames"))?;
     let mut stats = Stats::totals();
+    stats.saved_clock = true;
     crate::replay::run_files(&paths, &mut stats, &mut progress, Some(&mut index))?;
     let mut report = Report {
         history: rows.len(),
@@ -600,8 +712,21 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     let temp = dest.with_extension("part");
     let mut f = fs::File::create_new(&temp)?;
     let result = (|| -> Result<()> {
-        let out = json!({"replay_version":crate::REPLAY_VERSION,"report":report,"repaired":rows,"stats":stats});
-        let data = serde_json::to_vec(&out)?;
+        // Serialize borrowed fields once. Building a second JSON tree here
+        // duplicates all charts and inventories while the original is live.
+        #[derive(serde::Serialize)]
+        struct Output<'a> {
+            replay_version: &'static str,
+            report: &'a Report,
+            repaired: &'a [Value],
+            stats: &'a Stats,
+        }
+        let data = serde_json::to_vec(&Output {
+            replay_version: crate::REPLAY_VERSION,
+            report: &report,
+            repaired: &rows,
+            stats: &stats,
+        })?;
         if data.len() > 64 * 1024 * 1024 {
             return Err("修复结果超过本机摘要上限".into());
         }
@@ -613,13 +738,50 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     drop(f);
     let _ = fs::remove_file(temp);
     result?;
-    Ok(format!("历史 {} 场    起点匹配 {}    补全 {}    可重算 {}    三项一致 {}    保留原边界 {}\r\n装备按属性估价 {} 行    录像 {} 份    跳过 {} 条\r\n已保存 {}",
-        rows.len(),report.matched,report.restored,report.rebuilt,report.equal_totals,report.uncovered,report.gear_rows,report.files,report.rejected,dest.display()))
+    Ok(format!("历史 {} 场    起点匹配 {}    补全 {}    有候选 {}    三项一致 {}    差异中仅供核对 {}    无完整候选 {}\r\n装备按属性估价 {} 行    录像 {} 份    跳过 {} 条\r\n已保存 {}",
+        rows.len(),report.matched,report.restored,report.rebuilt,report.equal_totals,report.review_only,report.uncovered,report.gear_rows,report.files,report.rejected,dest.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_matches_pairwise_for_nested_windows_and_ties() {
+        let mut spans = vec![
+            (0, 1, 1., 100.),
+            (1, 1, 3., 5.),
+            (2, 1, 4.5, 7.),
+            (3, 1, 7., 7.5),
+            (4, 2, 1., 9.),
+            (5, 1, 100., 110.),
+            (6, 1, 100.001, 100.1),
+        ];
+        let (overlap, duplicate) = conflicts(&mut spans, 7);
+        for &(i, key, a, b) in &spans {
+            assert_eq!(
+                overlap[i],
+                spans
+                    .iter()
+                    .any(|&(j, k, x, y)| i != j && k == key && b.min(y) - a.max(x) > 0.5)
+            );
+            assert_eq!(
+                duplicate[i],
+                spans
+                    .iter()
+                    .any(|&(j, k, x, _)| i != j && k == key && (x - a).abs() <= 0.002)
+            );
+        }
+    }
+    #[test]
+    fn signed_reconciliation_never_mutates_totals() {
+        let mut report = Report::default();
+        let row = json!({"exp":500,"mesos":20,"kills":1,"exp_bridged":475,"rebuilt":{"exp_net":25,"mesos":2044,"kills":0,"bridged":0,"balance_bridges":[2024]}});
+        let (delta, notes) = difference(&row, &mut report);
+        assert_eq!(delta.unwrap(), json!({"exp":-475,"mesos":2024,"kills":-1}));
+        assert_eq!(notes.len(), 2);
+        assert_eq!((report.bridge_notes, report.balance_bridge_notes), (1, 1));
+        assert_eq!(row["exp"], 500);
+    }
     #[test]
     fn segment_alignment_requires_unique_continuous_evidence() {
         for (count, gap, duplicate, expected) in [

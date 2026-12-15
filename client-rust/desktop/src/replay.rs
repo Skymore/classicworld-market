@@ -117,6 +117,7 @@ pub fn run_files(
     let mut states = States::new();
     stats.ledgers.clear();
     let mut last = 0.;
+    let mut tick = 0.;
     for (i, path) in paths.iter().enumerate() {
         if !progress(format!(
             "重算第 {} / {} 份录像    已读 {} 帧",
@@ -204,6 +205,10 @@ pub fn run_files(
                 }
                 continue;
             };
+            if stats.saved_clock && r.t - tick >= 5. {
+                stats.tick(r.t);
+                tick = r.t;
+            }
             // Recordings can span hundreds of channel switches. Keep only the
             // most recently active connection states, never the whole file.
             if states.len() >= 128 && !states.contains_key(name) {

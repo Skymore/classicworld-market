@@ -56,6 +56,9 @@ pub struct Stats {
     // Totals-only consumers never render charts or individual party rates.
     #[serde(skip)]
     pub totals_only: bool,
+    // Only old SQLite repairs use ReplayTracker’s five-second tick cadence.
+    #[serde(skip)]
+    pub saved_clock: bool,
     #[serde(skip, default = "crate::settings::current")]
     pub rules: std::sync::Arc<crate::settings::Settings>,
     #[serde(skip)]

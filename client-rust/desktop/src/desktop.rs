@@ -118,7 +118,11 @@ pub fn publish<'a>(s: &Stats, book: &Book, t: f64, states: impl Iterator<Item = 
         .take(3)
         .map(|seg| details::row(seg, s, book, "ended", None, seg.last))
         .collect::<Vec<_>>();
-    let v = json!({"runs":runs,"finished":finished,"characters":characters,"holdings":holdings,"recording":s.rules.record_frames,"alive_at":t,"stale":!seen,"calibration":crate::services::checks(s),"protocol_warning":s.protocol_warning(),"frames":s.frames,"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":seen});
+    let mut v = json!({"recording":s.rules.record_frames,"alive_at":t,"stale":!seen,"calibration":crate::services::checks(s),"protocol_warning":s.protocol_warning(),"frames":s.frames,"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":seen});
+    v["runs"] = Value::Array(runs);
+    v["finished"] = Value::Array(finished);
+    v["characters"] = Value::Array(characters);
+    v["holdings"] = holdings;
     *LIVE.lock().unwrap() = Some(std::sync::Arc::new(v))
 }
 pub fn history() -> Result<Value> {
@@ -135,7 +139,7 @@ pub fn history() -> Result<Value> {
         .map(|x| x.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect::<Vec<_>>();
-    paths.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    paths.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
     let mut runs = vec![];
     let mut repaired = false;
     for path in paths {
@@ -151,7 +155,7 @@ pub fn history() -> Result<Value> {
                     repaired = true
                 }
             }
-        } else if let Ok((s, _)) = crate::history::load(&path) {
+        } else if let Ok(s) = crate::history::stats(&path) {
             runs.extend(
                 s.runs
                     .iter()

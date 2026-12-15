@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "classicworld-desktop"
-version = "0.8.39"
+version = "0.8.40"
 dependencies = [
  "base64",
  "classicworld-transport",

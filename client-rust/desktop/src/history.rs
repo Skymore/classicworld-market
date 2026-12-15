@@ -143,7 +143,7 @@ pub fn repaired(path: &Path) -> Result<Vec<serde_json::Value>> {
     }
     Ok(rows.repaired)
 }
-pub fn load(path: &Path) -> Result<(Stats, String)> {
+fn read_saved(path: &Path) -> Result<Saved> {
     let mut buf = Vec::new();
     File::open(path)?
         .take(64 * 1024 * 1024 + 1)
@@ -155,11 +155,22 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
     if data.replay_version != REPLAY_VERSION
         && !matches!(
             data.replay_version.as_str(),
-            "r24-2026-12-15" | "r25-2026-12-15" | "r26-2026-12-15" | "r27-2026-12-15"
+            "r24-2026-12-15"
+                | "r25-2026-12-15"
+                | "r26-2026-12-15"
+                | "r27-2026-12-15"
+                | "r28-2026-12-15"
         )
     {
         return Err("摘要版本不同，请用录像重算".into());
     }
+    Ok(data)
+}
+pub fn stats(path: &Path) -> Result<Stats> {
+    Ok(read_saved(path)?.stats)
+}
+pub fn load(path: &Path) -> Result<(Stats, String)> {
+    let data = read_saved(path)?;
     let mut text = String::new();
     if !data.repaired.is_empty() {
         use std::fmt::Write;
@@ -179,6 +190,8 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
             let exp = candidate.get("exp_net").unwrap_or(&candidate["exp"]);
             let state = if !candidate.is_object() {
                 "保留原记录"
+            } else if row["review_only"] == true {
+                "仅供核对"
             } else if *exp == row["exp"]
                 && ["mesos", "kills"].iter().all(|&k| candidate[k] == row[k])
             {
@@ -211,7 +224,14 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
                     );
                 }
             }
-            if state == "重算有差异" {
+            if let Some(d) = row["replay_delta"].as_object() {
+                let _ = write!(
+                    text,
+                    "差额（重算减原场次）    经验 {}    金币 {}    击杀 {}\r\n",
+                    d["exp"], d["mesos"], d["kills"]
+                );
+            }
+            if matches!(state, "重算有差异" | "仅供核对") {
                 let _ = write!(
                     text,
                     "重算值    经验 {}    金币 {}    击杀 {}\r\n",

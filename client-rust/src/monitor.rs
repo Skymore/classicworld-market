@@ -46,6 +46,7 @@ struct Filter {
     sender: SyncSender<Vec<u8>>,
     discover: bool,
     changed: bool,
+    dropped: u64,
 }
 static FILTER: Mutex<Option<Filter>> = Mutex::new(None);
 static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -93,7 +94,9 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
         return;
     };
     if f.flows.contains(&(a, b)) || f.flows.contains(&(b, a)) {
-        let _ = f.sender.try_send(raw.to_vec());
+        if f.sender.try_send(raw.to_vec()).is_err() {
+            f.dropped = f.dropped.saturating_add(1);
+        }
     } else if syn && f.discover {
         // Only a bit, no address or bytes of an unowned connection.
         f.changed = true;
@@ -133,6 +136,13 @@ impl Monitor {
                 f.changed = false;
             }
         }
+    }
+    pub fn dropped(&self) -> u64 {
+        FILTER
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|f| f.id == self.id).map(|f| f.dropped))
+            .unwrap_or_default()
     }
     pub fn take_change(&self) -> bool {
         FILTER
@@ -199,6 +209,7 @@ impl Monitor {
                     sender: tx,
                     discover: false,
                     changed: false,
+                    dropped: 0,
                 });
             }
             checked("initialize", init(0x10000, null_mut(), &mut m.handle))?;

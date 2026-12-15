@@ -31,12 +31,13 @@ mod repair;
 mod scanner;
 mod services;
 mod settings;
+mod settlement;
 mod sweep;
 mod sync;
 mod timeline;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r28-2026-12-15";
+const REPLAY_VERSION: &str = "r29-2026-12-15";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -94,8 +95,19 @@ fn main() -> Result<()> {
         }
         Some("--settings") => println!("{}", settings::current().text()?),
         Some("--check-loopback") => {
-            bridge::check_loopback()?;
-            println!("本机转接与双向解码通过（直连、HTTP CONNECT、SOCKS4、SOCKS5 共 16 组）    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
+            let rounds = args
+                .get(1)
+                .map_or(Ok(1), |v| v.to_string_lossy().parse::<u32>())?;
+            if !(1..=100).contains(&rounds) {
+                return Err("回环测试轮数须在 1 到 100 之间".into());
+            }
+            for i in 1..=rounds {
+                bridge::check_loopback()?;
+                if rounds > 1 {
+                    println!("loopback {i}/{rounds} OK");
+                }
+            }
+            println!("本机转接与双向解码通过（单栈和双栈、直连、HTTP CONNECT、SOCKS4、SOCKS5 共 48 组，另含双栈并发与停止后转发）    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
         }
         Some("--trial") => ui::run(false)?,
         Some("--trial-failure-test") => {

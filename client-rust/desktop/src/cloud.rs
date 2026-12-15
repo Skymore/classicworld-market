@@ -185,6 +185,7 @@ struct Client {
     rules: Value,
     book: Book,
     message: String,
+    settlement_warning: bool,
     refresh: Instant,
     report: Instant,
     plan: Instant,
@@ -207,6 +208,7 @@ impl Client {
             rules: Value::Null,
             book: Book::load(),
             message: String::new(),
+            settlement_warning: false,
             refresh: now,
             report: now,
             plan: now,
@@ -225,6 +227,7 @@ impl Client {
         self.invitation = None;
         self.offered = None;
         self.recent.clear();
+        self.settlement_warning = false;
         self.message.clear();
         if let Some(r) = self.record.take() {
             r.clear(&self.home)?;
@@ -245,11 +248,21 @@ impl Client {
             other => other,
         }
     }
+    fn reconcile(&mut self) -> Result<()> {
+        let result = buyer::retry(&self.home, self.linked()?, self.send);
+        self.settlement_warning = result.is_err();
+        result.map_err(|_| "扫货结算尚未同步，请先核对上次交易".into())
+    }
     fn status(&self) -> Value {
         let Some(r) = &self.record else {
             return json!({"linked":false,"device":null,"account":null,"sweep":null});
         };
-        json!({"linked":true,"device":r.device,"account":r.account,"sweep":{"settings":limits(),"executor":executor(),"holdings":crate::desktop::holdings(),"run":self.run,"rules":self.rules,"recent":buyer::current().map(|t|t.recent.lock().unwrap().clone()).unwrap_or_else(|| self.recent.clone()),"message":self.message}})
+        let message = if self.settlement_warning {
+            "扫货结算尚未同步，请先核对上次交易"
+        } else {
+            self.message.as_str()
+        };
+        json!({"linked":true,"device":r.device,"account":r.account,"sweep":{"settings":limits(),"executor":executor(),"holdings":crate::desktop::holdings(),"run":self.run,"rules":self.rules,"recent":buyer::current().map(|t|t.recent.lock().unwrap().clone()).unwrap_or_else(|| self.recent.clone()),"message":message}})
     }
     fn apply(&mut self, v: &Value) -> Result<()> {
         if let Some(t) = buyer::current() {
@@ -466,6 +479,9 @@ impl Client {
                     return Err("本机需要确认".into());
                 }
                 let budget = body["budget"].as_u64().ok_or("预算无效")?;
+                if here {
+                    self.reconcile()?;
+                }
                 let mut a = self.call(START, Some(body))?;
                 if here {
                     let r = &a["run"];
@@ -504,6 +520,7 @@ impl Client {
                     self.run["state"] = "refused".into();
                     self.message.clear();
                 } else {
+                    self.reconcile()?;
                     let mut a = self.call(SWEEP, None)?;
                     let r = &a["run"];
                     if !buyer::available()
@@ -606,7 +623,7 @@ impl Client {
             }
         }
         if now >= self.report && buyer::current().is_none() {
-            let _ = buyer::retry(&self.home, self.linked()?, self.send);
+            let _ = self.reconcile();
             let mut body = limits();
             body["executor"] = executor();
             body["game"] = json!({"connected":crate::desktop::connected()});

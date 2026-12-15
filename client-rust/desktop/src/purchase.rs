@@ -214,7 +214,7 @@ impl<'a> Purchaser<'a> {
         {
             return Ok(false);
         }
-        let funds = self.trade.limits.order(self.trade.budget, self.spent);
+        let funds = self.trade.funds(self.spent);
         let candidates = items
             .iter()
             .enumerate()
@@ -291,6 +291,7 @@ impl<'a> Purchaser<'a> {
         let Some(o) = self.trade.reserve(&v.packet, &row, &key, qty)? else {
             return Ok(false);
         };
+        let pending = self.trade.prepare(&o)?;
         let mut submitted = false;
         let result = self.attempt(&v, item, index, &o, &before, &mut submitted);
         let status = if result.is_ok() {
@@ -316,7 +317,7 @@ impl<'a> Purchaser<'a> {
             recent.push_front(json!({"name":self.reader.name(item),"item_id":item,"status":status,"quantity":if result.is_ok(){o.qty}else{0},"units":if result.is_ok(){o.units}else{0},"price":row["price"],"spent":if result.is_ok(){o.total}else{0},"at":crate::now(),"reason":reason,"room":v.packet["location"]["room"],"channel":v.packet["location"]["channel"],"owner":v.packet["owner"]["name"]}));
             recent.truncate(20)
         }
-        self.trade.settle(&o, status, reason)?;
+        self.trade.settle(pending, status, reason)?;
         result?;
         // Shop contents have changed. Require a new packet before considering another purchase.
         feed.lock().unwrap().listing = Value::Null;

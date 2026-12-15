@@ -22,6 +22,7 @@ pub struct Trade {
     source: Value,
     initiator: String,
     ends_at: String,
+    ends: Instant,
     pub plan: Value,
     pub targets: Mutex<crate::priority::Targets>,
     pub version: u64,
@@ -33,6 +34,7 @@ pub struct Trade {
     send: SendApi,
     device: String,
     pub budget: u64,
+    remaining: AtomicU64,
     pub limits: crate::settings::SweepLimits,
     pub recent_only: bool,
     pub recent: Mutex<VecDeque<Value>>,
@@ -63,6 +65,51 @@ pub fn remove() {
     if let Some(t) = CURRENT.lock().unwrap().take() {
         t.stop()
     }
+}
+// The sweep API serializes chrono DateTime<Utc> with optional fractional
+// seconds. Round down to a whole second and limit by monotonic time as well.
+fn epoch_seconds(iso: &str) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::SystemTimeToFileTime,
+    };
+    let text = iso.strip_suffix('Z')?;
+    let (v, fraction) = text
+        .split_once('.')
+        .map_or((text, None), |(t, f)| (t, Some(f)));
+    if fraction
+        .is_some_and(|f| !(1..=9).contains(&f.len()) || !f.bytes().all(|c| c.is_ascii_digit()))
+        || v.len() != 19
+        || !v.bytes().zip(b"0000-00-00T00:00:00").all(|(x, &t)| {
+            if t == b'0' {
+                x.is_ascii_digit()
+            } else {
+                x == t
+            }
+        })
+    {
+        return None;
+    }
+    let time = SYSTEMTIME {
+        wYear: v[..4].parse().ok()?,
+        wMonth: v[5..7].parse().ok()?,
+        wDay: v[8..10].parse().ok()?,
+        wHour: v[11..13].parse().ok()?,
+        wMinute: v[14..16].parse().ok()?,
+        wSecond: v[17..].parse().ok()?,
+        wMilliseconds: 0,
+        wDayOfWeek: 0,
+    };
+    let mut out = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: both fixed-size structures are initialized and live for this call.
+    if unsafe { SystemTimeToFileTime(&time, &mut out) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(out.dwHighDateTime) << 32) | u64::from(out.dwLowDateTime);
+    (ticks / 10_000_000).checked_sub(11_644_473_600)
 }
 fn until(at: Instant, ttl: u64) -> Instant {
     at + Duration::from_secs(ttl.saturating_sub(10).min(15))
@@ -98,11 +145,22 @@ impl Trade {
         {
             return Err("轮次或规则未通过本机校验".into());
         }
+        let remaining = r["remaining"]
+            .as_u64()
+            .filter(|v| *v <= budget)
+            .ok_or("云端剩余预算无效")?;
         let recent_only = r["plan"]["scan"]["mode"] == "recent";
         let ends_at = r["ends_at"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("缺少结束时间")?;
+        let duration = epoch_seconds(ends_at).ok_or("无效的扫货结束时间")? as f64 - crate::now();
+        if duration <= 0. {
+            return Err("扫货轮次已到期".into());
+        }
+        let ends = Instant::now()
+            .checked_add(Duration::from_secs_f64(duration))
+            .ok_or("扫货结束时间超出范围")?;
         let plan = enrich(&r["plan"], crate::watch::bases)?;
         let now = Instant::now();
         let answer = send(
@@ -123,6 +181,7 @@ impl Trade {
             source: r["plan"].clone(),
             initiator: initiator.into(),
             ends_at: ends_at.into(),
+            ends,
             run: run.into(),
             plan,
             targets: Default::default(),
@@ -134,6 +193,7 @@ impl Trade {
             stopped: AtomicBool::new(false),
             checked: AtomicU64::new(0),
             budget,
+            remaining: AtomicU64::new(remaining),
             limits,
             recent_only,
             recent: Mutex::new(VecDeque::new()),
@@ -156,8 +216,14 @@ impl Trade {
     }
     pub fn valid(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
+            && Instant::now() < self.ends
             && Instant::now() < *self.expires.lock().unwrap()
             && self.limits == crate::settings::current().sweep
+    }
+    pub fn funds(&self, spent: u64) -> u64 {
+        self.limits
+            .order(self.budget, spent)
+            .min(self.remaining.load(Ordering::Acquire))
     }
     pub fn beat(&self) -> Result<()> {
         if !self.valid() {
@@ -175,6 +241,11 @@ impl Trade {
             self.stop();
             return Err("规则变化或授权失效".into());
         }
+        let Some(left) = response["remaining"].as_u64().filter(|x| *x <= self.budget) else {
+            self.stop();
+            return Err("云端剩余预算无效".into());
+        };
+        self.remaining.store(left, Ordering::Release);
         *self.expires.lock().unwrap() = now + Duration::from_secs(10);
         Ok(())
     }
@@ -196,6 +267,11 @@ impl Trade {
         if !self.valid() {
             return Err("租约已结束".into());
         }
+        let price = row["price"].as_u64().filter(|p| *p > 0).ok_or("缺少价格")?;
+        let qty = qty.min(self.remaining.load(Ordering::Acquire) / price);
+        if qty == 0 {
+            return Ok(None);
+        }
         let body = json!({"run":self.run,"lease":self.lease,"plan_version":self.version,"listing":key,"item_id":row["item_id"],"price":row["price"],"bundle":row["bundle"],"stock":row["stock"],"quantity":qty,
      "location":{"room":packet["location"]["room"],"channel":packet["location"]["channel"],"shop_id":packet["shop_id"],"owner":packet["owner"]["name"],"category":row["category"],"slot":row["slot"]}});
         let start = Instant::now();
@@ -211,7 +287,6 @@ impl Trade {
             .as_str()
             .filter(|s| account::identifier(s))
             .ok_or("预留编号无效")?;
-        let price = row["price"].as_u64().ok_or("缺少价格")?;
         let bundle = row["bundle"].as_u64().ok_or("缺少数量")?;
         let deadline = start
             + Duration::from_secs(
@@ -229,71 +304,27 @@ impl Trade {
             deadline,
         }))
     }
-    pub fn settle(&self, o: &Order, status: &str, reason: &str) -> Result<()> {
-        self.settle_in(&crate::home()?, o, status, reason)
+    pub fn prepare(&self, o: &Order) -> Result<crate::settlement::Pending> {
+        crate::settlement::Pending::begin(&crate::home()?, &self.device, o)
+            .inspect_err(|_| self.stop())
     }
-    fn settle_in(
+    pub fn settle(
         &self,
-        home: &std::path::Path,
-        o: &Order,
+        pending: crate::settlement::Pending,
         status: &str,
         reason: &str,
     ) -> Result<()> {
-        let bought = status == "bought";
-        let b = json!({"reservation":o.id,"status":status,"quantity":if bought{o.qty}else{0},"spent":if bought{o.total}else{0},"reason":reason});
-        let dir = home.join("settlements").join(&self.device);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}.json", o.id));
-        use std::io::Write;
-        let mut f = std::fs::File::create_new(&path)?;
-        f.write_all(&serde_json::to_vec(&b)?)?;
-        f.sync_all()?;
-        drop(f);
-        (self.send)(SETTLE, Some(&self.token), Some(b))?;
-        std::fs::remove_file(path)?;
-        Ok(())
+        let result = pending.finish(status, reason, |b| {
+            (self.send)(SETTLE, Some(&self.token), Some(b))
+        });
+        if result.is_err() || status == "unknown" {
+            self.stop();
+        }
+        result
     }
 }
 pub fn retry(dir: &std::path::Path, r: &account::Record, send: SendApi) -> Result<()> {
-    for entry in dir
-        .join("settlements")
-        .join(&r.device.id)
-        .read_dir()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .take(8)
-    {
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Some(id) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| account::identifier(s))
-        else {
-            continue;
-        };
-        if path.extension().is_none_or(|e| e != "json") || entry.metadata()?.len() > 512 {
-            continue;
-        }
-        let Ok(b) = crate::sync::read(&path) else {
-            continue;
-        };
-        if b["reservation"] != id
-            || !matches!(
-                b["status"].as_str(),
-                Some("bought" | "unknown" | "not_bought")
-            )
-        {
-            continue;
-        }
-        let body = json!({"reservation":id,"status":b["status"],"spent":b["spent"],"quantity":b["quantity"],"reason":b["reason"]});
-        send(SETTLE, Some(&r.token), Some(body))?;
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
+    crate::settlement::retry(dir, &r.device.id, |b| send(SETTLE, Some(&r.token), Some(b)))
 }
 pub struct Order {
     pub id: String,
@@ -586,7 +617,7 @@ mod tests {
         assert_eq!(b["run"], "run1");
         Ok(match path {
             JOIN => json!({"lease":"a".repeat(43),"expires_in":30}),
-            BEAT => json!({"plan_version":1}),
+            BEAT => json!({"plan_version":1,"remaining":300}),
             RESERVE => {
                 assert_eq!(b["quantity"], 3);
                 assert_eq!(b["location"]["room"], 2);
@@ -597,14 +628,34 @@ mod tests {
         })
     }
     #[test]
+    fn clock_rejects_bad_and_expired_windows() {
+        assert_eq!(epoch_seconds("1970-01-01T00:00:00.999999Z"), Some(0));
+        assert_eq!(epoch_seconds("2024-02-29T00:00:00Z"), Some(1709164800));
+        for v in [
+            "2023-02-29T00:00:00Z",
+            "2030-01-01T00:00:00.Z",
+            "2030-01-01T12:00:60Z",
+            "2030-01-01",
+            "2030-01-01T00:00:00+01:00",
+        ] {
+            assert_eq!(epoch_seconds(v), None);
+        }
+    }
+    #[test]
     fn lease_scope_and_partial_grant() -> Result<()> {
         let r = account::Record::parse(
             json!({"token":format!("cwd_{}","x".repeat(43)),"device":{"id":"local","name":"test"},"account":{"id":"abc","nickname":"test"}}),
         )?;
-        let mut v = json!({"plan":plan(),"plan_version":1,"plan_stale":false,"id":"run1","participant":{"state":"invited"},"status":"running","started_by":"web","budget":300,"ends_at":"2030-01-01T00:00:00Z"});
+        let mut v = json!({"plan":plan(),"plan_version":1,"plan_stale":false,"id":"run1","participant":{"state":"invited"},"status":"running","started_by":"web","budget":300,"remaining":300,"ends_at":"2030-01-01T00:00:00Z"});
         assert!(Trade::join(&v, &r, 300, mock).is_err());
         v["started_by"] = "local".into();
         assert!(Trade::join(&v, &r, 400, mock).is_err());
+        let mut expired = v.clone();
+        expired["ends_at"] = "2000-01-01T00:00:00Z".into();
+        assert!(Trade::join(&expired, &r, 300, |_, _, _| panic!("expired join")).is_err());
+        let mut broken = Trade::join(&v, &r, 300, mock)?;
+        broken.send = |_, _, _| Ok(json!({"plan_version":1,"remaining":301}));
+        assert!(broken.beat().is_err() && !broken.valid());
         let mut t = Trade::join(&v, &r, 300, mock)?;
         v["participant"]["state"] = "active".into();
         assert!(t.accepts(&v));
@@ -621,6 +672,9 @@ mod tests {
             changed[key] = value;
             assert!(!t.accepts(&changed));
         }
+        t.remaining.store(99, Ordering::Release);
+        assert!(t.funds(0) <= 99);
+        assert!(t.reserve(&packet(), &row(), "test", 2)?.is_none());
         t.beat()?;
         let k = key(&packet(), &row());
         let o = t.reserve(&packet(), &row(), &k, 3)?.unwrap();
@@ -631,7 +685,9 @@ mod tests {
             assert_eq!(path, SETTLE);
             Err("offline".into())
         };
-        assert!(t.settle_in(&home, &o, "bought", "").is_err());
+        let pending = crate::settlement::Pending::begin(&home, &t.device, &o)?;
+        assert!(t.settle(pending, "bought", "").is_err());
+        assert!(!t.valid());
         let dir = home.join("settlements").join("local");
         let path = dir.join("r1.json");
         assert!(!std::fs::read_to_string(&path)?.contains(&r.token));
@@ -641,10 +697,11 @@ mod tests {
                 v.unwrap(),
                 json!({"reservation":"r1","status":"bought","quantity":2,"spent":200,"reason":""})
             );
-            Ok(json!({}))
+            Ok(json!({"ok":true}))
         })?;
         retry(&home, &r, |_, _, _| panic!("second settlement"))?;
         assert!(!path.exists());
+        std::fs::remove_file(dir.join("queue.lock"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(home.join("settlements"))?;
         std::fs::remove_dir(home)?;

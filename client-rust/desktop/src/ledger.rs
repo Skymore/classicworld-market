@@ -61,6 +61,13 @@ pub struct Segment {
     pub deaths: u64,
     pub hp_drops: u64,
     pub bridged: u64,
+    // Audit evidence. Do not sum these arrays into earnings or uploads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub balance_bridges: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub idle_coins: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual_xp: Vec<u64>,
     pub pet_uses: u64,
     pub casts: BTreeMap<u32, u64>,
     pub indices: Vec<usize>,
@@ -205,6 +212,13 @@ impl Segment {
         self.deaths += seg.deaths;
         self.hp_drops += seg.hp_drops;
         self.bridged += seg.bridged;
+        for (dst, src) in [
+            (&mut self.balance_bridges, &seg.balance_bridges),
+            (&mut self.idle_coins, &seg.idle_coins),
+            (&mut self.manual_xp, &seg.manual_xp),
+        ] {
+            dst.extend(src.iter().take(64usize.saturating_sub(dst.len())).copied())
+        }
         self.pet_uses += seg.pet_uses;
         combine(&mut self.casts, &seg.casts);
         self.gear.extend_from_slice(&seg.gear);
@@ -320,7 +334,7 @@ impl Stats {
             return;
         };
         let Some(&n) = l.parts.last() else { return };
-        if !new || old == 0 || level < old || !(0.0..=3600.).contains(&(t - at)) || l.manual {
+        if !new || old == 0 || level < old || !(0.0..=3600.).contains(&(t - at)) {
             return;
         }
         let mut total = value;
@@ -334,6 +348,17 @@ impl Stats {
             return;
         };
         let part = &mut self.segments[n];
+        if l.manual {
+            if part.manual_xp.len() < 64 {
+                part.manual_xp.push(gap);
+            }
+            // Python bridge_exp compares snapshots across session changes
+            // even on a manual pause. Reproduce this ONLY for read-only
+            // historical comparisons, never in live earnings or new replays.
+            if !self.saved_clock {
+                return;
+            }
+        }
         part.exp = part.exp.saturating_add(gap);
         part.bridged = part.bridged.saturating_add(gap);
         if !self.totals_only {
@@ -403,6 +428,10 @@ impl Stats {
         }
         if let (Some(a), Some(b)) = (old.balance, balance) {
             if b > a {
+                let amounts = &mut self.segments[idx].balance_bridges;
+                if amounts.len() < 64 {
+                    amounts.push(b - a);
+                }
                 changes.push(Event::Money(b - a))
             }
             if a > b && self.rules.count_mesos_spent {
@@ -488,11 +517,12 @@ impl Stats {
             return;
         }
         let l = self.ledgers.entry(actor).or_default();
-        if t - l.last > f64::from(self.rules.idle_seconds) {
+        if !self.saved_clock && t - l.last > f64::from(self.rules.idle_seconds) {
             l.pause(&mut self.segments, l.last + 10.);
         }
-        if l.paused_at
-            .is_some_and(|at| t - at > f64::from(self.rules.end_after_seconds))
+        if !self.saved_clock
+            && l.paused_at
+                .is_some_and(|at| t - at > f64::from(self.rules.end_after_seconds))
         {
             l.finish(
                 &self.segments,
@@ -525,6 +555,24 @@ impl Stats {
         }
         if matches!(event, Event::Loss(_)) || matches!(event,Event::Action(_,m) if m.hp_lost>0) {
             return;
+        }
+        // Legacy replay checked inactivity on five-second ticks. Record the
+        // ambiguous boundary separately, without reviving an idle session.
+        if let Event::Money(v) = event {
+            let late = t - l.last - f64::from(self.rules.idle_seconds);
+            if !l.map_pause
+                && l.gains.is_empty()
+                && l.paused_at.is_some()
+                && late > 0.
+                && late <= 5.
+            {
+                if let Some(&n) = l.parts.last() {
+                    let coins = &mut self.segments[n].idle_coins;
+                    if coins.len() < 64 {
+                        coins.push(v);
+                    }
+                }
+            }
         }
         l.gains
             .retain(|at| t - at <= f64::from(self.rules.start_window));
@@ -743,4 +791,54 @@ fn custom_start_idle_and_spend() {
     s.account(Some(7), 29., Event::Gain(1));
     assert_eq!((s.exp, s.mesos_spent), (2, 0));
     assert_eq!(s.segments[0].last, 18.);
+}
+
+#[test]
+fn legacy_repair_reproduces_snapshot_and_tick_rules() {
+    let mut s = Stats {
+        saved_clock: true,
+        ..Default::default()
+    };
+    let a = Some(1);
+    for t in 1..=3 {
+        s.account(a, f64::from(t), Event::Gain(1))
+    }
+    s.reading(a, 3., 10, 10, false);
+    s.control("pause", 4.);
+    s.reading(a, 10., 10, 485, true);
+    s.control("resume", 12.);
+    s.account(a, 13., Event::Gain(1));
+    let deadline = 13. + f64::from(s.rules.idle_seconds);
+    s.tick(deadline);
+    s.account(a, deadline + 2.84, Event::Money(23));
+    s.tick(deadline + 5.);
+    s.account(a, deadline + 6., Event::Money(42));
+    s.control("end", deadline + 20.);
+    assert_eq!(s.runs[0].manual_xp, [475]);
+    assert_eq!(
+        (s.runs[0].exp, s.runs[0].bridged, s.runs[0].mesos),
+        (479, 475, 23)
+    );
+}
+#[test]
+fn pause_evidence_is_not_income() {
+    let mut s = Stats::default();
+    let a = Some(1);
+    for t in 1..=3 {
+        s.account(a, f64::from(t), Event::Gain(1))
+    }
+    s.reading(a, 3., 10, 10, false);
+    s.control("pause", 4.);
+    s.reading(a, 10., 10, 485, true);
+    assert_eq!(s.segments[0].manual_xp, [475]);
+    assert_eq!(s.exp, 3);
+    s.control("resume", 12.);
+    s.account(a, 13., Event::Gain(1));
+    let deadline = 13. + f64::from(s.rules.idle_seconds);
+    s.account(a, deadline + 2.84, Event::Money(23));
+    s.account(a, deadline + 6., Event::Money(42));
+    s.control("end", deadline + 20.);
+    assert_eq!(s.runs[0].idle_coins, [23]);
+    assert_eq!(s.runs[0].manual_xp, [475]);
+    assert_eq!((s.runs[0].exp, s.runs[0].mesos), (4, 0));
 }

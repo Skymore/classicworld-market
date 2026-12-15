@@ -67,7 +67,7 @@ fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
     }
     for family in [AF_INET, AF_INET6] {
         let mut cap = 16384u32;
-        for _ in 0..4 {
+        for attempt in 0..4 {
             if cap > 16 * 1024 * 1024 {
                 return Err(io::Error::other("TCP table too large"));
             }
@@ -85,6 +85,10 @@ fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
                 )
             };
             if rc == ERROR_INSUFFICIENT_BUFFER {
+                if attempt == 3 {
+                    return Err(io::Error::other("TCP table kept changing"));
+                }
+                cap = cap.saturating_add(4096);
                 continue;
             }
             if rc != 0 {
@@ -96,6 +100,9 @@ fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
             } else {
                 size_of::<MIB_TCP6ROW_OWNER_PID>()
             } / 4;
+            if count > (buf.len() - 1) / stride {
+                return Err(io::Error::other("TCP table incomplete"));
+            }
             for chunk in buf[1..].chunks_exact(stride).take(count) {
                 // SAFETY: DWORD chunk has exactly the OS row width selected above.
                 let (pid, state, r, rp, l, lp) = unsafe {
@@ -284,6 +291,15 @@ impl RuntimeRules {
         self.0 = next;
     }
 }
+// Headerless IPv6 may arrive before the next connection table snapshot.
+// Only retry discovery. restore_v6 still requires a unique owned tuple.
+fn tcp_start(data: &[u8]) -> bool {
+    if data.len() < 20 {
+        return false;
+    }
+    let off = (data[12] >> 4) as usize * 4;
+    (20..=data.len()).contains(&off) && (data[13] & 2 != 0 || crate::wire::initial(&data[off..]))
+}
 pub fn capture(
     seconds: u64,
     queue: &std::path::Path,
@@ -294,12 +310,12 @@ pub fn capture(
     let extra = crate::home()?.join("statistics");
     let mut source = Source::new()?;
     let (v4, v6, _) = source.counts();
-    let monitor = cw_transport::monitor::Monitor::open().ok();
+    let mut monitor = cw_transport::monitor::Monitor::open().ok();
     if v4 + v6 == 0 && monitor.is_none() {
         return Err(format!("需要管理员权限。Winsock {}", source.last_error).into());
     }
-    let filter = |owners: &HashSet<Flow>| {
-        if let Some(m) = &monitor {
+    let filter = |monitor: Option<&cw_transport::monitor::Monitor>, owners: &HashSet<Flow>| {
+        if let Some(m) = monitor {
             m.set(
                 owners
                     .iter()
@@ -338,26 +354,47 @@ pub fn capture(
     let mut saved = 0;
     let mut failed = 0u64;
     let mut retry_at = start;
+    let mut bindings = source.changes;
+    let mut reopen = start + Duration::from_secs(if monitor.is_none() { 30 } else { 3 });
+    let mut monitor_drops = 0u64;
+    let mut table_errors = 0u64;
     let mut summary = String::new();
     let mut serial = 0u64;
     while start.elapsed() < Duration::from_secs(seconds) {
         let now = Instant::now();
         let time = crate::now();
+        // Packet Monitor enumerates adapters only at session creation.
+        // Reopen just this private session after raw bindings change.
+        if now >= reopen && (bindings != source.changes || monitor.is_none()) {
+            bindings = source.changes;
+            if let Some(m) = monitor.take() {
+                monitor_drops = monitor_drops.saturating_add(m.dropped())
+            }
+            monitor = cw_transport::monitor::Monitor::open().ok();
+            reopen = now + Duration::from_secs(if monitor.is_none() { 30 } else { 3 });
+            refresh = now;
+        }
         if now >= retry_at && !pids.is_empty() && monitor.as_ref().is_some_and(|m| m.take_change())
         {
             refresh = now;
             retry_at = now + Duration::from_millis(25);
         }
         if now >= refresh {
-            pids = game_pids()?;
+            let snapshot = game_pids().and_then(|p| owned(&p).map(|o| (p, o)));
+            (pids, owners) = match snapshot {
+                Ok(pair) => pair,
+                Err(_) => {
+                    table_errors += 1;
+                    (HashSet::new(), HashSet::new())
+                }
+            };
             if route.is_some() && pids.len() != 1 {
                 return Err("跨房需要唯一游戏进程".into());
             }
             if let Some(m) = &monitor {
                 m.watch_connections(!pids.is_empty());
             }
-            owners = owned(&pids)?;
-            filter(&owners);
+            filter(monitor.as_ref(), &owners);
             v6flows = owners
                 .iter()
                 .filter(|k| k.0.contains(':'))
@@ -410,8 +447,13 @@ pub fn capture(
                 "\r\n地址绑定    IPv4 {ipv4}    IPv6 {ipv6}    失败 {}    队列写入失败 {failed}",
                 source.failed
             );
+            let drops = monitor_drops.saturating_add(monitor.as_ref().map_or(0, |m| m.dropped()));
+            if table_errors > 0 || drops > 0 {
+                summary +=
+                    &format!("\r\n连接表读取失败 {table_errors} 次    补充源队列丢包 {drops} 个");
+            }
             if !owners.is_empty() && stats.frames == 0 && start.elapsed().as_secs() > 10 {
-                summary += "\r\n尚未解出游戏握手。请确认使用 IPv4 回环或尝试画面识别。";
+                summary += "\r\n尚未解出游戏握手。请在采集后重连。若使用本机代理，可尝试 F1 回环兼容或画面识别。";
             }
             if paused {
                 summary += "\r\n已请求暂停当前场次"
@@ -443,6 +485,25 @@ pub fn capture(
         } else {
             None
         };
+        let may_refresh = now >= retry_at;
+        let mut rediscover = |owners: &mut HashSet<Flow>, v6flows: &mut Vec<Flow>| -> bool {
+            retry_at = now + Duration::from_millis(25);
+            match owned(&pids) {
+                Ok(found) => *owners = found,
+                Err(_) => {
+                    table_errors += 1;
+                    refresh = now;
+                    owners.clear();
+                }
+            }
+            filter(monitor.as_ref(), owners);
+            *v6flows = owners
+                .iter()
+                .filter(|k| k.0.contains(':'))
+                .cloned()
+                .collect();
+            !owners.is_empty()
+        };
         let raw = if let Some(raw) = packet {
             burst += 1;
             raw
@@ -459,10 +520,19 @@ pub fn capture(
                         && usize::from(u16::from_be_bytes([d.data[4], d.data[5]])) + 40
                             == d.data.len()) =>
                 {
-                    let Some(raw) = restore_v6(&d.data, l, r, &v6flows) else {
-                        continue;
-                    };
-                    raw
+                    match restore_v6(&d.data, l, r, &v6flows) {
+                        Some(raw) => raw,
+                        None if may_refresh
+                            && tcp_start(&d.data)
+                            && rediscover(&mut owners, &mut v6flows) =>
+                        {
+                            let Some(raw) = restore_v6(&d.data, l, r, &v6flows) else {
+                                continue;
+                            };
+                            raw
+                        }
+                        None => continue,
+                    }
                 }
                 _ => d.data,
             }
@@ -474,23 +544,11 @@ pub fn capture(
         let reverse = (dst, dp, src, sp);
         if !owners.contains(&direct)
             && !owners.contains(&reverse)
-            && (flags & 2 != 0
-                || (at < end
-                    && now >= retry_at
-                    && (raw[at..end].starts_with(&[19, 0, 1, 0])
-                        || raw[at..end].starts_with(&[5, 0])
-                        || raw[at..end].starts_with(&[5, 2])
-                        || raw[at..end].starts_with(&[0, 90])
-                        || raw[at..end].starts_with(b"HTTP/1."))))
+            && may_refresh
+            && (flags & 2 != 0 || (at < end && crate::wire::initial(&raw[at..end])))
+            && !rediscover(&mut owners, &mut v6flows)
         {
-            retry_at = now + Duration::from_millis(20);
-            owners = owned(&pids)?;
-            filter(&owners);
-            v6flows = owners
-                .iter()
-                .filter(|k| k.0.contains(':'))
-                .cloned()
-                .collect();
+            continue;
         }
         let (k, client) = if owners.contains(&direct) {
             (direct, false)
@@ -584,6 +642,7 @@ fn finish(
     Ok(summary)
 }
 
+pub const FORWARD_ONLY: &str = "已停止采集，仍在转发";
 pub fn relay(
     config: crate::bridge::Config,
     control: std::sync::mpsc::Receiver<&'static str>,
@@ -607,8 +666,7 @@ pub fn relay(
     let mut sessions =
         HashMap::<u64, (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)>::new();
     let mut notify = Instant::now();
-    let mut stopping = false;
-    let mut summary = String::new();
+    let mut summary: String;
     let mut seen = [0u64; 2];
     loop {
         let time = crate::now();
@@ -656,11 +714,11 @@ pub fn relay(
                 sessions.values().map(|s| &s.0.state),
             );
             display.render(&mut stats, time, &buff, &mut summary);
-            if !emit(summary.clone()) && !stopping {
+            if !emit(summary.clone()) {
                 bridge.stop();
-                stopping = true;
+                break;
             }
-            if !stopping {
+            {
                 assist(
                     &mut memory,
                     &stats,
@@ -677,9 +735,6 @@ pub fn relay(
                     !done.load(std::sync::atomic::Ordering::Acquire)
                 },
             );
-            if stopping && bridge.active() == 0 {
-                break;
-            }
             continue;
         };
         if sessions.len() >= 64 && !sessions.contains_key(&chunk.id) {
@@ -723,7 +778,17 @@ pub fn relay(
     }
     recorder.command(crate::now(), "end");
     let ok = recorder.close();
-    let mut text = finish(stats, history, recovery, failed, summary, &extra)?;
+    drop(sessions);
+    let result = finish(stats, history, recovery, failed, summary, &extra);
+    // Finalize at stop time, not when an idle accelerator finally disconnects.
+    while bridge.active() > 0 {
+        emit(format!(
+            "{FORWARD_ONLY} {} 条连接。断开后自动结束。",
+            bridge.active()
+        ));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let mut text = result?;
     if !ok {
         text += "\r\n本机录像未完整保存，空间不足、写入失败或队列过载"
     }
@@ -732,6 +797,22 @@ pub fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_v6_discovery_only_on_syn_or_handshake() {
+        let mut data = [0u8; 24];
+        for end in 0..20 {
+            assert!(!tcp_start(&data[..end]));
+        }
+        data[12] = 0x50;
+        assert!(!tcp_start(&data[..20]));
+        data[13] = 2;
+        assert!(tcp_start(&data[..20]));
+        data[13] = 16;
+        data[20..].copy_from_slice(b"HTTP");
+        assert!(tcp_start(&data));
+        data[12] = 0x70;
+        assert!(!tcp_start(&data));
+    }
     #[test]
     fn owns_only_selected_pid_on_real_windows_sockets() {
         for host in ["127.0.0.1:0", "[::1]:0"] {

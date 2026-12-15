@@ -481,7 +481,7 @@ pub unsafe fn action(h: HWND, id: usize) {
                 return;
             }
         };
-        if !confirm(&format!("将监听 {} 并把游戏连接原样转发到本机代理 {}。仅选择信任的本机代理，须已有软件将游戏指向监听端口。不会改变系统设置。停止后等待已有连接自然关闭。启动吗？",conf.listen,conf.upstream)){return}
+        if !confirm(&format!("将监听 {} 并把游戏连接原样转发到本机代理 {}。仅选择信任的本机代理，须已有软件将游戏指向监听端口。不会改变系统设置。停止后等待已有连接自然关闭。启动吗？",conf.endpoints(),conf.upstream)){return}
         Some(conf)
     } else {
         None
@@ -559,6 +559,9 @@ pub unsafe fn action(h: HWND, id: usize) {
     std::thread::spawn(move || {
         let result = work(id, path, member, bridge, control, |text| {
             if stop.load(Ordering::Relaxed) && text != crate::update::SUPERVISING {
+                if id == 18 && text.starts_with(crate::live::FORWARD_ONLY) {
+                    let _ = tx.try_send((false, text));
+                }
                 return false;
             }
             if text == crate::update::SUPERVISING {

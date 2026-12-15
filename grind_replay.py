@@ -52,7 +52,7 @@ class ReplayTracker(Tracker):
 # r19: the 2026-12-09 game's numbers (game_opcodes), runs since had no map or character.
 # r21: n=5 recovers December store pairs left unmapped in n=4.
 # r22: Rust frame decoder and recording reader. Same opcode and accounting rules.
-REPLAY_VERSION = 'r28-2026-12-15'
+REPLAY_VERSION = 'r29-2026-12-15'
 
 
 def file_start(path):

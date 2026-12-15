@@ -45,6 +45,42 @@ fn table(d: &[u8]) -> Option<HashMap<u16, u16>> {
 const GREETING: &[u8; 11] = &[19, 0, 1, 0, 1, 0, 0, 0, 1, 0, 48];
 // Account for fragmented, successful local proxy replies. No forwarding,
 // target selection, credential inspection, or generic search for magic bytes.
+fn connect_end(data: &[u8]) -> Decode<Option<usize>> {
+    // CONNECT may include informational responses before the final success.
+    // Never scan past the cumulative header limit, even with fragmented input.
+    let mut at = 0;
+    let bounded = &data[..data.len().min(8192)];
+    for _ in 0..5 {
+        let header = &bounded[at..];
+        let Some(i) = header.windows(4).position(|s| s == b"\r\n\r\n") else {
+            return if data.len() >= 8192 {
+                Err("proxy header limit")
+            } else {
+                Ok(None)
+            };
+        };
+        if i < 12
+            || !matches!(header.get(..9), Some(b"HTTP/1.1 " | b"HTTP/1.0 "))
+            || !header[9..12].iter().all(u8::is_ascii_digit)
+            || !matches!(header[12], b' ' | b'\r')
+        {
+            return Err("invalid proxy status");
+        }
+        at += i + 4;
+        match header[9] {
+            b'2' => return Ok(Some(at)),
+            b'1' if &header[9..12] != b"101" => continue,
+            _ => return Err("proxy refused"),
+        }
+    }
+    Err("too many proxy responses")
+}
+pub fn initial(data: &[u8]) -> bool {
+    !data.is_empty()
+        && [&[19, 0, 1, 0][..], &[5, 0], &[5, 2], &[0, 90], b"HTTP/1."]
+            .iter()
+            .any(|p| data.starts_with(p) || p.starts_with(data))
+}
 fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
     let at = match data.first() {
         Some(0) => {
@@ -83,24 +119,10 @@ fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
             }
         }
         Some(b'H') => {
-            let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return if data.len() > 8192 {
-                    Err("proxy header limit")
-                } else {
-                    Ok(None)
-                };
+            let Some(head) = connect_end(data)? else {
+                return Ok(None);
             };
-            if i > 8192
-                || !matches!(data.get(..9), Some(b"HTTP/1.1 " | b"HTTP/1.0 "))
-                || data.get(9) != Some(&b'2')
-                || !data
-                    .get(10..12)
-                    .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
-                || !matches!(data.get(12), Some(b' ' | b'\r'))
-            {
-                return Err("proxy refused");
-            }
-            i + 4
+            head
         }
         _ => 0,
     };
@@ -160,13 +182,7 @@ impl Connection {
             return Ok(vec![]);
         }
         // A greeting can be the first owned packet of a fast loopback flow.
-        if side.stream.is_none()
-            && (!client
-                && [&[19, 0, 1, 0][..], &[5, 0], &[5, 2], &[0, 90], b"HTTP/1."]
-                    .iter()
-                    .any(|p| data.starts_with(p) || p.starts_with(data))
-                || client && side.iv.is_some())
-        {
+        if side.stream.is_none() && (!client && initial(data) || client && side.iv.is_some()) {
             side.stream = Some(Stream::new(seq.into()));
         }
         let Some(stream) = side.stream.as_mut() else {
@@ -246,6 +262,20 @@ impl Connection {
 mod tests {
     use super::*;
     #[test]
+    fn bounded_informational_response() {
+        for bad in [
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n".as_slice(),
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 403 Denied\r\n\r\n",
+            b"HTTP/1.1 20\r\n\r\n",
+        ] {
+            assert!(greeting_at(bad).is_err())
+        }
+        assert!(connect_end(&b"HTTP/1.1 100 Continue\r\n\r\n".repeat(5)).is_err());
+        assert!(connect_end(&[b'H'; 8192]).is_err());
+        assert!(!initial(b""));
+        assert!(!initial(b"GET "));
+    }
+    #[test]
     fn local_proxy_preamble_then_game() {
         let mut head = vec![5, 0, 5, 0, 0, 4];
         head.extend([0; 18]);
@@ -253,6 +283,7 @@ mod tests {
             head,
             vec![0, 90, 0, 0, 0, 0, 0, 0],
             vec![5, 2, 1, 0, 5, 0, 0, 3, 1, b'a', 0, 0],
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n".to_vec(),
             b"HTTP/1.0 204\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(),
         ] {

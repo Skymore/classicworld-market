@@ -91,6 +91,16 @@ mod probe {
     }
 
     use cw_transport::monitor::Monitor;
+    // A second, receive-only TCP socket bound to ::1 distinguishes a raw
+    // protocol limitation from a malformed IP header. Only our test markers
+    // may contribute. No payload or unrelated address leaves this function.
+    fn tcp6_test_socket() -> io::Result<socket2::Socket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::TCP))?;
+        socket.bind(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)).into())?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
     fn exercise(
         mon: Option<&Monitor>,
         src: &mut Source,
@@ -98,6 +108,7 @@ mod probe {
         relay: Option<IpAddr>,
         detail: &mut serde_json::Value,
     ) -> io::Result<[bool; 2]> {
+        let tcp6 = host.is_ipv6().then(tcp6_test_socket);
         let (mut client, mut server) = link(host)?;
         let a = client.local_addr()?;
         let b = server.local_addr()?;
@@ -156,11 +167,18 @@ mod probe {
         client.read_exact(&mut buf)?;
         check(&buf, DOWN)?;
         let mut seen = [false; 2];
+        let mut markers = [false; 2];
         let until = Instant::now() + Duration::from_millis(400);
         if src.counts().2 != 0 {
             while Instant::now() < until && !seen.iter().all(|x| *x) {
-                if let Some(i) = src.poll()?.and_then(|d| identify(d, a, b)) {
-                    seen[i] = true
+                if let Some(d) = src.poll()? {
+                    if d.local == host {
+                        markers[0] |= d.data.ends_with(UP);
+                        markers[1] |= d.data.ends_with(DOWN);
+                    }
+                    if let Some(i) = identify(d, a, b) {
+                        seen[i] = true
+                    }
                 }
             }
         }
@@ -181,7 +199,39 @@ mod probe {
                 }
             }
         }
-        *detail = json!({"winsock":seen,"pktmon":other});
+        *detail = json!({"winsock":seen,"pktmon":other,"marker_delivered":markers});
+        if let Some(test) = tcp6 {
+            match test {
+                Ok(socket) => {
+                    let mut got = [false; 2];
+                    let mut buf = [std::mem::MaybeUninit::uninit(); 2048];
+                    for _ in 0..128 {
+                        let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                            break;
+                        };
+                        if from.as_socket().map(|v| v.ip()) != Some(host) {
+                            continue;
+                        }
+                        // SAFETY: recv_from initialized the first n bytes.
+                        let data =
+                            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                        if let Some(i) = identify(
+                            Datagram {
+                                local: host,
+                                sender: host,
+                                data: data.to_vec(),
+                            },
+                            a,
+                            b,
+                        ) {
+                            got[i] = true
+                        }
+                    }
+                    detail["tcp6_loopback"] = json!(got);
+                }
+                Err(e) => detail["tcp6_error"] = json!(e.raw_os_error()),
+            }
+        }
         seen[0] |= other[0];
         seen[1] |= other[1];
         Ok(seen)
