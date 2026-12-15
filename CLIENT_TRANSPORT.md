@@ -1,6 +1,6 @@
 # Windows 客户端采集和离线验证
 
-## 独立 Rust 测试版 v0.8.36
+## OneBanana 独立 Rust 测试版 v0.8.37
 
 [本机使用说明](client-rust/desktop/README.md) 记录本机兼容性结果及缺口。新入口在 `client-rust/desktop`，依赖传输库时关闭默认的 Python 适配层。Winsock 和可选的系统 Packet Monitor 独立会话输出到同一条连接状态机，无需 WinDivert。只有进程所有权确认的流才进入解码。新 SYN 触发所有权刷新，不缓存未确认的载荷。协议、背包、账本、重算、读屏、上传、更新和 Win32 窗口分别放在独立模块。既有 Python 包保留供兼容性对照。
 
@@ -9,10 +9,17 @@
 ```powershell
 cargo test --locked --release --manifest-path client-rust/desktop/Cargo.toml
 cargo clippy --locked --manifest-path client-rust/desktop/Cargo.toml --all-targets -- -D warnings
-./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/cw-preview-036"
+./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/onebanana-037"
 ```
 
-两个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 仅传入本机刚构建的可信测试包绝对路径，测试会解压并启动其中的隐藏窗口自检，校验正确与错误的启动信号。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+三个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 仅传入本机刚构建的可信测试包绝对路径，测试会解压并启动其中的隐藏窗口自检，校验正确与错误的启动信号。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+
+### v0.8.37 验收范围
+
+- OneBanana.exe 与 OneBananaProbe.exe 沿用原测试版目录。更新模块接受新旧两种独立包结构，禁止混装。CW_TEST_PREVIEW_ZIP 还验证子进程延迟异常退出和失败包隔离。清单与正式版保持原状。
+- 回放规则 r27-2026-12-15。settings、prices、ledger 与 repair 共享估价和记账配置。通过界面导入旧设置或用 --check-settings 只读校验，--import-settings 会替换本机测试版设置。默认不记录原始帧。Rust 构建脚本只读取原版静态数据，不执行 Python。
+- bindings 的本机对照测试通过 CW_BINDING_REFERENCE 指定私有 JSON，包含按顺序排列的 files 及旧版键位和预设摘要。channels 独立测试正向、反向、补扫、返程及续扫。离线测试不操作真实游戏。手动确认后才会向游戏发送跑店或辅助按键。
+- 旧版 scanner 子模块保留供原版构建、比对及读屏资产使用。Rust 包不运行其中的 Python 代码。未覆盖的网站、代理及实机边界见包内说明。
 
 ### v0.8.36 验收范围
 

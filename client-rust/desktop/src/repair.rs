@@ -201,7 +201,13 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
                 *total += row[field].as_f64().unwrap_or(0.);
                 continue;
             };
-            if row["excluded"] == true || excluded.contains(&json!(id)) {
+            if row["excluded"] == true
+                || excluded.contains(&json!(id))
+                || book
+                    .rules
+                    .override_for(id, used)
+                    .is_some_and(|v| v.1 == "不计入")
+            {
                 row[field] = 0.into();
                 row["excluded"] = true.into();
                 continue;
@@ -218,15 +224,19 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
                     _ => {}
                 }
             }
-            let unit = specialized.or_else(|| {
-                if gear
-                    && (!row["stats"].is_array()
-                        || row.get("remaining_upgrades").is_some_and(Value::is_null))
-                {
-                    return None;
-                }
-                book.price(id, used).map(|p| (p, "通用估值"))
-            });
+            let unit = book
+                .rules
+                .override_for(id, used)
+                .or(specialized)
+                .or_else(|| {
+                    if gear
+                        && (!row["stats"].is_array()
+                            || row.get("remaining_upgrades").is_some_and(Value::is_null))
+                    {
+                        return None;
+                    }
+                    book.price(id, used).map(|p| (p, "通用估值"))
+                });
             if let (Some((v, label)), Some(n)) = (unit, row[qty].as_u64()) {
                 row[field] = json!(v * n as f64);
                 if !used {
@@ -247,8 +257,13 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
         }
     }
     let hours = r["active_seconds"].as_f64().unwrap_or(0.) / 3600.;
-    let net =
-        r["mesos"].as_f64().unwrap_or(0.) + loot - cost - r["mesos_spent"].as_f64().unwrap_or(0.);
+    let net = r["mesos"].as_f64().unwrap_or(0.) + loot
+        - cost
+        - if book.rules.count_mesos_spent {
+            r["mesos_spent"].as_f64().unwrap_or(0.)
+        } else {
+            0.
+        };
     for (k, v) in [
         ("item_value", loot),
         ("consume_cost", cost),
@@ -259,6 +274,16 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
     }
     if hours > 0. {
         r["net_per_hour"] = json!(net / hours)
+    }
+    if book.rules.performance.enabled {
+        r["points"] = json!(book.rules.performance.points(
+            r["exp"].as_u64().unwrap_or(0),
+            r["mesos"].as_u64().unwrap_or(0),
+            loot,
+            basic,
+            cost,
+            hours * 3600.
+        ));
     }
     r["repriced"] = crate::REPLAY_VERSION.into();
     report.repriced += 1
@@ -426,7 +451,7 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
         Book::load()
     };
     let paths = files(&base.join("frames"))?;
-    let mut stats = Stats::default();
+    let mut stats = Stats::configured();
     crate::replay::run_files(&paths, &mut stats, &mut progress, Some(&mut index))?;
     let mut report = Report {
         history: rows.len(),
@@ -498,7 +523,7 @@ mod tests {
         ix.observe("s", &st, 101.);
         assert_eq!(ix.evidence.len(), 1);
         let mut report = Report::default();
-        let mut s = Stats::default();
+        let mut s = Stats::configured();
         s.runs.push(crate::ledger::Segment {
             actor: Some(22),
             start: 10.,
@@ -561,7 +586,7 @@ mod tests {
         )?;
         let paths = files(&dir)?;
         assert_eq!(paths.len(), 2);
-        let mut stats = Stats::default();
+        let mut stats = Stats::configured();
         crate::replay::run_files(&paths, &mut stats, &mut |_| true, None)?;
         assert_eq!((stats.frames, stats.rejected), (2, 2));
         for p in [a, b, other] {

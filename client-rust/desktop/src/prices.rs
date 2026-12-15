@@ -9,6 +9,7 @@ use std::{
 const NPC: &[(u32, u64)] = include!(concat!(env!("OUT_DIR"), "/npc.rs"));
 #[derive(Default, Serialize, Deserialize)]
 struct Quote {
+    name: Option<String>,
     key_stats: Option<Vec<String>>,
     upgrades: Option<u8>,
     #[serde(default)]
@@ -19,21 +20,37 @@ struct Quote {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Book {
+    #[serde(skip, default = "crate::settings::current")]
+    pub rules: std::sync::Arc<crate::settings::Settings>,
     #[serde(default)]
     pub maps: BTreeMap<u32, serde_json::Value>,
     items: BTreeMap<u32, Quote>,
 }
 impl Book {
+    pub fn name(&self, id: u32) -> String {
+        self.items
+            .get(&id)
+            .and_then(|q| q.name.as_ref())
+            .filter(|v| v.len() <= 120 && !v.chars().any(char::is_control))
+            .cloned()
+            .unwrap_or_else(|| crate::assist::name(-(id as i32)))
+    }
     pub fn load() -> Self {
         crate::home()
             .ok()
             .and_then(|p| crate::sync::read(&p.join("prices.json")).ok())
             .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+            .unwrap_or_else(|| Self {
+                rules: crate::settings::current(),
+                ..Self::default()
+            })
     }
     pub fn price(&self, id: u32, cost: bool) -> Option<f64> {
         if cost && matches!(id / 10000, 207 | 233) {
             return Some(0.);
+        }
+        if let Some((value, _)) = self.rules.override_for(id, cost) {
+            return Some(value);
         }
         if id == 2020027 {
             return Some(750.);
@@ -49,12 +66,21 @@ impl Book {
                 .ok()
                 .map(|i| NPC[i].1 as f64)
         });
+        if self.rules.price_basis == "npc" {
+            return npc.or(known);
+        }
         typical
             .filter(|p| id / 10000 != 400 || npc.is_none_or(|sell| *p > sell * 1.3))
             .or(npc)
             .or(known)
     }
     pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
+        if let Some(v) = self.rules.override_for(p.id, false) {
+            return Some(v);
+        }
+        if self.rules.price_basis == "npc" {
+            return self.price(p.id, false).map(|n| (n, "NPC 回收价"));
+        }
         let quote = self.items.get(&p.id)?;
         let stats = p
             .stats()
@@ -64,6 +90,12 @@ impl Book {
         quote.estimate(stats, p.remaining_upgrades, (p.mask >> 8) & 1)
     }
     pub fn legacy(&self, id: u32, row: &serde_json::Value) -> Option<(f64, &'static str)> {
+        if let Some(v) = self.rules.override_for(id, false) {
+            return Some(v);
+        }
+        if self.rules.price_basis == "npc" {
+            return self.price(id, false).map(|n| (n, "NPC 回收价"));
+        }
         let quote = self.items.get(&id)?;
         let slots = if let Some(v) = row.get("remaining_upgrades") {
             Some(u8::try_from(v.as_u64()?).ok()?)
@@ -109,6 +141,15 @@ impl Book {
             missing,
         )
     }
+    pub fn basic(&self, seg: &Segment) -> f64 {
+        seg.loot
+            .iter()
+            .filter(|&(&id, _)| {
+                matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004)
+            })
+            .map(|(&id, &qty)| self.price(id, false).unwrap_or(0.) * qty as f64)
+            .sum()
+    }
     pub fn summary(&self, stats: &Stats) -> String {
         let (mut loot, mut cost, mut pending) = (0u128, 0u128, 0);
         for s in &stats.runs {
@@ -131,9 +172,26 @@ impl Book {
                 n
             ));
         }
+        if self.rules.performance.enabled {
+            let basic = stats.runs.iter().map(|s| self.basic(s)).sum();
+            let points = self.rules.performance.points(
+                stats.exp,
+                stats.mesos,
+                loot as f64,
+                basic,
+                cost as f64,
+                stats.runs.iter().map(|s| s.active).sum(),
+            );
+            details.insert_str(0, &format!("\r\n绩效积分 {points:.2}"));
+        }
+        let spent = if self.rules.count_mesos_spent {
+            stats.mesos_spent
+        } else {
+            0
+        };
         format!(
             "拾取估值 {loot}    消耗成本 {cost}    估算净收益 {}    缺价 {pending} 项{details}",
-            stats.mesos as i128 + loot as i128 - cost as i128 - stats.mesos_spent as i128
+            stats.mesos as i128 + loot as i128 - cost as i128 - spent as i128
         )
     }
     pub fn refresh(stats: &Stats, member: &Path) -> Result<String> {
@@ -353,4 +411,31 @@ fn exact_pool_near_ties_and_legacy() {
     q.groups[3].asks = None;
     q.groups[3].lowest_ask = Some(81.);
     assert_eq!(price(&q), Some((81., "同属性最低挂单")));
+}
+
+#[test]
+fn basis_and_manual_prices() {
+    let mut b = Book::default();
+    let p = crate::gear::Piece {
+        id: 1000001,
+        ..Default::default()
+    };
+    b.items.insert(
+        p.id,
+        Quote {
+            typical: Some(99.),
+            npc_sell: Some(12.),
+            ..Default::default()
+        },
+    );
+    std::sync::Arc::make_mut(&mut b.rules).price_basis = "npc".into();
+    assert_eq!(b.gear(&p).unwrap().0, 12.);
+    let r = std::sync::Arc::make_mut(&mut b.rules);
+    r.loot_prices.insert(p.id, 54.);
+    r.use_prices.insert(2000001, 17.);
+    assert_eq!(b.gear(&p).unwrap().0, 54.);
+    assert_eq!(b.price(2000001, true), Some(17.));
+    std::sync::Arc::make_mut(&mut b.rules).price_basis = "none".into();
+    assert_eq!(b.price(p.id, false), Some(0.));
+    assert_eq!(b.price(2000001, true), Some(17.));
 }

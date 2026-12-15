@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod alerts;
+mod assist;
+mod bindings;
 mod bridge;
 mod business;
+mod channels;
 mod combat;
 mod evidence;
 mod gear;
@@ -10,16 +14,19 @@ mod inventory;
 mod ledger;
 mod legacy;
 mod live;
+mod memory;
 mod pets;
 mod prices;
 mod profile;
+mod recording;
 mod repair;
 mod scanner;
+mod settings;
 mod sweep;
 mod sync;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r26-2026-12-15";
+const REPLAY_VERSION: &str = "r27-2026-12-15";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -42,23 +49,55 @@ fn home() -> Result<std::path::PathBuf> {
 fn main() -> Result<()> {
     use std::path::Path;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let init = settings::init();
+    if args.is_empty() && init.is_err() {
+        ui::settings_warning()
+    }
     let Some(command) = args.first() else {
         return ui::run(false);
     };
     let path = || args.get(1).map(Path::new).ok_or("需要文件路径");
+    if !matches!(
+        command.to_str(),
+        Some(
+            "--version"
+                | "--self-test"
+                | "--trial-test"
+                | "--trial-failure-test"
+                | "--import-settings"
+                | "--check-settings"
+        )
+    ) {
+        init?;
+    }
     match command.to_str() {
+        Some("--check-settings") => {
+            settings::Settings::read(path()?)?;
+            println!("OneBanana settings OK")
+        }
+        Some("--import-settings") => {
+            settings::Settings::read(path()?)?.save()?;
+            println!("OneBanana settings saved")
+        }
+        Some("--settings") => println!("{}", settings::current().text()?),
         Some("--check-loopback") => {
             bridge::check_loopback()?;
             println!("本机转接与双向解码通过    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
         }
         Some("--trial") => ui::run(false)?,
+        Some("--trial-failure-test") => {
+            ui::run(true)?;
+            println!("READY v{}", env!("CARGO_PKG_VERSION"));
+            std::thread::sleep(std::time::Duration::from_millis(2600));
+            std::process::exit(17);
+        }
         Some("--trial-test") => {
             ui::run(true)?;
             println!("READY v{}", env!("CARGO_PKG_VERSION"));
         }
         Some("--self-test") => {
             ui::run(true)?;
-            println!("ClassicWorld Rust {} UI OK", env!("CARGO_PKG_VERSION"));
+            println!("OneBanana {} UI OK", env!("CARGO_PKG_VERSION"));
         }
         Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("--check-updates") => println!("{}", update::check(&home()?.join("updates"))?),
@@ -67,7 +106,7 @@ fn main() -> Result<()> {
             sync::upload(&home()?.join("pending"), path()?, |_| true)?
         ),
         Some("--prices") => {
-            let mut s = business::Stats::default();
+            let mut s = business::Stats::configured();
             for file in args
                 .get(2..)
                 .filter(|a| !a.is_empty())
@@ -100,7 +139,7 @@ fn main() -> Result<()> {
         }
         Some("--replay" | "--replay-chain") => {
             path()?;
-            let mut stats = business::Stats::default();
+            let mut stats = business::Stats::configured();
             if command == "--replay-chain" {
                 replay::run_files(
                     &args[1..]

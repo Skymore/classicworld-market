@@ -240,7 +240,7 @@ impl Row {
 pub fn uploads(stats: &Stats, prices: &crate::prices::Book) -> Vec<Evidence> {
     let mut out = vec![];
     for run in &stats.runs {
-        if run.active < 300. {
+        if !stats.rules.upload || run.active < f64::from(stats.rules.min_upload_seconds) {
             continue;
         }
         let mut groups: Vec<Segment> = vec![];

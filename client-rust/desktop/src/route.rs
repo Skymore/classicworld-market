@@ -4,6 +4,9 @@ use crate::business::short;
 use std::{sync::Mutex, time::Instant};
 type Point = (i32, i32);
 pub fn movement(d: &[u8]) -> Option<(Point, Point)> {
+    position(d).map(|(a, b, _)| (a, b))
+}
+fn position(d: &[u8]) -> Option<(Point, Point, bool)> {
     d.get(35)?;
     let coord = |i| i32::from(short(d, i) as i16);
     let start = (coord(16), coord(18));
@@ -13,6 +16,7 @@ pub fn movement(d: &[u8]) -> Option<(Point, Point)> {
     }
     let mut p = 26;
     let mut end = None;
+    let mut grounded = false;
     for _ in 0..n {
         let cmd = *d.get(p)?;
         let width = match cmd {
@@ -28,13 +32,16 @@ pub fn movement(d: &[u8]) -> Option<(Point, Point)> {
             return None;
         }
         match cmd {
-            0 | 13 | 17 | 21 | 22 => end = Some((coord(p + 1), coord(p + 3))),
+            0 | 13 | 17 | 21 | 22 => {
+                grounded = coord(p + 9) > 0;
+                end = Some((coord(p + 1), coord(p + 3)))
+            }
             1 | 2 | 3 | 5 | 6 | 12 | 16 => end = None,
             _ => {}
         }
         p += width;
     }
-    (d.len() == p + 10 && d[p] == 17).then_some((start, end?))
+    (d.len() == p + 10 && d[p] == 17).then_some((start, end?, grounded))
 }
 const PORTALS: [i32; 20] = [
     524, 674, 827, 1028, 1189, 1344, 525, 671, 827, 1029, 1193, 1346, 707, 854, 1019, 1174, 706,
@@ -49,6 +56,8 @@ pub enum Step {
     Right,
     Portal,
     Scan,
+    Climb,
+    Drop,
 }
 pub fn next(room: u8, target: u8, (x, y): Point) -> Option<Step> {
     if !(1..=20).contains(&target) {
@@ -71,7 +80,7 @@ pub fn next(room: u8, target: u8, (x, y): Point) -> Option<Step> {
             _ => PORTALS[target as usize - 1],
         }
     } else {
-        if room + 1 != target {
+        if room % 20 + 1 != target || room > 20 {
             return None;
         }
         let (px, py) = if matches!(room,7..=12|17..=20) {
@@ -79,8 +88,23 @@ pub fn next(room: u8, target: u8, (x, y): Point) -> Option<Step> {
         } else {
             (793, 33)
         };
-        if (y - py).abs() > 45 {
-            return None;
+        if y > py + 16 {
+            if px != 50 || y > 1533 {
+                return None;
+            }
+            return Some(if (x + 45).abs() <= 10 {
+                Step::Climb
+            } else if x < -45 {
+                Step::Right
+            } else {
+                Step::Left
+            });
+        }
+        if y < py - 16 {
+            if px == 50 && (x - px).abs() > 10 {
+                return Some(if x < px { Step::Right } else { Step::Left });
+            }
+            return Some(Step::Drop);
         }
         px
     };
@@ -107,22 +131,36 @@ pub struct Track {
     pub pos: Option<(Point, Instant)>,
     pub shops: u64,
     pub fault: bool,
+    pub keys: crate::bindings::Bindings,
+    pub grounded: bool,
+    pub idle: bool,
+    pub epoch: u64,
+    pub last: Option<Instant>,
 }
 pub type Feed = Mutex<Track>;
 impl Track {
     pub fn enter(&mut self, session: &str, place: Option<(u8, u32)>) {
+        if self.session.as_deref() != Some(session) {
+            self.keys = Default::default()
+        }
+        self.epoch += 1;
+        self.idle = false;
         self.session = Some(session.to_owned());
         self.pos = None;
         self.place = place.and_then(|(ch, map)| {
-            if (80002000..=80002020).contains(&map) {
+            if (1..=40).contains(&ch) && (80002000..=80002020).contains(&map) {
                 Some((ch, (map - 80002000) as u8))
             } else {
                 None
             }
         });
     }
+    pub fn matches(&self, name: &str) -> bool {
+        self.session.as_deref() == Some(name)
+    }
     pub fn invalidate(&mut self, name: &str) {
         if self.session.as_deref() == Some(name) {
+            self.session = None;
             self.place = None;
             self.pos = None;
         }
@@ -131,8 +169,9 @@ impl Track {
         if self.session.as_deref() != Some(name) || self.place.is_none() {
             return;
         }
+        self.idle = data.get(26) == Some(&11) && short(data, 24) == 1;
         let previous = self.pos.take();
-        let Some((start, end)) = movement(data) else {
+        let Some((start, end, grounded)) = position(data) else {
             return;
         };
         if let Some((pt, _)) = previous {
@@ -140,6 +179,7 @@ impl Track {
                 return;
             }
         }
+        self.grounded = grounded;
         self.pos = Some((end, Instant::now()));
     }
 }
@@ -186,6 +226,10 @@ mod tests {
         assert_eq!(next(0, 20, (415, 3)), Some(Step::Portal));
         assert_eq!(next(0, 1, (10, 200)), None);
         assert_eq!(next(6, 8, (793, 33)), None);
+        assert_eq!(next(20, 1, (50, 1421)), Some(Step::Portal));
+        assert_eq!(next(12, 13, (-45, 1513)), Some(Step::Climb));
+        assert_eq!(next(7, 8, (50, 1200)), Some(Step::Drop));
+        assert_eq!(next(7, 8, (50, 1700)), None);
         assert!(jump((415, 3), (416, -237)));
         assert!(!jump((415, 3), (415, -717)));
     }

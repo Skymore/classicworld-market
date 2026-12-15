@@ -53,6 +53,10 @@ pub fn normalize(mut code: u16, t: f64, mut marked: usize, client: bool) -> u16 
 #[derive(Clone, Default, Serialize, serde::Deserialize, Debug)]
 #[serde(default)]
 pub struct Stats {
+    #[serde(skip, default = "crate::settings::current")]
+    pub rules: std::sync::Arc<crate::settings::Settings>,
+    #[serde(skip)]
+    pub alerts: VecDeque<(u32, u32, bool)>,
     pub exp_bridged: u64,
     pub positions: u64,
     pub rosters: u64,
@@ -108,6 +112,10 @@ pub struct Stats {
 }
 #[derive(Default)]
 pub struct State {
+    pub assist: crate::assist::Assist,
+    party_id: Option<u32>,
+    deaths: VecDeque<(f64, u32, bool)>,
+    ground: VecDeque<u32>,
     roster: crate::evidence::Observer,
     pub evidence: Option<crate::evidence::Evidence>,
     battle: crate::combat::Battle,
@@ -212,11 +220,36 @@ fn shop(
     )
 }
 impl State {
-    pub fn reminders(&mut self, t: f64) -> Vec<i32> {
+    fn death(&mut self, t: f64, id: u32, party: bool) {
+        if self.deaths.len() >= 256 {
+            self.deaths.pop_front();
+        }
+        self.deaths.push_back((t, id, party));
+    }
+    pub fn active_buffs(&self, t: f64) -> impl Iterator<Item = i32> + '_ {
+        self.buffs
+            .iter()
+            .filter_map(move |(&id, (end, _))| (*end > t).then_some(id))
+    }
+    pub fn help(&mut self, t: f64, s: &Stats) -> Option<(i32, u8)> {
+        for &id in &self.assist.pinned {
+            if let Some((at, _)) = self.buffs.get(&id) {
+                self.assist.due.entry(id).or_insert(*at - 3.);
+            }
+        }
+        self.assist.decide(
+            t,
+            &s.rules,
+            [self.hp, self.mp],
+            self.bag.as_ref(),
+            s.phase(self.actor)?,
+        )
+    }
+    pub fn reminders(&mut self, t: f64, seconds: u32) -> Vec<i32> {
         self.buffs.retain(|_, x| x.0 > t);
         self.buffs
             .iter()
-            .filter_map(|(id, (end, _))| (*end - t <= 10.).then_some(*id))
+            .filter_map(|(id, (end, _))| (*end - t <= f64::from(seconds)).then_some(*id))
             .collect()
     }
     pub fn client(&mut self, s: &mut Stats, t: f64, index: Option<u16>, data: &[u8]) {
@@ -229,6 +262,14 @@ impl State {
             self.mapped_at = Some(t)
         }
         if let Some((skill, meter)) = index.and_then(|i| crate::combat::action(i, data)) {
+            if self.assist.live {
+                if meter.casts > 0 && self.assist.cast.len() < 1024 {
+                    self.assist.cast.insert(skill as i32);
+                }
+                if meter.attacks > 0 {
+                    self.assist.combat = t;
+                }
+            }
             s.account(self.actor, t, Event::Action(skill, meter));
         }
         let pet = index == Some(321);
@@ -402,12 +443,14 @@ impl State {
                         ),
                     )
                 }
+                self.assist.vitals(0, old, hp, t);
                 self.hp = Some([hp, max.max(hp)]);
                 s.hp = self.hp;
             }
         }
-        if let (Some([_, max]), Some(mp)) = (self.mp, vitals[1]) {
+        if let (Some([old, max]), Some(mp)) = (self.mp, vitals[1]) {
             if mp <= 999999 {
+                self.assist.vitals(1, old, mp, t);
                 self.mp = Some([mp, max.max(mp)]);
                 s.mp = self.mp;
             }
@@ -438,6 +481,7 @@ impl State {
                     0
                 };
                 if gain > 0 {
+                    self.assist.combat = t;
                     s.account(self.actor, t, Event::Gain(gain))
                 }
             }
@@ -458,6 +502,9 @@ impl State {
         }
         match short(d, 0) {
             0x1a6 | 0x1a9 => {
+                self.deaths.clear();
+                self.ground.clear();
+                self.assist.new_map();
                 self.gear_in.clear();
                 self.gear_pick.clear();
                 self.location = None;
@@ -538,6 +585,9 @@ impl State {
             }
             0x8b => {
                 if let Some((value, Some(n))) = facts::pickup(d) {
+                    if self.assist.live && s.alerts.len() < 64 {
+                        s.alerts.push_back((value, n.into(), false));
+                    }
                     s.account(self.actor, t, Event::Item(value, n.into()));
                     if value / 1_000_000 == 1 && n == 1 {
                         if self.gear_pick.len() >= 256 {
@@ -549,7 +599,22 @@ impl State {
                 }
             }
             0x3c9 | 0x3d5 if d.len() >= 40 => self.battle.spawn(d),
-            0xa7 => self.battle.update(d, self.actor),
+            0xa7 => {
+                match d.get(2) {
+                    Some(13) if d.len() > 8 && d[3] == 1 => self.party_id = Some(word(d, 4)),
+                    Some(19) if d.len() > 9 => {
+                        let n = short(d, 3) as usize;
+                        if (1..=13).contains(&n) && d.len() >= 9 + n {
+                            self.party_id = Some(word(d, 5 + n))
+                        }
+                    }
+                    Some(16) if d.len() >= 7 && Some(word(d, 3)) == self.actor => {
+                        self.party_id = None
+                    }
+                    _ => (),
+                }
+                self.battle.update(d, self.actor)
+            }
             0x2a8..=0x2aa if d.len() >= 6 && self.battle.member(self.actor, word(d, 2)) => {
                 let m = crate::combat::attack(d, false).unwrap_or(crate::combat::Meter {
                     partial: 1,
@@ -575,10 +640,17 @@ impl State {
                 let id = word(d, 2);
                 let mob = self.battle.mobs.remove(&id).unwrap_or_default();
                 if self.hits.remove(&id).is_some() {
+                    self.assist.combat = t;
+                    if self.assist.live {
+                        self.death(t, id, false)
+                    }
                     s.account(self.actor, t, Event::Kill(mob))
                 } else if self.battle.credit.remove(&id).is_some_and(|(at, who)| {
                     (0.0..=120.).contains(&(t - at)) && self.battle.member(self.actor, who)
                 }) {
+                    if self.assist.live {
+                        self.death(t, id, true)
+                    }
                     s.account(
                         self.actor,
                         t,
@@ -600,20 +672,58 @@ impl State {
                     && (d[8] == 1) == matches!(d.len(), 115 | 118)
                     && (d[8] == 1 || (1_000_000..10_000_000).contains(&word(d, 21))) =>
             {
-                s.drops += 1
+                s.drops += 1;
+                if self.assist.live && d[8] == 0 {
+                    let owner = word(d, 25);
+                    let source = word(d, 42);
+                    let object = word(d, 4);
+                    if owner != 0
+                        && (Some(owner) == self.actor || Some(owner) == self.party_id)
+                        && !(source == 0 && d[29] == 0 && d[62] == 1)
+                        && !self.ground.contains(&object)
+                    {
+                        let party = self
+                            .deaths
+                            .iter()
+                            .rev()
+                            .find(|(when, id, _)| {
+                                *id == source && (0.0..=10.).contains(&(t - when))
+                            })
+                            .is_some_and(|v| v.2);
+                        if self.ground.len() >= 256 {
+                            self.ground.pop_front();
+                        }
+                        self.ground.push_back(object);
+                        if s.alerts.len() < 64 {
+                            s.alerts.push_back((word(d, 21), 0, party))
+                        }
+                    }
+                }
             }
             0x7f => {
                 if let Some((id, ms)) = facts::buff(d) {
                     s.buffs += 1;
+                    if self.assist.live && self.assist.due.len() < 1024 {
+                        self.assist.due.insert(
+                            id,
+                            t + f64::from(ms) / 1000. + if id < 0 { 10. } else { -3. },
+                        );
+                    }
                     if self.buffs.len() < 1024 {
                         self.buffs
                             .insert(id, (t + f64::from(ms) / 1000., d[2..126].try_into().ok()?));
                     }
                 }
             }
-            0x80 if d.len() >= 129 && d[2..4] == [1, 1] => self
-                .buffs
-                .retain(|_, (_, m)| !m.iter().zip(&d[5..129]).any(|(a, b)| a & b != 0)),
+            0x80 if d.len() >= 129 && d[2..4] == [1, 1] => self.buffs.retain(|id, (_, m)| {
+                let keep = !m.iter().zip(&d[5..129]).any(|(a, b)| a & b != 0);
+                if !keep && *id < 0 {
+                    if let Some(at) = self.assist.due.get_mut(id) {
+                        *at = t + 1.
+                    }
+                }
+                keep
+            }),
             0x577 | 0x57a => self.opened = (d.len() >= 20 && d[2] == 2).then(|| d.to_vec()),
             0x578 | 0x57b => {
                 let opened = self.opened.take()?;
@@ -642,6 +752,12 @@ impl State {
 }
 
 impl Stats {
+    pub fn configured() -> Self {
+        Self {
+            rules: crate::settings::current(),
+            ..Self::default()
+        }
+    }
     pub fn summary(&self) -> String {
         format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}\r\n伤害 {}    命中行 {}    队友伤害 {}    队友击杀 {}    未解攻击 {}\r\nHP {}    MP {}    死亡 {}\r\n装备属性匹配 {}    特殊栏变更 {}    宠物记录 {}    估算变动 {}    金币支出 {}",
         self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum,self.combat.damage,self.combat.hits,self.combat.party_damage,self.combat.party_kills,self.combat.partial,crate::scanner::vitals(self.hp),crate::scanner::vitals(self.mp),self.combat.deaths,self.matched_gear,self.cash_changes,self.pet_records,self.estimated_changes,self.mesos_spent)

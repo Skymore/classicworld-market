@@ -141,8 +141,29 @@ struct Session {
     state: State,
     name: String,
 }
+fn assist<'a>(
+    memory: &mut crate::memory::Memory,
+    stats: &Stats,
+    sessions: impl Iterator<Item = &'a mut Session>,
+    t: f64,
+) {
+    if !stats.rules.auto_potion && !stats.rules.auto_buff {
+        return;
+    }
+    let mut eligible =
+        sessions.filter(|s| s.state.actor.is_some() && t - s.state.assist.last_frame <= 2.);
+    let Some(one) = eligible.next() else { return };
+    if eligible.next().is_some() {
+        return;
+    }
+    memory.observe(stats, &mut one.state, t);
+    if let Some((_, scan)) = one.state.help(t, stats) {
+        let _ = crate::assist::press(scan);
+    }
+}
 struct Sink<'a> {
     stats: &'a mut Stats,
+    recorder: &'a mut crate::recording::Recorder,
     queue: &'a std::path::Path,
     extra: &'a std::path::Path,
     route: Option<&'a crate::route::Feed>,
@@ -153,6 +174,7 @@ impl Sink<'_> {
     fn apply(self, session: &mut Session, time: f64, events: Vec<Event>) {
         let Self {
             stats,
+            recorder,
             queue,
             extra,
             route,
@@ -160,8 +182,27 @@ impl Sink<'_> {
             failed,
         } = self;
         for event in events {
+            recorder.event(time, &session.name, &event);
+            if route.is_none() && stats.rules.enabled {
+                let help = &mut session.state.assist;
+                help.live = true;
+                help.last_frame = time;
+                if stats.rules.auto_potion || stats.rules.auto_buff {
+                    match &event {
+                        Event::Client(Some(212), data) => help.keys.edit(data),
+                        Event::Server(data) => help.keys.server(data),
+                        _ => (),
+                    }
+                }
+            }
             match event {
                 Event::Client(i, d) => {
+                    if let (Some(212), Some(track)) = (i, route) {
+                        let mut tracker = track.lock().unwrap();
+                        if tracker.matches(&session.name) {
+                            tracker.keys.edit(&d)
+                        }
+                    }
                     if let (Some(20), Some(track)) = (i, route) {
                         track.lock().unwrap().position(&session.name, &d)
                     }
@@ -173,18 +214,23 @@ impl Sink<'_> {
                             Ok(()) => {
                                 *saved += 1;
                                 if let Some(track) = route {
-                                    track.lock().unwrap().shops += 1
+                                    let mut tracker = track.lock().unwrap();
+                                    if tracker.matches(&session.name) {
+                                        tracker.shops += 1
+                                    }
                                 }
                             }
                             Err(_) => *failed += 1,
                         }
                     }
                     if let Some(track) = route {
+                        let mut tracker = track.lock().unwrap();
                         if d.len() >= 2 && matches!(crate::business::short(&d, 0), 0x1a6 | 0x1a9) {
-                            track
-                                .lock()
-                                .unwrap()
-                                .enter(&session.name, session.state.location)
+                            tracker.enter(&session.name, session.state.location)
+                        }
+                        if tracker.matches(&session.name) {
+                            tracker.last = Some(Instant::now());
+                            tracker.keys.server(&d)
                         }
                     }
                     if let Some(event) = session.state.evidence.take() {
@@ -228,7 +274,13 @@ pub fn capture(
     };
     let mut burst = 0;
     let mut sessions = HashMap::<Flow, Session>::new();
-    let mut stats = Stats::default();
+    let mut stats = Stats::configured();
+    let mut display = crate::alerts::Display::new();
+    let mut memory = crate::memory::Memory::load();
+    let mut recorder = crate::recording::Recorder::start(
+        crate::home()?.join("frames"),
+        stats.rules.record_frames && stats.rules.enabled,
+    )?;
     let start = Instant::now();
     let mut refresh = start;
     let mut notify = start;
@@ -293,6 +345,7 @@ pub fn capture(
                 } else {
                     paused = false;
                 }
+                recorder.command(time, command);
                 stats.control(command, time);
                 notify = now;
             }
@@ -308,9 +361,9 @@ pub fn capture(
         if now >= notify {
             reminders.clear();
             for s in sessions.values_mut() {
-                reminders.extend(s.state.reminders(time))
+                reminders.extend(s.state.reminders(time, stats.rules.buff_warn_seconds))
             }
-            summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    10 秒内到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    即将到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
             let hungry: usize = sessions.values().map(|s| s.state.hungry(time)).sum();
             if hungry > 0 {
                 summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
@@ -326,11 +379,21 @@ pub fn capture(
             if paused {
                 summary += "\r\n已请求暂停当前场次"
             }
-            if stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
+            if stats.rules.hp_warn && stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
                 summary += "\r\n低血量提醒    HP 不足 25%"
+            }
+            if recorder.failed {
+                summary += "\r\n本机录像已停止，写入失败或队列过载"
+            }
+            stats.tick(time);
+            if route.is_none() {
+                display.render(&mut stats, time, &reminders, &mut summary)
             }
             if !emit(summary.clone()) {
                 break;
+            }
+            if control.is_some() && route.is_none() && pids.len() == 1 {
+                assist(&mut memory, &stats, sessions.values_mut(), time);
             }
             notify = now + Duration::from_millis(500);
         }
@@ -427,6 +490,7 @@ pub fn capture(
             Ok(events) => {
                 Sink {
                     stats: &mut stats,
+                    recorder: &mut recorder,
                     queue,
                     extra: &extra,
                     route,
@@ -444,7 +508,13 @@ pub fn capture(
             }
         }
     }
-    finish(stats, history, backup, persisted, failed, summary, &extra)
+    recorder.command(crate::now(), "end");
+    let ok = recorder.close();
+    let mut text = finish(stats, history, backup, persisted, failed, summary, &extra)?;
+    if !ok {
+        text += "\r\n本机录像未完整保存，空间不足、写入失败或队列过载"
+    }
+    Ok(text)
 }
 fn finish(
     mut stats: Stats,
@@ -468,8 +538,9 @@ fn finish(
             let _ = std::fs::remove_file(backup);
         }
         summary = format!(
-            "{}\r\n已保存摘要    {}\r\n入队失败 {failed} 条",
+            "{}\r\n{}\r\n已保存摘要    {}\r\n入队失败 {failed} 条",
             stats.summary(),
+            prices.summary(&stats),
             path.display()
         );
     }
@@ -491,7 +562,13 @@ pub fn relay(
         std::process::id(),
         crate::now()
     ));
-    let mut stats = Stats::default();
+    let mut stats = Stats::configured();
+    let mut display = crate::alerts::Display::new();
+    let mut memory = crate::memory::Memory::load();
+    let mut recorder = crate::recording::Recorder::start(
+        crate::home()?.join("frames"),
+        stats.rules.record_frames && stats.rules.enabled,
+    )?;
     let (mut saved, mut failed, mut persisted, mut errors) = (0, 0, 0, 0u64);
     let mut sessions =
         HashMap::<u64, (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)>::new();
@@ -503,6 +580,7 @@ pub fn relay(
     loop {
         let time = crate::now();
         for cmd in control.try_iter() {
+            recorder.command(time, cmd);
             stats.control(cmd, time)
         }
         if Instant::now() >= notify {
@@ -517,7 +595,7 @@ pub fn relay(
             let mut buff = Vec::new();
             let mut hungry = 0;
             for (session, _) in sessions.values_mut() {
-                buff.extend(session.state.reminders(time));
+                buff.extend(session.state.reminders(time, stats.rules.buff_warn_seconds));
                 hungry += session.state.hungry(time);
             }
             if !buff.is_empty() {
@@ -526,12 +604,25 @@ pub fn relay(
             if hungry > 0 {
                 summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
             }
-            if stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
+            if stats.rules.hp_warn && stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
                 summary += "\r\n低血量提醒    HP 不足 25%"
             }
+            if recorder.failed {
+                summary += "\r\n本机录像已停止，写入失败或队列过载"
+            }
+            stats.tick(time);
+            display.render(&mut stats, time, &buff, &mut summary);
             if !emit(summary.clone()) && !stopping {
                 bridge.stop();
                 stopping = true;
+            }
+            if !stopping {
+                assist(
+                    &mut memory,
+                    &stats,
+                    sessions.values_mut().map(|v| &mut v.0),
+                    time,
+                )
             }
             notify = Instant::now() + Duration::from_millis(400);
         }
@@ -578,6 +669,7 @@ pub fn relay(
         match session.wire.ordered(chunk.client, &chunk.bytes, time) {
             Ok(events) => Sink {
                 stats: &mut stats,
+                recorder: &mut recorder,
                 queue: &queue,
                 extra: &extra,
                 route: None,
@@ -592,7 +684,13 @@ pub fn relay(
             }
         }
     }
-    finish(stats, history, backup, persisted, failed, summary, &extra)
+    recorder.command(crate::now(), "end");
+    let ok = recorder.close();
+    let mut text = finish(stats, history, backup, persisted, failed, summary, &extra)?;
+    if !ok {
+        text += "\r\n本机录像未完整保存，空间不足、写入失败或队列过载"
+    }
+    Ok(text)
 }
 #[cfg(test)]
 mod tests {

@@ -115,7 +115,8 @@ impl Vision {
             leave: Patch::new(asset!("leave_store_1920"))?,
         })
     }
-    fn stalls(&self, f: &Rgba) -> Vec<Point> {
+    fn detect(&self, f: &Rgba) -> (Vec<Point>, bool) {
+        let mut signs = false;
         let mut targets = vec![];
         for (i, pat) in self.coins.iter().enumerate() {
             for (ax, ay) in pat.locate(f) {
@@ -124,6 +125,7 @@ impl Vision {
                 if x + 160 >= f.width as i32 || y < 60 || ay > f.height as i32 - 95 {
                     continue;
                 }
+                signs = true;
                 let mut red = 0;
                 for dy in 2..pat.h - 1 {
                     for dx in 105..160 {
@@ -151,7 +153,11 @@ impl Vision {
             }
         }
         targets.sort_unstable();
-        targets
+        (targets, signs)
+    }
+    #[cfg(test)]
+    fn stalls(&self, f: &Rgba) -> Vec<Point> {
+        self.detect(f).0
     }
 }
 fn menu(f: &Rgba) -> bool {
@@ -378,6 +384,114 @@ impl Plan {
     }
 }
 
+// Horizontal keys are only issued after a menu reading. Each following
+// step requires the highlight to move by one. Map transitions require a
+// fresh session/entry epoch; the old channel alone cannot prove success.
+struct Change {
+    old: u8,
+    target: u8,
+    epoch: u64,
+    phase: Phase,
+    at: Instant,
+}
+enum ChangeStep {
+    Wait,
+    Key(u16),
+    Accepted,
+    Refused,
+}
+impl Change {
+    fn new(old: u8, target: u8, epoch: u64) -> Self {
+        Self {
+            old,
+            target,
+            epoch,
+            phase: Phase::Menu,
+            at: Instant::now(),
+        }
+    }
+    fn step(
+        &mut self,
+        v: &View,
+        place: Option<(u8, u8)>,
+        room: u8,
+        epoch: u64,
+        last: Option<Instant>,
+    ) -> Result<ChangeStep> {
+        use ChangeStep::*;
+        if v.shop
+            || v.leave.is_some()
+            || v.room.is_some_and(|r| r != room)
+            || place.is_some_and(|(_, r)| r != room)
+        {
+            return Err("换线时房间或窗口改变".into());
+        }
+        if self.at.elapsed() > Duration::from_secs(15) {
+            return Err("频道确认超时，保留进度".into());
+        }
+        if matches!(self.phase, Phase::Changing(_)) {
+            if place == Some((self.target, room))
+                && epoch > self.epoch
+                && v.channel.is_none()
+                && !v.menu
+            {
+                return Ok(Accepted);
+            }
+            if epoch > self.epoch && place.is_some() {
+                return Err("报文确认了非目标频道".into());
+            }
+            if self.at.elapsed() > Duration::from_secs(3)
+                && epoch == self.epoch
+                && place == Some((self.old, room))
+                && last.is_some_and(|t| t > self.at)
+                && v.channel.is_none()
+                && !v.menu
+            {
+                return Ok(Refused);
+            }
+            return Ok(Wait);
+        }
+        if epoch != self.epoch || place != Some((self.old, room)) {
+            return Err("换线前连接变化".into());
+        }
+        if self.phase == Phase::Menu && v.menu && v.channel.is_none() {
+            self.phase = Phase::Select;
+            return Ok(Key(VK_RETURN));
+        }
+        if !matches!(self.phase, Phase::Select | Phase::Confirm(..)) {
+            return Ok(Wait);
+        }
+        let Some((current, picked, n)) = v.channel else {
+            return Ok(Wait);
+        };
+        if current != self.old || usize::from(self.target) > n {
+            return Err("频道菜单和当前频道不一致".into());
+        }
+        let actual = picked.unwrap_or(current);
+        if let Phase::Confirm(prior, expected) = self.phase {
+            if actual == prior {
+                return Ok(Wait);
+            }
+            if actual != expected {
+                return Err("频道焦点不符".into());
+            }
+        } else if picked.is_some() {
+            return Err("频道菜单已有选择".into());
+        }
+        self.at = Instant::now();
+        if actual == self.target {
+            self.phase = Phase::Changing(self.target);
+            return Ok(Key(VK_RETURN));
+        }
+        let (key, next) = if actual < self.target {
+            (VK_RIGHT, actual + 1)
+        } else {
+            (VK_LEFT, actual - 1)
+        };
+        self.phase = Phase::Confirm(actual, next);
+        Ok(Key(key))
+    }
+}
 struct Window {
     hwnd: HWND,
     origin: POINT,
@@ -411,6 +525,49 @@ impl Window {
     }
     // Post only to the explicitly armed game window. Do not move the system
     // pointer or send input to whichever program happens to have focus later.
+    fn motion(&self, step: crate::route::Step, keys: [u8; 5]) -> Result<()> {
+        use crate::route::Step;
+        self.check()?;
+        let [jump, left, right, up, down] = keys;
+        let sequence: &[u8] = match step {
+            Step::Left => &[left],
+            Step::Right => &[right],
+            Step::Portal | Step::Climb => &[up],
+            Step::Drop => &[down, jump],
+            Step::Scan => return Ok(()),
+        };
+        let mut held = vec![];
+        let result = (|| -> Result<()> {
+            for &scan in sequence {
+                self.check()?;
+                let ext = matches!(scan,71..=73|75|77|79..=83);
+                let vk = unsafe {
+                    MapVirtualKeyW(
+                        u32::from(scan) | if ext { 0xe000 } else { 0 },
+                        MAPVK_VSC_TO_VK,
+                    )
+                };
+                let param = 1 | ((scan as isize) << 16) | if ext { 1 << 24 } else { 0 };
+                if vk == 0
+                    || unsafe { PostMessageW(self.hwnd, WM_KEYDOWN, vk as usize, param) } == 0
+                {
+                    return Err("移动键不可用".into());
+                }
+                held.push((vk, param));
+                sleep(Duration::from_millis(48));
+            }
+            if matches!(step, Step::Climb) {
+                sleep(Duration::from_millis(112))
+            }
+            Ok(())
+        })();
+        for (vk, param) in held.into_iter().rev() {
+            unsafe {
+                PostMessageW(self.hwnd, WM_KEYUP, vk as usize, param | 0xc0000000);
+            }
+        }
+        result
+    }
     fn act(&self, a: Action) -> Result<()> {
         self.check()?;
         let post = |msg, key, pos| -> Result<()> {
@@ -482,7 +639,7 @@ pub fn tour(mut send: impl FnMut(String) -> bool) -> Result<String> {
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let r = crate::live::capture(
-                3600,
+                86400,
                 &queue,
                 |_| !finished.load(Ordering::Acquire),
                 None,
@@ -515,8 +672,20 @@ fn scan(
         sleep(Duration::from_secs(1))
     }
     let window = Window::current()?;
-    let mut target = 1u8;
-    let mut channel_lock = None;
+    let mut tour = if route.is_some() {
+        crate::channels::Tour::load()?
+    } else {
+        Default::default()
+    };
+    let mut target = tour.room;
+    let mut changing: Option<Change> = None;
+    let mut any_sign = false;
+    let mut expected = None;
+    let mut opening_retries = 0;
+    let mut refreshed = None;
+    let mut portal_retries = 0;
+    let mut portal_at = Instant::now();
+    let cycles = crate::settings::current().scan_cycles;
     let mut last_pulse = None;
     let mut last_shop = 0;
     let mut reached = false;
@@ -525,7 +694,7 @@ fn scan(
     let mut since = Instant::now();
     let mut saved = None;
     let mut count = 0;
-    for _ in 0..if route.is_some() { 10800 } else { 2400 } {
+    for _ in 0..if route.is_some() { 864000 } else { 2400 } {
         window.check()?;
         let (data, w, h) = pixels(window.hwnd)?;
         if (w, h) != (1920, 1080) {
@@ -536,6 +705,15 @@ fn scan(
         let step = reader.push(&f, now * 1000.);
         if since.elapsed() > Duration::from_secs(if route.is_some() && !reached { 120 } else { 20 })
         {
+            if matches!(plan.phase, Phase::Opening(_))
+                && step.frame.window.is_none()
+                && opening_retries < 2
+            {
+                opening_retries += 1;
+                plan.phase = Phase::Search;
+                since = Instant::now();
+                continue;
+            }
             return Err(format!("未能确认下一步，已停止。已记录 {count} 家").into());
         }
         for snap in step.snapshots.iter().filter(|_| route.is_none()) {
@@ -561,23 +739,56 @@ fn scan(
         };
         if let Some(feed) = route {
             use crate::route::Step;
-            let (place, pos, shops, fault) = {
+            let (place, pos, shops, fault, epoch, last, keys, grounded) = {
                 let track = feed.lock().unwrap();
-                (track.place, track.pos, track.shops, track.fault)
+                (
+                    track.place,
+                    track.pos,
+                    track.shops,
+                    track.fault,
+                    track.epoch,
+                    track.last,
+                    track.keys.motion(),
+                    track.grounded,
+                )
             };
             if fault {
                 return Err("采集已退出".into());
             }
-            if !send(format!("跨房扫描    目标 {target} 房    已记录 {shops} 家\r\n等待新连接和移动报文。Ctrl+Alt+F11 停止")){return Ok("已停止".into())}
-            let Some((ch, room)) = place else {
-                if reached || channel_lock.is_some() {
-                    return Err("地图或采集已失效".into());
+            if !send(format!("第 {} 轮    目标 {target} 房    CH.{}    已记录 {shops} 家\r\n{}    Ctrl+Alt+F11 停止",tour.cycle,tour.channel,if changing.is_some(){"正在核对换线"}else if keys.is_none(){"等待连接、键位与坐标"}else{"等待画面和报文确认"})){return Ok("已停止".into())}
+            if let Some(change) = &mut changing {
+                match change.step(&view, place, target, epoch, last)? {
+                    ChangeStep::Key(key) => window.act(Action::Key(key))?,
+                    ChangeStep::Wait => (),
+                    ChangeStep::Accepted | ChangeStep::Refused => {
+                        if place != Some((tour.channel, target)) {
+                            tour.advance(false, true)?;
+                            tour.save()?
+                        }
+                        expected = place.map(|v| v.0);
+                        changing = None;
+                        reached = false;
+                        plan = Plan::new(false);
+                        since = Instant::now();
+                        reset_until = since + Duration::from_millis(1650);
+                    }
                 }
-                sleep(Duration::from_millis(200));
+                sleep(Duration::from_millis(140));
+                continue;
+            }
+            let Some((ch, room)) = place else {
+                if reached {
+                    return Err("当前房间已失效".into());
+                }
+                sleep(Duration::from_millis(180));
                 continue;
             };
-            if channel_lock.replace(ch).is_some_and(|c| c != ch) {
-                return Err("频道改变".into());
+            if expected.replace(ch).is_some_and(|old| old != ch) {
+                return Err("非计划换线".into());
+            }
+            if Instant::now() < reset_until {
+                sleep(Duration::from_millis(160));
+                continue;
             }
             if room != target {
                 if reached
@@ -589,13 +800,41 @@ fn scan(
                     return Err("地图、商店或菜单状态改变".into());
                 }
                 let Some((coord, stamp)) = pos else {
+                    // Legacy uses a single short right pulse only for the
+                    // unpositioned idle fragment after a map transition.
+                    if let Some(keys) = keys {
+                        let guard = feed.lock().unwrap();
+                        let ready = guard.idle
+                            && guard.epoch == epoch
+                            && guard.place == place
+                            && guard.keys.motion() == Some(keys)
+                            && refreshed != Some(epoch)
+                            && guard
+                                .last
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                        drop(guard);
+                        if ready {
+                            refreshed = Some(epoch);
+                            window.motion(Step::Right, keys)?;
+                        }
+                    }
                     sleep(Duration::from_millis(120));
                     continue;
                 };
                 if let Some((prior, at)) = portal_wait {
                     if room == prior && coord == at {
-                        sleep(Duration::from_millis(120));
-                        continue;
+                        if portal_at.elapsed() < Duration::from_secs(3)
+                            || last_pulse.is_some_and(|t| stamp <= t)
+                        {
+                            sleep(Duration::from_millis(120));
+                            continue;
+                        }
+                        portal_retries += 1;
+                        if portal_retries >= 3 {
+                            return Err("传送点未确认，已保留进度".into());
+                        }
+                    } else {
+                        portal_retries = 0;
                     }
                     portal_wait = None;
                 }
@@ -608,27 +847,74 @@ fn scan(
                 let Some(next) = crate::route::next(room, target, coord) else {
                     return Err("位置不在预期楼层，已停止移动".into());
                 };
-                let key = match next {
-                    Step::Portal => {
-                        portal_wait = Some((room, coord));
-                        VK_UP
-                    }
-                    Step::Left => VK_LEFT,
-                    Step::Right => VK_RIGHT,
-                    Step::Scan => unreachable!(),
+                let Some(keys) = keys else {
+                    sleep(Duration::from_millis(200));
+                    continue;
                 };
+                if !grounded && next != Step::Climb {
+                    sleep(Duration::from_millis(100));
+                    continue;
+                }
+                if next == Step::Portal {
+                    portal_at = Instant::now();
+                    portal_wait = Some((room, coord))
+                }
                 let guard = feed.lock().unwrap();
-                if guard.place != place || guard.pos != pos || guard.fault {
+                if guard.place != place
+                    || guard.pos != pos
+                    || guard.fault
+                    || guard.keys.motion() != Some(keys)
+                {
                     continue;
                 }
                 drop(guard);
-                window.act(Action::Key(key))?;
-                last_pulse = Some(Instant::now());
-                sleep(Duration::from_millis(if key == VK_UP { 900 } else { 100 }));
+                last_pulse = Some(stamp);
+                window.motion(next, keys)?;
+                sleep(Duration::from_millis(match next {
+                    Step::Portal => 900,
+                    Step::Drop => 450,
+                    _ => 100,
+                }));
+                continue;
+            }
+            if tour.complete {
+                tour.save()?;
+                return Ok(format!(
+                    "已返回 1 房，完成 {} 轮，共记录 {shops} 家",
+                    tour.cycle - 1
+                ));
+            }
+            if ch != tour.channel {
+                if view.shop
+                    || view.channel.is_some()
+                    || view.menu
+                    || view.leave.is_some()
+                    || !(1..=40).contains(&ch)
+                {
+                    return Err("换线前请关闭商店和菜单".into());
+                }
+                changing = Some(Change::new(ch, tour.channel, epoch));
+                since = Instant::now();
+                window.act(Action::Key(VK_ESCAPE))?;
+                sleep(Duration::from_millis(250));
+                continue;
+            }
+            if tour.returning {
+                tour.depart(cycles);
+                target = tour.room;
+                if !tour.complete {
+                    tour.save()?
+                }
+                reached = false;
+                since = Instant::now();
+                portal_wait = None;
                 continue;
             }
             if !reached {
                 reached = true;
+                any_sign = false;
+                opening_retries = 0;
+                tour.save()?;
                 plan = Plan::new(false);
                 reader = Session::default();
                 since = Instant::now();
@@ -644,13 +930,17 @@ fn scan(
             view.room = Some(room);
             if plan.phase == Phase::Search {
                 last_shop = shops;
+            } else if shops > last_shop + 1 {
+                return Err("同一访问出现多份商店报文，停止以免错配".into());
             } else if shops > last_shop && view.shop {
                 saved = step.frame.title_hash;
                 count = shops;
             }
         }
         if plan.phase == Phase::Search {
-            view.stalls = vision.stalls(&f);
+            let (stalls, signs) = vision.detect(&f);
+            view.stalls = stalls;
+            any_sign |= signs;
             saved = None;
         }
         if let Some(shop) = step.frame.window {
@@ -674,11 +964,16 @@ fn scan(
         let phase = plan.phase;
         let a = plan.decide(view)?;
         if phase != plan.phase {
+            if plan.phase == Phase::Search {
+                opening_retries = 0
+            }
             since = Instant::now()
         }
         if a == Action::Done {
-            if route.is_some() && target < 20 {
-                target += 1;
+            if route.is_some() {
+                tour.advance(!any_sign && plan.seen.is_empty(), false)?;
+                tour.save()?;
+                plan = Plan::new(false);
                 reached = false;
                 since = Instant::now();
                 continue;
@@ -784,4 +1079,43 @@ mod tests {
         assert_eq!(p.decide(ch(8, None))?, Action::Key(VK_ESCAPE));
         Ok(())
     }
+}
+
+#[test]
+fn channel_requires_highlight_and_new_epoch() {
+    let mut c = Change::new(1, 3, 1);
+    let p = Some((1, 7));
+    let mut v = View {
+        menu: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        c.step(&v, p, 7, 1, None).unwrap(),
+        ChangeStep::Key(VK_RETURN)
+    ));
+    v.menu = false;
+    for pick in [None, Some(2), Some(3)] {
+        v.channel = Some((1, pick, 40));
+        let r = c.step(&v, p, 7, 1, None).unwrap();
+        if pick == Some(3) {
+            assert!(matches!(r, ChangeStep::Key(VK_RETURN)))
+        } else {
+            assert!(matches!(r, ChangeStep::Key(VK_RIGHT)))
+        }
+    }
+    v.channel = None;
+    assert!(matches!(
+        c.step(&v, Some((3, 7)), 7, 1, None).unwrap(),
+        ChangeStep::Wait
+    ));
+    assert!(matches!(
+        c.step(&v, Some((3, 7)), 7, 2, None).unwrap(),
+        ChangeStep::Accepted
+    ));
+    assert!(c.step(&v, Some((2, 7)), 7, 2, None).is_err());
+    c.at -= Duration::from_secs(4);
+    assert!(matches!(
+        c.step(&v, p, 7, 1, Some(Instant::now())).unwrap(),
+        ChangeStep::Refused
+    ));
 }

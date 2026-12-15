@@ -49,7 +49,7 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
     if data.replay_version != REPLAY_VERSION
         && !matches!(
             data.replay_version.as_str(),
-            "r24-2026-12-15" | "r25-2026-12-15"
+            "r24-2026-12-15" | "r25-2026-12-15" | "r26-2026-12-15"
         )
     {
         return Err("摘要版本不同，请用录像重算".into());

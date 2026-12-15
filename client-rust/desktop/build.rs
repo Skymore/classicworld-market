@@ -1,6 +1,49 @@
 //! Read the repository's generated NPC data at build time. Never execute Python.
 use std::{env, fs, path::PathBuf};
 fn main() {
+    println!("cargo:rerun-if-changed=../../grind_potions.py");
+    println!("cargo:rerun-if-changed=../../grind_skills.py");
+    let mut potions = Vec::new();
+    let mut skills = Vec::new();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for line in fs::read_to_string("../../grind_potions.py")
+        .unwrap()
+        .lines()
+    {
+        let Some((id, values)) = line.trim().split_once(": (") else {
+            continue;
+        };
+        let n = id.parse::<u32>().unwrap();
+        let a: [u32; 4] = values
+            .split_once(')')
+            .unwrap()
+            .0
+            .split(',')
+            .map(|v| v.trim().parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        potions.push((
+            n,
+            a,
+            line.split_once('#')
+                .map(|v| v.1.trim().to_owned())
+                .unwrap_or_default(),
+        ));
+    }
+    for line in fs::read_to_string("../../grind_skills.py").unwrap().lines() {
+        let Some((id, values)) = line.trim().split_once(": (\"") else {
+            continue;
+        };
+        skills.push((
+            id.parse::<i32>().unwrap(),
+            values.split('"').next().unwrap().to_owned(),
+            values.contains("\"Final Attack"),
+        ));
+    }
+    assert!(skills.len() > 100 && !potions.is_empty());
+    fs::write(out.join("potions.rs"), format!("&{potions:?}")).unwrap();
+    fs::write(out.join("skills.rs"), format!("&{skills:?}")).unwrap();
     println!("cargo:rerun-if-changed=../../grind_data.py");
     let source = fs::read_to_string("../../grind_data.py").unwrap();
     let jobs = source

@@ -1,0 +1,221 @@
+//! Bounded, live-only presentation. Replay and synthetic tests never speak.
+use crate::{business::Stats, prices::Book};
+use std::sync::mpsc::{self, SyncSender};
+fn speaker() -> SyncSender<String> {
+    let (tx, rx) = mpsc::sync_channel::<String>(4);
+    std::thread::spawn(move || {
+        use windows::{
+            core::PCWSTR,
+            Win32::{Media::Speech::*, System::Com::*},
+        };
+        // The COM voice lives and is released on this thread only. Mark all
+        // market names as plain text, never speech markup.
+        unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return;
+            }
+            if let Ok(voice) = CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_INPROC_SERVER)
+            {
+                for msg in rx {
+                    let _ = voice.Speak(
+                        PCWSTR(crate::wide(&msg).as_ptr()),
+                        SPF_IS_NOT_XML.0 as u32,
+                        None,
+                    );
+                }
+            }
+            CoUninitialize();
+        }
+    });
+    tx
+}
+fn tier(id: u32, price: Option<f64>, tiers: bool) -> u8 {
+    let shown = id / 1_000_000 == 1 || matches!(id / 10000, 204 | 207 | 233);
+    if !tiers {
+        return if shown || price.is_some_and(|n| n >= 500000.) {
+            2
+        } else {
+            0
+        };
+    }
+    let Some(v) = price else {
+        return if shown { 2 } else { 0 };
+    };
+    if v > 1000000. {
+        5
+    } else if v >= 500000. {
+        4
+    } else if v >= 100000. {
+        3
+    } else if v >= 30000. {
+        2
+    } else {
+        u8::from(shown)
+    }
+}
+pub struct Display {
+    book: Book,
+    voice: Option<SyncSender<String>>,
+    buffs: Vec<i32>,
+    recent: String,
+    until: f64,
+}
+impl Display {
+    pub fn new() -> Self {
+        Self {
+            book: Book::load(),
+            voice: None,
+            buffs: vec![],
+            recent: String::new(),
+            until: 0.,
+        }
+    }
+    fn say(&mut self, msg: String) {
+        let _ = self.voice.get_or_insert_with(speaker).try_send(msg);
+    }
+    pub fn render(&mut self, s: &mut Stats, t: f64, buffs: &[i32], out: &mut String) {
+        let rules = &s.rules;
+        let field = |key: &str| rules.overlay.fields.iter().any(|f| f == key);
+        for &id in buffs {
+            if rules.buff_sound && !self.buffs.contains(&id) {
+                self.say(format!("{} 即将结束", crate::assist::name(id)))
+            }
+        }
+        self.buffs = buffs.to_vec();
+        while let Some((id, qty, party)) = s.alerts.pop_front() {
+            if party && !rules.drop_party
+                || rules
+                    .override_for(id, false)
+                    .is_some_and(|(_, v)| v == "不计入")
+            {
+                continue;
+            }
+            let price = self.book.price(id, false);
+            let stars = tier(
+                id,
+                if rules.drop_tiers || qty == 0 {
+                    price
+                } else {
+                    price.map(|p| p * qty as f64)
+                },
+                rules.drop_tiers,
+            );
+            if stars == 0 || stars == 1 && qty != 0 {
+                continue;
+            }
+            let what = if qty > 0 {
+                "拾取"
+            } else if party {
+                "队友掉落"
+            } else {
+                "掉落"
+            };
+            let name = self.book.name(id);
+            if stars >= 2 && rules.drop_voice {
+                self.say(format!("{what} {name}"))
+            }
+            self.recent = format!(
+                "{what} {} {name}    {}",
+                if rules.drop_tiers {
+                    "★".repeat(stars as usize)
+                } else {
+                    String::new()
+                },
+                price.map_or("缺价".into(), |p| format!("{p:.0}"))
+            );
+            self.until = t + 8.;
+        }
+        if self.until > t {
+            out.push_str(&format!("\r\n{}", self.recent))
+        }
+        let Some(run) = s.current_run(t) else { return };
+        let mut hud = Vec::new();
+        if field("time") {
+            hud.push(format!("有效 {:.0} 秒", run.active))
+        }
+        if field("exp_rate") {
+            hud.push(format!(
+                "经验/时 {:.0}",
+                run.exp as f64 * 3600. / run.active.max(1.)
+            ))
+        }
+        if field("level") {
+            hud.push(format!(
+                "等级 {}  职业 {}",
+                run.level.unwrap_or(0),
+                run.job.unwrap_or(0)
+            ))
+        }
+        if field("kills") {
+            hud.push(format!("击杀 {}", run.kills))
+        }
+        if field("dps") {
+            hud.push(format!(
+                "伤害/秒 {:.0}",
+                run.combat.damage as f64 / run.active.max(1.)
+            ))
+        }
+        if field("potions") {
+            hud.push(format!("消耗 {}", run.used))
+        }
+        if field("profit") || rules.performance.enabled {
+            let (loot, cost, missing) = self.book.value(&run);
+            if field("profit") {
+                hud.push(format!(
+                    "净收益 {}  缺价 {missing}",
+                    run.mesos as i128 + loot as i128 - cost as i128 - run.mesos_spent as i128
+                ))
+            }
+            if rules.performance.enabled {
+                hud.push(format!(
+                    "绩效 {:.2}",
+                    rules.performance.points(
+                        run.exp,
+                        run.mesos,
+                        loot as f64,
+                        self.book.basic(&run),
+                        cost as f64,
+                        run.active
+                    )
+                ))
+            }
+        }
+        if field("buffs") && !buffs.is_empty() {
+            hud.push(format!(
+                "即将到期 {}",
+                buffs
+                    .iter()
+                    .map(|v| crate::assist::name(*v))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ))
+        }
+        if field("recent") && self.until > t {
+            hud.push(self.recent.clone())
+        }
+        let cols = match rules.overlay.layout.as_str() {
+            "rail" => 1,
+            "compact" => 4,
+            _ => 2,
+        };
+        for pair in hud.chunks(cols) {
+            out.push_str("\r\n· ");
+            out.push_str(&pair.join("    "))
+        }
+    }
+}
+#[test]
+fn tier_thresholds() {
+    for (n, t) in [
+        (29999., 1),
+        (30000., 2),
+        (100000., 3),
+        (500000., 4),
+        (1000000., 4),
+        (1000001., 5),
+    ] {
+        assert_eq!(tier(1000001, Some(n), true), t)
+    }
+    assert_eq!(tier(4000000, None, true), 0);
+    assert_eq!(tier(2040000, None, true), 2);
+}

@@ -1,21 +1,34 @@
-# 一根蕉 · Rust 客户端 v0.8.36 测试版
+# OneBanana · Rust 客户端 v0.8.37 测试版
 
-仅供 Windows x64 本机测试。解压到单独的本地目录，保留原版。双击 ClassicWorldRust.exe 打开工作台。普通权限可读录像、导入截图和检查更新。原生被动采集和探针需要管理员权限，本机回环转接使用普通权限。此包没有 Python、PyO3、WinDivert 或额外驱动安装程序。
+仅供 Windows x64 本机测试。解压到单独的本地目录，保留原版。双击 OneBanana.exe 打开工作台。普通权限可读录像、导入截图和检查更新。原生被动采集和探针需要管理员权限，本机回环转接使用普通权限。此包没有 Python、PyO3、WinDivert 或额外驱动安装程序。
 
 ## 使用
 
 工作目录为 %LOCALAPPDATA%\ClassicWorldRustPreview。请勿公开此目录或身份文件。
 
-- **录像与历史** 读取 JSONL 和 gzip 录像，显示每场经验、金币、消耗、掉落、伤害、队友贡献、有效时长和估算收益。CLI 可合并多个文件。r24、r25 与新版 r26 摘要均可打开，旧摘要缺失的指标需用原录像重算。原录像、原版数据库、设置及价格缓存不改写。
+- **录像与历史** 读取 JSONL 和 gzip 录像，显示每场经验、金币、消耗、掉落、伤害、队友贡献、有效时长和估算收益。CLI 可合并多个文件。r24、r25、r26 与新版 r27 摘要均可打开，旧摘要缺失的指标需用原录像重算。原录像、原版数据库、设置及价格缓存不改写。
 - **实时采集** 先以管理员运行，在建立新游戏连接前开启。仅解码 Windows TCP 表确认属于 MapleStory.exe 的连接。没有完整握手时请检查连接方式。每次最多 24 小时。采集有变化时每 30 秒在 history 保存恢复摘要，正常结束时换成正式摘要。中断后可打开 recovery 文件查看已保存部分。未保存部分无法恢复。
-- **悬浮窗** Ctrl+Alt+F8 显示或隐藏，Ctrl+Alt+F9 暂停或继续当前场次，Ctrl+Alt+F10 结束本场。暂停记账期间仍继续监听。剩余 10 秒内的 Buff 显示编号，生命值不高于 25% 时提示。宠物饱食度低于 20 时提醒。同图重连时，普通栏和金币按有效快照的差额估算，手动暂停期间不补算。未能确认的攻击单列，不估算伤害。
+- **悬浮窗** 默认 Ctrl+Alt+F8 显示或隐藏，Ctrl+Alt+F9 暂停或继续当前场次，Ctrl+Alt+F10 结束本场。暂停记账期间仍继续监听。Buff 提前提醒默认 3 秒，生命值不高于 25% 时提示。宠物饱食度低于 20 时提醒。同图重连时，普通栏和金币按有效快照的差额估算，手动暂停期间不补算。未能确认的攻击单列，不估算伤害。
 - **画面识别** 只读前台游戏窗口，使用浏览器同款 Rust 识别器。完整稳定的店铺加入本机队列。画面未显示库存时只能确认至少一组。导入 RGB / RGBA PNG 只预览。
 - **采集身份** 可直接选择原版官网 member.json。没有旧身份时，可确认后向官网注册新的匿名采集身份。密钥由当前用户的 Windows DPAPI 加密，保存在工作目录的 member.json，不覆盖已有身份。此身份与游戏账号无关。
 - **查询物价** 选择身份和录像或摘要后，仅向官网查询对应物品编号并更新 prices.json。沿用官网近期行情和 NPC 价格。缓存需主动刷新。缺价按零估算，计数可见，装备优先按关键属性与剩余升级次数定价。至少 3 笔同组近期成交时取中位数，样本不足时混合历史成交和挂单，再尝试同剩余升级次数的相近属性、通用行情和 NPC 回收价。查询不会改写已排队的记录。
 - **上传市场记录** 来自 pending。含商品、店名、店主等交易信息。每次最多 100 条，每批最多 25 条。逐项确认，仅批量接口返回 404 或 405 时退回单条。
 - **上传刷图与名单** 来自 statistics，包含符合时长要求的刷图汇总和完整市场房间名单，名单含角色编号、频道和房间。缺价可能低估收益或成本。文件回放不会入队。两个上传入口都需单独确认并选择身份。只发送至 mxd.ruit.me，未确认记录保留，均不发送录像、报文或截图。请勿用两版重复上传同一批内容。
-- **检查更新** 空闲时每小时检查官网清单。仅接受更高的 rust_windows_x64 版本。核对来源、大小、SHA-256、ZIP 路径与程序后在 updates 独立启动，收到匹配的启动信号且持续运行 2 秒才退出旧版。失败保留旧程序。不会替换原文件或快捷方式，之后可手动启动所需版本。命令行检查只验证和暂存。
+- **检查更新** 空闲时每小时检查官网清单。仅接受更高的 rust_windows_x64 版本。核对来源、大小、SHA-256、ZIP 路径与程序后在 updates 独立启动，收到匹配的启动信号且持续运行 2 秒后，旧版隐藏待命到新版正常退出。新版异常退出时恢复旧窗口并隔离失败版本，采集和输入任务不会自动重启。受监护的新版空闲时若界面连续 120 秒无响应，会以失败状态退出。工作、设置和对话框期间暂停超时判断。旧进程退出、系统重启或整机断电后不能保证恢复。不会替换原文件或快捷方式，之后可手动启动所需版本。命令行检查只验证和暂存。
 - **停止** 采集、读屏、回放和上传可请求停止。网络请求可能需等当前响应或超时。
+
+## 设置与估价
+
+在“设置与估价”编辑 JSON，也可以点“导入旧设置”预览原版 grind 下的 settings.json。确认后点“保存设置”，取消则放弃。未指定的字段使用默认值，未知字段不会复制。保存会覆盖测试版设置。请在回放前确认所选口径。
+
+- price_basis 可选 typical（行情）、npc（回收价）或 none（不使用参考价）。loot_prices 和 use_prices 分别指定掉落与消耗的单价，键为物品编号。exclude_enabled 打开后，exclude_loot 与 exclude_used 优先排除指定编号。以下是部分字段示例，请按需替换对应字段。
+
+~~~json
+{"price_basis":"typical","loot_prices":{"1061071":1234567},"use_prices":{"2000000":50},"exclude_enabled":true,"exclude_loot":[],"exclude_used":[]}
+~~~
+
+- performance 设置经验、基础收入、消耗、其他掉落和时长系数。hotkeys 可修改悬浮窗、暂停和结束按键。overlay 设置布局、主题、透明度、位置、可见字段和鼠标穿透。语音依赖本机 Windows 语音包。upload 关闭时不新增刷图上传任务，已有队列保留。
+- record_frames 默认关闭。打开后确认采集才会写入个人录像，按小时或容量分卷。录像可能含敏感信息，需自行管理磁盘空间。不会自动上传。自动补 Buff 和用药默认关闭。启用 auto_buff 或 auto_potion 后，每次从界面启动采集都要确认。仅在前台游戏、键位与状态明确时尝试，按住 F12 或切出游戏暂停。可能消耗物品，未经实机验证，请谨慎使用。回放不会触发输入。
 
 ## 回环兼容
 
@@ -44,30 +57,32 @@
 默认关闭。以下操作会向前台游戏窗口发送键盘或鼠标输入。仅经过离线测试，未验证真实游戏的输入处理和账户规则，不能保证识别或路线无误。仅限 1920 × 1080 客户区。每次都需单独确认，5 秒内切至前台游戏。按 Ctrl+Alt+F11、按住 F12 或切出游戏停止。停止热键不可用时拒绝启动。无购买流程。
 
 - 本房跑店只尝试打开当前画面内可识别的店铺，滚动列表，记录完成后关闭。跑店并换线会尝试再扫一次下一频道，需识别菜单并核对频道。
-- 跨房扫描需要管理员权限、唯一游戏进程和新连接。从市场入口开始，需收到有效移动报文才会移动。按 1 至 20 房尝试，依据已知传送点和最新位置决定下一步。每房只扫可见区域。缺少新坐标、出口不在预期高度、商店状态不明或无法确认切图时会等待或停止。无法保证扫完整层或全部房间。
+- 跨房扫描需要管理员权限、唯一游戏进程和新连接。从市场入口开始，需收到有效移动报文才会移动。按 1 至 20 房尝试，依据梯子、高台、传送点、键位表和最新位置决定下一步。每个频道只扫可见区域。由 1 线起递增，连续 3 线为空时从 40 线反向查找。换线被拒时延后补扫，连续 6 次拒绝则停止。返程依次尝试 1 至 6 线。scan_cycles 默认 1 轮，0 表示持续到手动停止或采集时限。scan_resume 默认从 tour.json 继续，关闭则重新开始。缺少新坐标、出口不在预期高度、商店状态不明或无法确认切图时会等待或停止。无法保证扫完整层或全部房间。
 
 ## 兼容性
 
 本机实测 IPv4 回环、IPv4 首跳 SOCKS5 转 IPv6 可采到双向测试载荷。公网 IPv4 / IPv6 的官网 TCP 握手均能从 Windows Packet Monitor 看见两个方向。纯被动模式未收到 IPv6 回环和 IPv6 首跳 SOCKS5 的双向载荷。可配置入口的本地代理可试用上述回环转接。可使用画面识别，无法从画面恢复完整背包及客户端报文。没有验证特定商业加速器的实际游戏会话。虚拟网卡刷新期间可能丢握手。系统缺少 Packet Monitor 多会话 API 时只用 Winsock。
 
-保留原版用于回退。尚未覆盖原版所有跑店路线和按键表、自定义估价、复杂跨场拆分、网站账号管理和启动后长期故障回滚。
+首次切换名称时请单独解压，保留原版用于回退。保留原测试版数据目录。旧版网站账号管理、远程调度及虚拟机控制没有接入。跨场拆分有歧义时保留旧记录。跑店路线、输入、语音和长期升级监护仍需实机验证。
 
 ## PowerShell 自检
 
 GUI 程序输出可通过管道接收。所有示例都不操作游戏账号。
 
 ```powershell
-.\ClassicWorldRust.exe --self-test | Out-String
-.\ClassicWorldRust.exe --check-loopback | Out-String
-.\ClassicWorldRust.exe --audit-history "个人采集目录\grind\history.sqlite" | Out-String
-.\ClassicWorldRust.exe --version | Out-String
-.\ClassicWorldRust.exe --check-updates | Out-String
-.\ClassicWorldRust.exe --replay "本机录像.jsonl.gz" | ConvertFrom-Json
-.\ClassicWorldRust.exe --scan "本机截图.png" | Out-String
-.\ClassicWorldProbe.exe
+.\OneBanana.exe --self-test | Out-String
+.\OneBanana.exe --check-loopback | Out-String
+.\OneBanana.exe --audit-history "个人采集目录\grind\history.sqlite" | Out-String
+.\OneBanana.exe --settings | Out-String
+.\OneBanana.exe --check-settings "个人采集目录\grind\settings.json" | Out-String
+.\OneBanana.exe --version | Out-String
+.\OneBanana.exe --check-updates | Out-String
+.\OneBanana.exe --replay "本机录像.jsonl.gz" | ConvertFrom-Json
+.\OneBanana.exe --scan "本机截图.png" | Out-String
+.\OneBananaProbe.exe
 ```
 
---check-loopback 仅测试自建的四种回环转接组合，包含合成游戏握手和双向解码，不代表被动采集通过。管理员运行探针默认仅用本地自建连接。退出码 2 表示至少一个采集用例未通过。加 --check-site 时还会连接 mxd.ruit.me 的 HTTPS 端口，并在程序旁新建 ClassicWorldProbe.result.json，已有同名文件时拒绝覆盖。数组顺序为客户端方向、服务器方向。socket_exchange 仅表示测试数据收发成功，captured_client 和 captured_server 才是被动采集结果。
+--check-loopback 仅测试自建的四种回环转接组合，包含合成游戏握手和双向解码，不代表被动采集通过。管理员运行探针默认仅用本地自建连接。退出码 2 表示至少一个采集用例未通过。加 --check-site 时还会连接 mxd.ruit.me 的 HTTPS 端口，并在程序旁新建 OneBananaProbe.result.json，已有同名文件时拒绝覆盖。数组顺序为客户端方向、服务器方向。socket_exchange 仅表示测试数据收发成功，captured_client 和 captured_server 才是被动采集结果。
 
 ## 源码与许可
 

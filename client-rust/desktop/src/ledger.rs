@@ -97,8 +97,8 @@ struct Group {
     durations: std::collections::BTreeMap<Option<u32>, f64>,
 }
 impl Group {
-    fn qualifies(&self) -> bool {
-        self.active >= 60. && self.run.kills > 0
+    fn qualifies(&self, min: u32) -> bool {
+        self.active >= f64::from(min) && self.run.kills > 0
     }
     fn credit(&mut self, map: Option<u32>, dt: f64) {
         self.active += dt;
@@ -128,7 +128,7 @@ impl Ledger {
             self.paused_at = Some(t);
         }
     }
-    fn finish(&mut self, parts: &[Segment], runs: &mut Vec<Segment>) {
+    fn finish(&mut self, parts: &[Segment], runs: &mut Vec<Segment>, min: u32) {
         // An unqualified excursion belongs to the preceding record. At
         // the beginning of a chain it stays with the first qualifying map.
         let mut groups: Vec<Group> = Vec::new();
@@ -138,14 +138,14 @@ impl Ledger {
             if groups.len() > 1
                 && groups
                     .last()
-                    .is_some_and(|g| g.current != seg.map && !g.qualifies())
+                    .is_some_and(|g| g.current != seg.map && !g.qualifies(min))
             {
                 let short = groups.pop().unwrap();
                 groups.last_mut().unwrap().merge(short);
             }
             if groups
                 .last()
-                .is_none_or(|g| g.current != seg.map && g.run.map != seg.map && g.qualifies())
+                .is_none_or(|g| g.current != seg.map && g.run.map != seg.map && g.qualifies(min))
             {
                 groups.push(Group {
                     run: Segment {
@@ -167,7 +167,7 @@ impl Ledger {
             g.run.active += seg.duration();
             g.credit(seg.map, seg.duration());
         }
-        if groups.len() > 1 && !groups.last().unwrap().qualifies() {
+        if groups.len() > 1 && !groups.last().unwrap().qualifies(min) {
             let short = groups.pop().unwrap();
             groups.last_mut().unwrap().merge(short);
         }
@@ -199,6 +199,48 @@ impl Segment {
     }
 }
 impl Stats {
+    pub fn phase(&self, actor: Option<u32>) -> Option<bool> {
+        let l = self.ledgers.get(&actor?)?;
+        (!l.parts.is_empty()).then_some(l.active.is_some())
+    }
+    pub fn current_run(&self, t: f64) -> Option<Segment> {
+        let l = self
+            .ledgers
+            .values()
+            .filter(|l| !l.parts.is_empty())
+            .max_by(|a, b| a.last.total_cmp(&b.last))?;
+        let mut run = Segment {
+            level: self.level,
+            job: self.job,
+            ..Default::default()
+        };
+        for &i in &l.parts {
+            let seg = &self.segments[i];
+            run.absorb(seg);
+            run.active += if l.active == Some(i) {
+                (t.min(l.last + f64::from(self.rules.idle_seconds)) - seg.start).max(0.)
+            } else {
+                seg.duration()
+            };
+        }
+        Some(run)
+    }
+    pub fn tick(&mut self, t: f64) {
+        for l in self.ledgers.values_mut() {
+            if t - l.last > f64::from(self.rules.idle_seconds) {
+                l.pause(&mut self.segments, l.last + 10.)
+            }
+            if l.paused_at
+                .is_some_and(|at| t - at > f64::from(self.rules.end_after_seconds))
+            {
+                l.finish(
+                    &self.segments,
+                    &mut self.runs,
+                    self.rules.min_record_seconds,
+                )
+            }
+        }
+    }
     pub fn reading(&mut self, actor: Option<u32>, t: f64, level: u8, value: u64, new: bool) {
         let Some(actor) = actor else { return };
         let Some(l) = self.ledgers.get_mut(&actor) else {
@@ -287,7 +329,7 @@ impl Stats {
             if b > a {
                 changes.push(Event::Money(b - a))
             }
-            if a > b {
+            if a > b && self.rules.count_mesos_spent {
                 changes.push(Event::Spent(a - b))
             }
         }
@@ -314,7 +356,11 @@ impl Stats {
                 .any(|i| (self.segments[*i].start - start).abs() <= 5.)
             {
                 l.pause(&mut self.segments, end);
-                l.finish(&self.segments, &mut self.runs)
+                l.finish(
+                    &self.segments,
+                    &mut self.runs,
+                    self.rules.min_record_seconds,
+                )
             }
         }
     }
@@ -326,7 +372,11 @@ impl Stats {
             match action {
                 "end" => {
                     l.pause(&mut self.segments, t);
-                    l.finish(&self.segments, &mut self.runs)
+                    l.finish(
+                        &self.segments,
+                        &mut self.runs,
+                        self.rules.min_record_seconds,
+                    )
                 }
                 "toggle" | "pause" if l.active.is_some() => {
                     l.pause(&mut self.segments, t);
@@ -357,12 +407,22 @@ impl Stats {
 
     pub fn account(&mut self, actor: Option<u32>, t: f64, event: Event) {
         let Some(actor) = actor else { return };
+        if !self.rules.enabled || matches!(event, Event::Spent(_)) && !self.rules.count_mesos_spent
+        {
+            return;
+        }
         let l = self.ledgers.entry(actor).or_default();
-        if t - l.last > 90. {
+        if t - l.last > f64::from(self.rules.idle_seconds) {
             l.pause(&mut self.segments, l.last + 10.);
         }
-        if l.paused_at.is_some_and(|at| t - at > 600.) {
-            l.finish(&self.segments, &mut self.runs)
+        if l.paused_at
+            .is_some_and(|at| t - at > f64::from(self.rules.end_after_seconds))
+        {
+            l.finish(
+                &self.segments,
+                &mut self.runs,
+                self.rules.min_record_seconds,
+            )
         }
         if let Event::Map(map, new_session) = event {
             if l.map != Some(map) {
@@ -389,17 +449,23 @@ impl Stats {
         if matches!(event,Event::Action(_,m) if m.hp_lost>0) {
             return;
         }
-        l.gains.retain(|at| t - at <= 60.);
+        l.gains
+            .retain(|at| t - at <= f64::from(self.rules.start_window));
         if matches!(event, Event::Gain(_)) {
             l.gains.push_back(t)
         }
         if !l.gains.is_empty() || matches!(event, Event::Kill(_) | Event::Action(..)) {
-            while l.staged.front().is_some_and(|v| t - v.0 > 60.) || l.staged.len() >= 4096 {
+            while l
+                .staged
+                .front()
+                .is_some_and(|v| t - v.0 > f64::from(self.rules.start_window))
+                || l.staged.len() >= 4096
+            {
                 l.staged.pop_front();
             }
             l.staged.push_back((t, event))
         }
-        if l.gains.len() >= 3 {
+        if l.gains.len() >= self.rules.start_events {
             let start = l.gains[0];
             let n = self.segments.len();
             self.segments.push(Segment {
@@ -566,4 +632,21 @@ fn reconnect_accounts_once_and_never_across_maps() {
     s.account(a, 3701., Event::Map(2, true));
     s.inventory_anchor(a, 3701., Some((1, 2)), Some(88), Some(&b), true);
     assert_eq!((s.mesos, s.mesos_spent), (2, 4))
+}
+
+#[test]
+fn custom_start_idle_and_spend() {
+    let mut s = Stats::default();
+    let rules = std::sync::Arc::make_mut(&mut s.rules);
+    rules.start_events = 2;
+    rules.idle_seconds = 20;
+    rules.start_window = 5;
+    rules.count_mesos_spent = false;
+    for t in [0., 7., 8.] {
+        s.account(Some(7), t, Event::Gain(1))
+    }
+    s.account(Some(7), 9., Event::Spent(55));
+    s.account(Some(7), 29., Event::Gain(1));
+    assert_eq!((s.exp, s.mesos_spent), (2, 0));
+    assert_eq!(s.segments[0].last, 18.);
 }

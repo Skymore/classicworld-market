@@ -55,9 +55,15 @@ unsafe fn overlay(h: HWND, id: usize) {
     }
 }
 unsafe fn show_summary(text: &str) {
+    let custom = text.lines().any(|x| x.starts_with("· "));
     let lines = text
         .lines()
         .filter(|s| {
+            if custom {
+                return s.starts_with("· ")
+                    || s.starts_with("低血量")
+                    || s.starts_with("宠物饱食度");
+            }
             [
                 "经验",
                 "等级",
@@ -75,7 +81,7 @@ unsafe fn show_summary(text: &str) {
             .iter()
             .any(|p| s.starts_with(*p))
         })
-        .take(7)
+        .take(10)
         .collect::<Vec<_>>();
     let visible = if lines.is_empty() {
         text.lines().next().unwrap_or_default().to_string()
@@ -83,7 +89,8 @@ unsafe fn show_summary(text: &str) {
         lines.join("\r\n")
     };
     let value = wide(&format!(
-        "一根蕉   ·   统计       Ctrl + Alt + F8 隐藏\r\n{visible}"
+        "OneBanana   ·   统计       {} 隐藏\r\n{visible}",
+        crate::settings::current().hotkeys.overlay
     ));
     HUD.with(|v| {
         SetWindowTextW(v.get(), value.as_ptr());
@@ -143,7 +150,7 @@ fn work(
             let (stats, history) = if file.extension().is_some_and(|e| e == "json") {
                 crate::history::load(&file)?
             } else {
-                let mut stats = crate::business::Stats::default();
+                let mut stats = crate::business::Stats::configured();
                 crate::replay::run_with_progress(&file, &mut stats, send)?;
                 (stats, String::new())
             };
@@ -188,7 +195,257 @@ fn work(
         _ => Err("未知操作".into()),
     }
 }
+thread_local! {
+ static EDITING:Cell<bool>=const{Cell::new(false)};
+ static MONITORING:Cell<bool>=const{Cell::new(false)};
+}
+pub fn settings_warning() {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide("设置无效，已使用默认值。请在设置中检查并重新保存。").as_ptr(),
+            wide("OneBanana").as_ptr(),
+            MB_ICONWARNING,
+        );
+    }
+}
+unsafe fn apply_keys(h: HWND) {
+    let s = crate::settings::current();
+    for i in 11..=13 {
+        UnregisterHotKey(h, i);
+    }
+    for (index, (label, key)) in [
+        ("悬浮窗", &s.hotkeys.overlay),
+        ("暂停 / 继续", &s.hotkeys.pause),
+        ("结束本场", &s.hotkeys.end),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = index as i32 + 11;
+        set(h, id, &format!("{label}  {key}"));
+        if let Ok(Some((mods, vk))) = crate::settings::binding(key) {
+            if RegisterHotKey(h, id, mods | MOD_NOREPEAT, vk) == 0 {
+                set(h, STATUS, "部分热键被占用，请用下方按钮操作。")
+            }
+        }
+    }
+}
+unsafe fn apply_overlay(h: HWND) {
+    let s = crate::settings::current();
+    let o = &s.overlay;
+    let panel = HUD.with(Cell::get);
+    let style = WS_EX_NOACTIVATE
+        | WS_EX_TOPMOST
+        | WS_EX_LAYERED
+        | if o.stream {
+            WS_EX_APPWINDOW
+        } else {
+            WS_EX_TOOLWINDOW
+        }
+        | if o.mouse_through {
+            WS_EX_TRANSPARENT
+        } else {
+            0
+        };
+    SetWindowLongW(panel, GWL_EXSTYLE, style as i32);
+    let scale = |v: f64| MulDivLocal::scale((v * o.scale) as i32);
+    let (w, height) = match o.layout.as_str() {
+        "rail" => (310., 365.),
+        "compact" => (840., 180.),
+        "big" => (745., 300.),
+        "detailed" => (705., 345.),
+        "standard" => (625., 265.),
+        _ => (590., 225.),
+    };
+    let mut x = o.x.unwrap_or(18);
+    let mut y = o.y.unwrap_or(36);
+    let sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    if x < sx || x > sx + GetSystemMetrics(SM_CXVIRTUALSCREEN) - 75 {
+        x = 18
+    }
+    if y < sy || y > sy + GetSystemMetrics(SM_CYVIRTUALSCREEN) - 45 {
+        y = 36
+    }
+    SetWindowPos(
+        panel,
+        HWND_TOPMOST,
+        x,
+        y,
+        scale(w),
+        scale(height),
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    SetLayeredWindowAttributes(panel, 0, (o.opacity * 255.).round() as u8, LWA_ALPHA);
+    let hide = o.hide_in_capture && !o.stream;
+    if SetWindowDisplayAffinity(
+        panel,
+        if hide {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        },
+    ) == 0
+        && hide
+    {
+        ShowWindow(panel, SW_HIDE);
+        set(h, STATUS, "系统不支持录屏隐藏，已隐藏悬浮窗。");
+        return;
+    }
+    ShowWindow(
+        panel,
+        if o.enabled {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_HIDE
+        },
+    );
+}
+unsafe fn settings_action(h: HWND, id: usize) -> Result<()> {
+    use crate::settings::Settings;
+    let edit = GetDlgItem(h, OUTPUT);
+    if id == 21 {
+        let Some(path) = choose(h, "旧版刷图设置\0*.json\0") else {
+            return Ok(());
+        };
+        let s = Settings::read(&path)?;
+        set(h, OUTPUT, &s.text()?);
+        set(h, STATUS, "已预览，保存后才应用到测试版。");
+        return Ok(());
+    }
+    if id == 22 {
+        let len = GetWindowTextLengthW(edit);
+        if len <= 0 || len > 262144 {
+            return Err("设置长度不合法".into());
+        }
+        let mut data = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(edit, data.as_mut_ptr(), len + 1);
+        let s = Settings::parse(&String::from_utf16(&data[..n as usize])?)?;
+        if s.record_frames
+            && MessageBoxW(
+                h,
+                wide("允许本机保存游戏报文录像？可能包含角色和聊天内容。仅本机保存，不会上传。")
+                    .as_ptr(),
+                wide("OneBanana").as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDYES
+        {
+            return Ok(());
+        }
+        s.save()?;
+    }
+    let editing = id == 20;
+    EDITING.with(|v| v.set(editing));
+    SendMessageW(
+        edit,
+        windows_sys::Win32::UI::Controls::EM_SETREADONLY,
+        usize::from(!editing),
+        0,
+    );
+    for (i, caption) in [
+        (20, "设置与估价"),
+        (21, "导入旧设置"),
+        (22, "保存设置"),
+        (23, "取消"),
+    ] {
+        ShowWindow(
+            GetDlgItem(h, i),
+            if (i == 20) != editing {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        set(h, i, caption);
+    }
+    for id in (1..=14).chain(16..=19) {
+        EnableWindow(GetDlgItem(h, id), i32::from(!editing));
+    }
+    if editing {
+        set(h, TITLE, "设置与估价");
+        set(h, STATUS, "修改 JSON 或导入旧版 grind 下的 settings.json");
+        set(h, OUTPUT, &crate::settings::current().text()?);
+        SetFocus(edit);
+    } else {
+        set(h, TITLE, "采集工作台");
+        set(
+            h,
+            STATUS,
+            if id == 22 {
+                "已保存到测试版"
+            } else {
+                "已取消"
+            },
+        );
+        set(h, OUTPUT, "选择左侧功能开始。采集、上传与跑店需单独启动。");
+        if id == 22 {
+            apply_keys(h);
+            apply_overlay(h)
+        }
+    }
+    Ok(())
+}
+// Only the updated child can retire itself. Disable the idle watchdog
+// before dispatching a command (including dialogs), during edits and jobs.
+use std::sync::atomic::AtomicU64;
+static TICK: AtomicU64 = AtomicU64::new(0);
+fn stale(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) >= 120
+}
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        + 1
+}
+fn guard_trial() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let last = TICK.load(Ordering::Acquire);
+        if stale(last, clock())
+            && TICK
+                .compare_exchange(last, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            std::process::exit(18)
+        }
+    });
+}
+#[test]
+fn watchdog_is_idle_only() {
+    assert!(!stale(0, 10000));
+    assert!(!stale(1, 120));
+    assert!(stale(1, 121));
+    assert!(!stale(200, 100))
+}
 unsafe fn action(h: HWND, id: usize) {
+    TICK.store(0, Ordering::Release);
+    if EDITING.with(Cell::get) {
+        if (21..=23).contains(&id) {
+            if let Err(e) = settings_action(h, id) {
+                MessageBoxW(
+                    h,
+                    wide(&e.to_string()).as_ptr(),
+                    wide("设置未保存").as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
+        }
+        return;
+    }
+    if id == 20 {
+        if JOB.with_borrow(|v| v.is_some()) {
+            set(h, STATUS, "请先结束当前任务。");
+            return;
+        }
+        if let Err(e) = settings_action(h, id) {
+            set(h, STATUS, &e.to_string())
+        }
+        return;
+    }
     if (11..=13).contains(&id) {
         overlay(h, id);
         return;
@@ -211,7 +468,21 @@ unsafe fn action(h: HWND, id: usize) {
         set(h, STATUS, "当前任务还在运行，请先停止或等待完成。");
         return;
     }
-    if id == 14 && MessageBoxW(h,wide("实验性跨房扫描会自动移动、穿过传送点并打开可见店铺，依次尝试 1 至 20 房，不购买。需管理员权限和新建游戏连接。请在 5 秒内切至游戏，在市场入口移动以提供位置。按 Ctrl+Alt+F11、按住 F12 或切出窗口停止。仅做过离线验证。现在启动吗？").as_ptr(),wide("确认自动移动与跑店").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return}
+    if matches!(id, 1 | 14 | 18)
+        && crate::settings::current().record_frames
+        && MessageBoxW(
+            h,
+            wide("本机录像已启用，将在测试版 frames 目录保存解码报文，可能含私人内容。确认开始？")
+                .as_ptr(),
+            wide("OneBanana").as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) != IDYES
+    {
+        return;
+    }
+    let rules = crate::settings::current();
+    if matches!(id,1|18)&&(rules.auto_buff||rules.auto_potion)&&MessageBoxW(h,wide("设置已启用自动补 Buff 或用药。此模式会按已确认键位向前台游戏发送按键，可能消耗物品。切出游戏或按住 F12 暂停，停止采集结束。仅经离线验证。确认启用并开始采集？").as_ptr(),wide("OneBanana").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
+    if id == 14 && MessageBoxW(h,wide("跨房扫描将按设置的轮数与进度自动移动、换线、进出 1 至 20 房并打开店铺，不购买。需管理员权限和新建游戏连接。请在 5 秒内切至游戏，在市场入口移动以提供位置。按 Ctrl+Alt+F11、按住 F12 或切出窗口停止。仅做过离线验证。现在启动吗？").as_ptr(),wide("确认自动移动与跑店").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return}
     if matches!(id, 9 | 10) {
         let change = if id == 10 {
             "扫描完毕后尝试切换到下一频道并再扫一轮。"
@@ -319,8 +590,11 @@ unsafe fn action(h: HWND, id: usize) {
     });
     std::thread::spawn(move || {
         let result = work(id, path, member, bridge, control, |text| {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) && text != crate::update::SUPERVISING {
                 return false;
+            }
+            if text == crate::update::SUPERVISING {
+                return tx.send((false, text)).is_ok();
             }
             let _ = tx.try_send((false, text));
             true
@@ -352,9 +626,27 @@ unsafe fn refresh(h: HWND) {
     });
     if let Some((done, msg)) = msg {
         set(h, STATUS, if done { "已结束" } else { "运行中" });
+        if !done && msg == crate::update::SUPERVISING {
+            MONITORING.with(|v| v.set(true));
+            for id in 11..=13 {
+                UnregisterHotKey(h, id);
+            }
+            ShowWindow(h, SW_HIDE);
+            HUD.with(|v| {
+                ShowWindow(v.get(), SW_HIDE);
+            });
+            return;
+        }
         if done && msg == crate::update::SWITCHED {
             DestroyWindow(h);
             return;
+        }
+        if done && MONITORING.with(|v| v.replace(false)) {
+            KillTimer(h, 3);
+            let _ = crate::settings::init();
+            ShowWindow(h, SW_RESTORE);
+            apply_keys(h);
+            apply_overlay(h);
         }
         set(h, OUTPUT, &msg);
         show_summary(&msg);
@@ -376,11 +668,9 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_TIMER if w == 4 => {
             KillTimer(h, 4);
-            for (id, key) in [(11, VK_F8), (12, VK_F9), (13, VK_F10)] {
-                if RegisterHotKey(h, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key.into()) == 0 {
-                    set(h, STATUS, "部分热键被占用，请用下方按钮操作。")
-                }
-            }
+            EnableWindow(h, 1);
+            apply_keys(h);
+            apply_overlay(h);
             0
         }
         WM_TIMER if w == 5 => {
@@ -395,15 +685,23 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_TIMER if w == 2 => {
-            if IsWindowEnabled(h) != 0 && JOB.with_borrow(|x| x.is_none()) {
+            if !EDITING.with(Cell::get)
+                && IsWindowEnabled(h) != 0
+                && JOB.with_borrow(|x| x.is_none())
+            {
                 action(h, 6)
             }
             0
         }
         WM_TIMER => {
             refresh(h);
+            let idle = IsWindowEnabled(h) != 0
+                && !EDITING.with(Cell::get)
+                && JOB.with_borrow(|j| j.is_none());
+            TICK.store(if idle { clock() } else { 0 }, Ordering::Release);
             0
         }
+        WM_CLOSE if MONITORING.with(Cell::get) => 0,
         WM_CLOSE if JOB.with_borrow(|v| v.is_some()) => {
             action(h, 7);
             set(h, STATUS, "正在停止并保存，请稍候…");
@@ -411,6 +709,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_DESTROY => {
+            TICK.store(0, Ordering::Release);
             UnregisterHotKey(h, 15);
             for id in 11..=13 {
                 UnregisterHotKey(h, id);
@@ -428,6 +727,14 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             });
             PostQuitMessage(0);
             0
+        }
+        WM_CTLCOLORSTATIC
+            if HUD.with(Cell::get) == l as HWND
+                && crate::settings::current().overlay.theme == "dark" =>
+        {
+            SetTextColor(w as HDC, 0xffffff);
+            SetBkColor(w as HDC, 0);
+            GetStockObject(BLACK_BRUSH) as isize
         }
         WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
@@ -452,7 +759,7 @@ pub fn run(test: bool) -> Result<()> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let scale = |px: i32| MulDivLocal::scale(px);
         let instance = GetModuleHandleW(null());
-        let cls = wide("ClassicWorldRustPreview");
+        let cls = wide("OneBananaPreview");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(handler),
             hInstance: instance,
@@ -467,7 +774,7 @@ pub fn run(test: bool) -> Result<()> {
         let win = CreateWindowExW(
             0,
             cls.as_ptr(),
-            wide("一根蕉 · ClassicWorld Market    /    Rust 测试版 0.8.36").as_ptr(),
+            wide("OneBanana    /    Rust 测试版 0.8.37").as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -523,11 +830,11 @@ pub fn run(test: bool) -> Result<()> {
                 SendMessageW(child, WM_SETFONT, f as usize, 1);
                 Ok(())
             };
-        add("STATIC", 100, "一根蕉", 0, [26, 22, 165, 44], logo)?;
+        add("STATIC", 100, "OneBanana", 0, [26, 22, 165, 44], logo)?;
         add(
             "STATIC",
             104,
-            "RUST   /   0.8.36",
+            "RUST   /   0.8.37",
             0,
             [28, 67, 165, 32],
             body,
@@ -582,6 +889,17 @@ pub fn run(test: bool) -> Result<()> {
             [608, 72, 118, 35],
             body,
         )?;
+        for (id, name, x) in [
+            (20, "设置与估价", 214),
+            (21, "导入旧设置", 214),
+            (22, "保存设置", 356),
+            (23, "取消", 498),
+        ] {
+            add("BUTTON", id, name, WS_TABSTOP, [x, 455, 132, 36], body)?;
+            if id != 20 {
+                ShowWindow(GetDlgItem(win, id), SW_HIDE);
+            }
+        }
         add("STATIC", TITLE, "采集工作台", 0, [214, 29, 225, 46], title)?;
         add(
             "STATIC",
@@ -591,7 +909,7 @@ pub fn run(test: bool) -> Result<()> {
             [215, 79, 385, 30],
             body,
         )?;
-        add("EDIT",OUTPUT,"实时采集需要管理员权限。打开采集后，等待下一次游戏连接。\r\n\r\n支持 JSONL、gzip 录像和本版 JSON 摘要。采集结束后保存摘要。\r\n\r\n画面识别只读前台游戏，稳定店铺加入本地队列。导入 PNG 仅预览。\r\n\r\n两类上传均需确认。跑店功能默认关闭，单独启动。Ctrl + Alt + F11 停止跑店。下方热键需同时按 Ctrl + Alt。",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,[214,125,638,360],body)?;
+        add("EDIT",OUTPUT,"实时采集需要管理员权限。打开采集后，等待下一次游戏连接。\r\n\r\n支持 JSONL、gzip 录像和本版 JSON 摘要。采集结束后保存摘要。\r\n\r\n画面识别只读前台游戏，稳定店铺加入本地队列。导入 PNG 仅预览。\r\n\r\n两类上传均需确认。跑店功能默认关闭，单独启动。Ctrl + Alt + F11 停止跑店。设置中可调整估价、提醒与热键。",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,[214,119,638,325],body)?;
         for (id, label) in [
             (11, "悬浮窗   F8"),
             (12, "暂停 / 继续   F9"),
@@ -615,13 +933,13 @@ pub fn run(test: bool) -> Result<()> {
         let panel = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             wide("STATIC").as_ptr(),
-            wide("一根蕉   ·   等待统计").as_ptr(),
+            wide("OneBanana   ·   等待统计").as_ptr(),
             WS_POPUP | WS_BORDER | 0x80,
             scale(18),
             scale(36),
             scale(590),
             scale(195),
-            null_mut(),
+            win,
             null_mut(),
             instance,
             null(),
@@ -633,21 +951,25 @@ pub fn run(test: bool) -> Result<()> {
         SendMessageW(panel, WM_SETFONT, body as usize, 1);
         HUD.with(|v| v.set(panel));
         if std::env::args_os().nth(1).is_some_and(|a| a == "--trial") {
+            guard_trial();
+            EnableWindow(win, 0);
             SetTimer(win, 5, 300, None);
             SetTimer(win, 4, 3500, None);
         } else if !test {
-            for (id, key) in [(11, VK_F8), (12, VK_F9), (13, VK_F10)] {
-                if RegisterHotKey(win, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key.into()) == 0 {
-                    set(win, STATUS, "部分热键被占用，请用下方按钮操作。")
-                }
-            }
+            apply_keys(win);
+            apply_overlay(win);
         }
         SetTimer(win, 1, 150, None);
         SetTimer(win, 2, 3600000, None);
         if test {
+            settings_action(win, 20)?;
+            if GetWindowTextLengthW(GetDlgItem(win, OUTPUT)) < 100 {
+                return Err("settings UI missing".into());
+            }
+            settings_action(win, 23)?;
             show_summary("经验 42");
             if GetWindowTextLengthW(panel) < 10
-                || GetWindowTextLengthW(GetDlgItem(win, OUTPUT)) < 40
+                || GetWindowTextLengthW(GetDlgItem(win, OUTPUT)) < 12
             {
                 return Err("missing UI text".into());
             }
@@ -656,7 +978,12 @@ pub fn run(test: bool) -> Result<()> {
             ShowWindow(win, SW_SHOW);
         }
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        loop {
+            match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                0 => break,
+                -1 => return Err(io::Error::last_os_error().into()),
+                _ => {}
+            }
             if IsDialogMessageW(win, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

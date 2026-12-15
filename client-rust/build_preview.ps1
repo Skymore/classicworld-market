@@ -33,13 +33,13 @@ try {
         if ($LASTEXITCODE) { throw 'Rust build failed' }
     }
     if (!$version -or $packages.Count -lt 1) { throw 'Missing version or dependency list' }
-    $root = "ClassicWorldRust-$version"
+    $root = "OneBanana-$version"
     $dir = Join-Path $OutputDir $root
-    $zip = Join-Path $OutputDir "ClassicWorldRust-windows-x64-$version.zip"
+    $zip = Join-Path $OutputDir "OneBanana-windows-x64-$version.zip"
     if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$OutputDir/SHA256SUMS-$version.txt")) { throw 'Output exists' }
     $null = New-Item -ItemType Directory -Path $dir
-    Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/ClassicWorldProbe.exe"
-    Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/ClassicWorldRust.exe"
+    Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/OneBananaProbe.exe"
+    Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/OneBanana.exe"
     Copy-Item -LiteralPath 'desktop/README.md','../COPYING.MapleLib','../THIRD_PARTY_NOTICES.md' -Destination $dir
     # Keep the existing updater allowlist while including scanner attribution.
     Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value "`n## Scanner source notices`n" -Encoding utf8NoBOM
@@ -47,7 +47,7 @@ try {
     Copy-Item -LiteralPath '../msnet_reference/LICENSE' -Destination "$dir/COPYING.msnet"
     Set-Content -LiteralPath "$dir/version.txt" -Value $version -Encoding utf8NoBOM
     $notices = [Text.StringBuilder]::new()
-    $null = $notices.AppendLine("ClassicWorld Market $version | https://gitlab.com/realruitao/classicworld-market/-/tree/$head")
+    $null = $notices.AppendLine("OneBanana $version | https://gitlab.com/realruitao/classicworld-market/-/tree/$head")
     foreach ($key in ($packages.Keys | Sort-Object)) {
         $pkg = $packages[$key]
         $files = @(Get-ChildItem -LiteralPath (Split-Path $pkg.manifest_path) -File |
@@ -59,9 +59,9 @@ try {
         }
     }
     [IO.File]::WriteAllText("$dir/COPYING.Rust",$notices.ToString())
-    $ver = & "$dir/ClassicWorldRust.exe" --version | Out-String
+    $ver = & "$dir/OneBanana.exe" --version | Out-String
     if ($LASTEXITCODE -or "v$($ver.Trim())" -ne $version) { throw 'Executable version mismatch' }
-    & "$dir/ClassicWorldRust.exe" --self-test | Out-Host
+    & "$dir/OneBanana.exe" --self-test | Out-Host
     if ($LASTEXITCODE) { throw 'UI smoke test failed' }
     if (Read-GitValue status --porcelain) { throw 'Dirty build' }
     $archive = [IO.Compression.ZipFile]::Open($zip,'Create')

@@ -57,7 +57,19 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
     if z.len() > 32 {
         return Err("文件数超限".into());
     }
-    let expected = format!("ClassicWorldRust-{tag}/");
+    // Only accept one layout per archive. Normalize the previous package
+    // names on extraction; never trust a local executable based on its name.
+    let legacy = z
+        .by_name(&format!("ClassicWorldRust-{tag}/ClassicWorldRust.exe"))
+        .is_ok();
+    let expected = format!(
+        "{}-{tag}/",
+        if legacy {
+            "ClassicWorldRust"
+        } else {
+            "OneBanana"
+        }
+    );
     let mut names = std::collections::HashSet::new();
     let mut total = 0;
     fs::create_dir_all(dir)?;
@@ -75,10 +87,16 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
             .strip_prefix(&expected)
             .ok_or("版本包目录错误")?
             .to_string();
+        let name = match (legacy, name.as_str()) {
+            (true, "ClassicWorldRust.exe") => "OneBanana.exe".to_owned(),
+            (true, "ClassicWorldProbe.exe") => "OneBananaProbe.exe".to_owned(),
+            (true, "OneBanana.exe" | "OneBananaProbe.exe") => return Err("混合版本包".into()),
+            _ => name,
+        };
         if !matches!(
             name.as_str(),
-            "ClassicWorldRust.exe"
-                | "ClassicWorldProbe.exe"
+            "OneBanana.exe"
+                | "OneBananaProbe.exe"
                 | "README.md"
                 | "COPYING.Rust"
                 | "COPYING.MapleLib"
@@ -107,7 +125,7 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
         return Err("版本标识不一致".into());
     }
     let mut header = [0; 2];
-    File::open(stage.join("ClassicWorldRust.exe"))?.read_exact(&mut header)?;
+    File::open(stage.join("OneBanana.exe"))?.read_exact(&mut header)?;
     if header != *b"MZ" {
         return Err("可执行文件无效".into());
     }
@@ -122,6 +140,7 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
 struct Candidate {
     path: PathBuf,
     hash: String,
+    archive: String,
     version: String,
 }
 fn stage(
@@ -141,7 +160,15 @@ fn stage(
     {
         return Ok(None);
     }
-    let path = format!("/collector/{tag}/ClassicWorldRust-windows-x64-{tag}.zip");
+    let brand = if asset["url"]
+        == format!(
+            "https://download.ruit.me/collector/{tag}/ClassicWorldRust-windows-x64-{tag}.zip"
+        ) {
+        "ClassicWorldRust"
+    } else {
+        "OneBanana"
+    };
+    let path = format!("/collector/{tag}/{brand}-windows-x64-{tag}.zip");
     if asset["url"] != format!("https://download.ruit.me{path}")
         || !asset["size"]
             .as_u64()
@@ -149,13 +176,20 @@ fn stage(
     {
         return Err("更新来源或大小无效".into());
     }
+    let archive = asset["sha256"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("更新摘要无效")?;
+    if dir.join(format!("blocked-{archive}")).try_exists()? {
+        return Err("已跳过异常版本，等待新包".into());
+    }
     let data = get(&path)?;
     verify(&data, asset)?;
     // Take the executable digest from the checked archive, never the local
     // version marker. A stale or altered local copy can't authorize a launch.
     let mut zip = zip::ZipArchive::new(Cursor::new(&data))?;
     let mut exe = vec![];
-    zip.by_name(&format!("ClassicWorldRust-{tag}/ClassicWorldRust.exe"))?
+    zip.by_name(&format!("{brand}-{tag}/{brand}.exe"))?
         .take(LIMIT as u64 + 1)
         .read_to_end(&mut exe)?;
     if exe.len() > LIMIT || !exe.starts_with(b"MZ") {
@@ -169,8 +203,15 @@ fn stage(
     let candidate = Candidate {
         path,
         hash: digest(&exe),
+        archive: archive.to_owned(),
         version: tag.to_string(),
     };
+    if dir
+        .join(format!("failed-{}", candidate.hash))
+        .try_exists()?
+    {
+        return Err("此包曾异常退出，已保留当前版本，等待新包".into());
+    }
     candidate.lock()?;
     Ok(Some(candidate))
 }
@@ -178,7 +219,7 @@ impl Candidate {
     fn lock(&self) -> Result<File> {
         use std::os::windows::fs::MetadataExt;
         use std::os::windows::fs::OpenOptionsExt;
-        let path = self.path.join("ClassicWorldRust.exe");
+        let path = self.path.join("OneBanana.exe");
         if fs::symlink_metadata(&self.path)?.file_attributes() & 0x400 != 0
             || fs::symlink_metadata(&path)?.file_attributes() & 0x400 != 0
         {
@@ -195,7 +236,11 @@ impl Candidate {
         }
         Ok(file)
     }
-    fn handoff(&self, testing: bool, mut proceed: impl FnMut() -> bool) -> Result<()> {
+    fn handoff(
+        &self,
+        testing: bool,
+        mut proceed: impl FnMut() -> bool,
+    ) -> Result<Option<std::process::Child>> {
         use std::{
             io::BufRead,
             process::{Command, Stdio},
@@ -204,7 +249,7 @@ impl Candidate {
             time::Duration,
         };
         let _guard = self.lock()?;
-        let mut child = Command::new(self.path.join("ClassicWorldRust.exe"))
+        let mut child = Command::new(self.path.join("OneBanana.exe"))
             .arg(if testing { "--trial-test" } else { "--trial" })
             .current_dir(&self.path)
             .stdin(Stdio::null())
@@ -253,7 +298,8 @@ impl Candidate {
             let _ = child.kill();
             let _ = child.wait();
         }
-        result
+        result?;
+        Ok((!testing).then_some(child))
     }
 }
 fn fetch(dir: &Path) -> Result<(String, Option<Candidate>)> {
@@ -279,6 +325,32 @@ pub fn check(dir: &Path) -> Result<String> {
         None => format!("官网正式版 {tag}，没有更高的兼容 Rust 版本"),
     })
 }
+pub const SUPERVISING: &str = "新版运行中，旧版本待命";
+fn quarantine(dir: &Path, c: &Candidate) -> Result<()> {
+    for marker in [
+        dir.join(format!("failed-{}", c.hash)),
+        dir.join(format!("blocked-{}", c.archive)),
+    ] {
+        match File::create_new(marker) {
+            Ok(f) => f.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+fn supervise(dir: &Path, c: &Candidate, child: &mut std::process::Child) -> Result<()> {
+    if child.wait()?.success() {
+        return Ok(());
+    }
+    quarantine(dir, c)?;
+    Err(format!(
+        "{} 异常退出，已回退到 OneBanana v{}。未自动恢复采集或跑店",
+        c.version,
+        env!("CARGO_PKG_VERSION")
+    )
+    .into())
+}
 pub const SWITCHED: &str = "已切换至通过启动检查的新版本";
 pub fn upgrade(dir: &Path, mut progress: impl FnMut(String) -> bool) -> Result<String> {
     let (tag, next) = fetch(dir)?;
@@ -288,7 +360,24 @@ pub fn upgrade(dir: &Path, mut progress: impl FnMut(String) -> bool) -> Result<S
     if !progress(format!("正在验证 {tag} 启动状态，旧版保留")) {
         return Err("取消更新".into());
     }
-    candidate.handoff(false, || progress("正在确认新版窗口".into()))?;
+    let mut cancelled = false;
+    let mut child = match candidate.handoff(false, || {
+        cancelled = !progress("正在确认新版窗口".into());
+        !cancelled
+    }) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Err("更新进程不存在".into()),
+        Err(e) => {
+            if !cancelled {
+                quarantine(dir, &candidate)?;
+            }
+            return Err(e);
+        }
+    };
+    // Keep the old UI alive but inactive until the new process closes.
+    // Only the specific child handle is monitored; no PID-based restarts.
+    progress(SUPERVISING.into());
+    supervise(dir, &candidate, &mut child)?;
     Ok(SWITCHED.into())
 }
 #[cfg(test)]
@@ -298,7 +387,7 @@ mod tests {
     use std::io::Write;
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.37","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.38","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -306,14 +395,41 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn isolated_staging() -> Result<()> {
+    fn previous_layout_normalizes_names() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "old-layout-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
-            ("version.txt", "v0.8.37"),
+            ("ClassicWorldProbe.exe", "MZprobe"),
+            ("version.txt", "v0.8.38"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.37/{name}"),
+                format!("ClassicWorldRust-v0.8.38/{name}"),
+                zip::write::FileOptions::default(),
+            )?;
+            z.write_all(b.as_bytes())?;
+        }
+        let data = z.finish()?.into_inner();
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.38","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.38/ClassicWorldRust-windows-x64-v0.8.38.zip","size":data.len(),"sha256":digest(&data)}});
+        let c = stage(&dir, &info, |_| Ok(data))?.unwrap();
+        assert_eq!(fs::read(c.path.join("OneBananaProbe.exe"))?, b"MZprobe");
+        for name in ["OneBananaProbe.exe", "OneBanana.exe", "version.txt"] {
+            fs::remove_file(c.path.join(name))?
+        }
+        fs::remove_dir(c.path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn isolated_staging() -> Result<()> {
+        let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
+        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.38")] {
+            z.start_file(
+                format!("OneBanana-v0.8.38/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -322,24 +438,28 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.37","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.37/ClassicWorldRust-windows-x64-v0.8.37.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.38","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.38/OneBanana-windows-x64-v0.8.38.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("ClassicWorldRust-v0.8.37/{name}"),
+                format!("OneBanana-v0.8.38/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.37")?;
+            unsafe_package.write_all(b"v0.8.38")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.37", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.38", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();
+        quarantine(&root, &candidate)?;
+        assert!(stage(&root, &info, |_| panic!("failed archive fetched again")).is_err());
+        fs::remove_file(root.join(format!("blocked-{}", candidate.archive)))?;
+        fs::remove_file(root.join(format!("failed-{}", candidate.hash)))?;
 
-        assert_eq!(fs::read(path.join("ClassicWorldRust.exe"))?, b"MZtest");
-        fs::write(path.join("ClassicWorldRust.exe"), b"MZtampered")?;
+        assert_eq!(fs::read(path.join("OneBanana.exe"))?, b"MZtest");
+        fs::write(path.join("OneBanana.exe"), b"MZtampered")?;
         assert!(candidate.lock().is_err());
-        for file in ["ClassicWorldRust.exe", "version.txt"] {
+        for file in ["OneBanana.exe", "version.txt"] {
             fs::remove_file(path.join(file))?
         }
         fs::remove_dir(path)?;
@@ -359,11 +479,27 @@ fn verify_local_package() -> Result<()> {
     let zip = std::fs::read(source)?;
     let out = extract(&zip, concat!("v", env!("CARGO_PKG_VERSION")), &root)?;
     let mut candidate = Candidate {
-        hash: digest(&fs::read(out.join("ClassicWorldRust.exe"))?),
+        hash: digest(&fs::read(out.join("OneBanana.exe"))?),
+        archive: digest(&zip),
         path: out.clone(),
         version: concat!("v", env!("CARGO_PKG_VERSION")).into(),
     };
     candidate.handoff(true, || true)?;
+    // A delayed failure after READY must restore the old UI and prevent
+    // another automatic attempt with identical program bytes.
+    let launch = |mode: &str| {
+        std::process::Command::new(out.join("OneBanana.exe"))
+            .arg(mode)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    };
+    supervise(&root, &candidate, &mut launch("--self-test")?)?;
+    let marker = root.join(format!("failed-{}", candidate.hash));
+    assert!(!marker.exists());
+    assert!(supervise(&root, &candidate, &mut launch("--trial-failure-test")?).is_err());
+    assert!(marker.exists());
+    fs::remove_file(marker)?;
+    fs::remove_file(root.join(format!("blocked-{}", candidate.archive)))?;
     candidate.version = "v0.0.0".into();
     assert!(candidate.handoff(true, || true).is_err());
     let files = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
