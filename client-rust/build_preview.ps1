@@ -41,6 +41,9 @@ try {
     Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/ClassicWorldProbe.exe"
     Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/ClassicWorldRust.exe"
     Copy-Item -LiteralPath 'desktop/README.md','../COPYING.MapleLib','../THIRD_PARTY_NOTICES.md' -Destination $dir
+    # Keep the existing updater allowlist while including scanner attribution.
+    Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value "`n## Scanner source notices`n" -Encoding utf8NoBOM
+    Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value (Get-Content -LiteralPath '../scanner/THIRD_PARTY_NOTICES.md' -Raw) -Encoding utf8NoBOM
     Copy-Item -LiteralPath '../msnet_reference/LICENSE' -Destination "$dir/COPYING.msnet"
     Set-Content -LiteralPath "$dir/version.txt" -Value $version -Encoding utf8NoBOM
     $notices = [Text.StringBuilder]::new()

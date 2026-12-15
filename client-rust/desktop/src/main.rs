@@ -1,15 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod business;
+mod combat;
+mod evidence;
 mod history;
+mod identity;
 mod inventory;
 mod ledger;
 mod live;
+mod prices;
 mod profile;
 mod scanner;
+mod sweep;
 mod sync;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r24-2026-12-15";
+const REPLAY_VERSION: &str = "r25-2026-12-15";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -20,6 +25,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 mod replay;
+mod route;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod ui;
 fn home() -> Result<std::path::PathBuf> {
@@ -36,6 +42,11 @@ fn main() -> Result<()> {
     };
     let path = || args.get(1).map(Path::new).ok_or("需要文件路径");
     match command.to_str() {
+        Some("--trial") => ui::run(false)?,
+        Some("--trial-test") => {
+            ui::run(true)?;
+            println!("READY v{}", env!("CARGO_PKG_VERSION"));
+        }
         Some("--self-test") => {
             ui::run(true)?;
             println!("ClassicWorld Rust {} UI OK", env!("CARGO_PKG_VERSION"));
@@ -45,6 +56,21 @@ fn main() -> Result<()> {
         Some("--upload") => println!(
             "{}",
             sync::upload(&home()?.join("pending"), path()?, |_| true)?
+        ),
+        Some("--prices") => {
+            let mut s = business::Stats::default();
+            for file in args
+                .get(2..)
+                .filter(|a| !a.is_empty())
+                .ok_or("需指定录像")?
+            {
+                replay::run(Path::new(file), &mut s)?;
+            }
+            println!("{}", prices::Book::refresh(&s, path()?)?);
+        }
+        Some("--upload-extra") => println!(
+            "{}",
+            sync::upload(&home()?.join("statistics"), path()?, |_| true)?
         ),
         Some("--scan") => println!("{}", scanner::png(path()?)?),
         Some("--capture") => {
@@ -56,7 +82,7 @@ fn main() -> Result<()> {
                 .clamp(1, 86400);
             println!(
                 "{}",
-                live::capture(secs, &home()?.join("pending"), |_| true)?
+                live::capture(secs, &home()?.join("pending"), |_| true, None, None)?
             );
         }
         Some("--replay") => {
@@ -66,6 +92,15 @@ fn main() -> Result<()> {
                 replay::run(Path::new(p), &mut stats)?;
             }
             let mut data = serde_json::to_value(&stats)?;
+            let prices = prices::Book::load();
+            data["value"] = prices.summary(&stats).into();
+            let records = evidence::uploads(&stats, &prices);
+            data["eligible_runs"] = records.len().into();
+            data["bad_runs"] = records
+                .iter()
+                .filter(|r| r.clean(now()).is_err())
+                .count()
+                .into();
             data["replay_version"] = REPLAY_VERSION.into();
             println!("{}", data);
         }

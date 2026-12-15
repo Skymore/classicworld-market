@@ -41,7 +41,7 @@ pub fn png(path: &Path) -> Result<String> {
         None,
     )
 }
-fn vitals(x: Option<[u32; 2]>) -> String {
+pub fn vitals(x: Option<[u32; 2]>) -> String {
     x.map(|[a, b]| format!("{a}/{b}"))
         .unwrap_or_else(|| "—".into())
 }
@@ -100,7 +100,7 @@ fn render(
     }
     Ok(text)
 }
-fn foreground() -> Result<HWND> {
+pub fn foreground() -> Result<HWND> {
     let mut pid = 0;
     // SAFETY: inspect only a handle returned by the OS. Never change focus.
     let h = unsafe {
@@ -113,7 +113,7 @@ fn foreground() -> Result<HWND> {
     }
     Ok(h)
 }
-fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
+pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
     // SAFETY: W/H derive from the verified client rectangle. Use a top-down
     // BGRA bitmap. Unselect before GetDIBits; release all GDI handles.
     unsafe {

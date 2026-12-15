@@ -1,6 +1,9 @@
 //! Persist only schema-clean observations. Network is opt-in and bound to the
 //! official host. A durable success marker prevents resends after a restart.
-use crate::{wide, Result};
+use crate::{
+    evidence::{Evidence, GRIND, ROSTER},
+    wide, Result,
+};
 use market_core::protocol::validate;
 use serde_json::Value;
 use std::{
@@ -49,9 +52,21 @@ pub fn request(
         return Err("拒绝非官方请求".into());
     }
     let mut header = String::from("Cache-Control: no-cache\r\n");
+    if token.is_none() && !body.is_empty() {
+        if host != "mxd.ruit.me" || path != "/api/v1/register" || body != b"{}" {
+            return Err("无效的注册请求".into());
+        }
+        header.push_str("Content-Type: application/json\r\n");
+    }
     if let Some(t) = token {
         if host != "mxd.ruit.me"
-            || path != "/api/v1/observations"
+            || !(matches!(path, MARKET | BATCH | GRIND | ROSTER) && !body.is_empty()
+                || body.is_empty()
+                    && path
+                        .strip_prefix("/api/v1/grind/prices?ids=")
+                        .is_some_and(|v| {
+                            !v.is_empty() && v.bytes().all(|x| x.is_ascii_digit() || x == b',')
+                        }))
             || !(30..=512).contains(&t.len())
             || !t.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -64,7 +79,7 @@ pub fn request(
     // SAFETY: synchronous WinHTTP; owned handles close in reverse order.
     // TLS validation is left enabled, and redirects are refused even for GET.
     unsafe {
-        let agent = wide("ClassicWorldRust/0.8.34");
+        let agent = wide("ClassicWorldRust/0.8.35");
         let s = handle(WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -76,7 +91,7 @@ pub fn request(
         let conn = handle(WinHttpConnect(s.0, wide(host).as_ptr(), 443, 0))?;
         let req = handle(WinHttpOpenRequest(
             conn.0,
-            wide(if token.is_some() { "POST" } else { "GET" }).as_ptr(),
+            wide(if !body.is_empty() { "POST" } else { "GET" }).as_ptr(),
             wide(path).as_ptr(),
             null(),
             null(),
@@ -139,7 +154,7 @@ pub fn request(
         Ok(data)
     }
 }
-fn read(path: &Path) -> Result<Value> {
+pub fn read(path: &Path) -> Result<Value> {
     let mut buf = Vec::new();
     File::open(path)?
         .take(4 * 1024 * 1024 + 1)
@@ -158,6 +173,13 @@ pub fn enqueue(dir: &Path, v: &Value, now: f64) -> Result<()> {
     if !screen && (id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err("观测编号无效".into());
     }
+    store(dir, id, &serde_json::to_vec(&clean)?)
+}
+pub fn enqueue_extra(dir: &Path, event: &Evidence, t: f64) -> Result<()> {
+    event.clean(t)?;
+    store(dir, &event.filename(), &serde_json::to_vec(event)?)
+}
+fn store(dir: &Path, id: &str, data: &[u8]) -> Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.json"));
     if path.exists() || path.with_extension("sent").exists() {
@@ -165,17 +187,89 @@ pub fn enqueue(dir: &Path, v: &Value, now: f64) -> Result<()> {
     }
     let tmp = path.with_extension(format!("{}.part", std::process::id()));
     let mut f = File::create_new(&tmp)?;
-    f.write_all(&serde_json::to_vec(&clean)?)?;
+    f.write_all(data)?;
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, path)?;
     Ok(())
 }
-fn drain(dir: &Path, now: f64, mut send: impl FnMut(&[u8]) -> Result<Value>) -> Result<usize> {
+const MARKET: &str = "/api/v1/observations";
+const BATCH: &str = "/api/v1/observations/batch";
+fn mark(path: &Path) -> Result<()> {
+    let marker = path.with_extension("sent");
+    fs::rename(path, &marker)?;
+    let _ = File::options().write(true).truncate(true).open(marker);
+    Ok(())
+}
+#[derive(Default)]
+struct MarketBatch {
+    pending: Vec<(std::path::PathBuf, Vec<u8>)>,
+    bytes: usize,
+    singles: bool,
+}
+impl MarketBatch {
+    fn flush(&mut self, send: &mut impl FnMut(&str, &[u8]) -> Result<Value>) -> Result<usize> {
+        let count = self.pending.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > 1 && !self.singles {
+            let mut body = br#"{"observations":["#.to_vec();
+            for (i, (_, record)) in self.pending.iter().enumerate() {
+                if i != 0 {
+                    body.push(b',')
+                }
+                body.extend_from_slice(record)
+            }
+            body.extend_from_slice(b"]}");
+            match send(BATCH, &body) {
+                Ok(ack) => {
+                    let results = ack["results"]
+                        .as_array()
+                        .filter(|r| ack["ok"] == true && r.len() == count)
+                        .ok_or("批量回执不完整，保留队列")?;
+                    let mut confirmed = 0;
+                    for ((p, _), v) in self.pending.iter().zip(results) {
+                        if matches!(v["status"].as_u64(), Some(200 | 201)) {
+                            mark(p)?;
+                            confirmed += 1
+                        }
+                    }
+                    if confirmed < count {
+                        return Err(
+                            format!("本批已确认 {confirmed} / {count} 条，其余记录保留").into()
+                        );
+                    }
+                }
+                Err(e) if matches!(e.to_string().as_str(), "HTTP 404" | "HTTP 405") => {
+                    self.singles = true
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if count == 1 || self.singles {
+            for (p, data) in &self.pending {
+                if send(MARKET, data)?["ok"] != true {
+                    return Err("服务器未确认，保留队列".into());
+                }
+                mark(p)?;
+            }
+        }
+        self.pending.clear();
+        self.bytes = 0;
+        Ok(count)
+    }
+}
+fn drain(
+    dir: &Path,
+    now: f64,
+    mut send: impl FnMut(&str, &[u8]) -> Result<Value>,
+) -> Result<usize> {
     if !dir.is_dir() {
         return Ok(0);
     }
     let mut total = 0;
+    let mut batch = MarketBatch::default();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let p = entry.path();
@@ -183,60 +277,188 @@ fn drain(dir: &Path, now: f64, mut send: impl FnMut(&[u8]) -> Result<Value>) -> 
             continue;
         }
         let Ok(v) = read(&p) else { continue };
-        if p.file_stem().and_then(|k| k.to_str()) != v["observation_id"].as_str() {
-            continue;
-        }
-        let Ok(upload) = validate(&v, now) else {
+        let stem = p.file_stem().and_then(|k| k.to_str()).unwrap_or_default();
+        let (route, data) = if dir.ends_with("statistics") {
+            let Ok(record) = serde_json::from_value::<Evidence>(v) else {
+                continue;
+            };
+            if stem != record.filename() {
+                continue;
+            }
+            let Ok(clean) = record.clean(now) else {
+                continue;
+            };
+            clean
+        } else {
+            if Some(stem) != v["observation_id"].as_str() {
+                continue;
+            }
+            let Ok(upload) = validate(&v, now) else {
+                continue;
+            };
+            let data = serde_json::to_vec(&upload.clean_json())?;
+            if data.len() > 256 * 1024 {
+                continue;
+            }
+            if batch.bytes + data.len() > 2 * 1024 * 1024 - 64 || batch.pending.len() >= 25 {
+                total += batch.flush(&mut send)?;
+            }
+            batch.bytes += data.len();
+            batch.pending.push((p, data));
+            if total + batch.pending.len() >= 100 {
+                break;
+            }
             continue;
         };
-        let ack = send(&serde_json::to_vec(&upload.clean_json())?)?;
+        let ack = send(route, &data)?;
         if ack["ok"] != true {
             return Err("服务器未确认，保留队列".into());
         }
-        let marker = p.with_extension("sent");
-        fs::rename(&p, &marker)?;
-        // After acknowledgment the filename alone suppresses repeat uploads.
-        let _ = File::options().write(true).truncate(true).open(marker);
+        mark(&p)?;
         total += 1;
         if total == 100 {
             break;
         }
     }
-    Ok(total)
+    Ok(total + batch.flush(&mut send)?)
 }
 pub fn upload(
     dir: &Path,
     member: &Path,
     mut progress: impl FnMut(String) -> bool,
 ) -> Result<String> {
-    let config = read(member)?;
-    if config["endpoint"] != "https://mxd.ruit.me" {
-        return Err("仅允许官网身份文件".into());
-    }
-    let t = config["token"].as_str().ok_or("未找到上传身份")?;
+    let t = crate::identity::load(member)?;
     let mut sent = 0;
-    let n = drain(dir, crate::now(), |body| {
-        if !progress(format!("已确认 {sent} 条，正在发送下一条")) {
+    let n = drain(dir, crate::now(), |route, body| {
+        if !progress(format!("正在上传，已发送 {sent} 次请求")) {
             return Err("上传已停止，未发送记录仍在队列中".into());
         }
         if sent > 0 {
-            std::thread::sleep(Duration::from_millis(550))
+            std::thread::sleep(Duration::from_millis(if route == GRIND {
+                2100
+            } else {
+                550
+            }))
+        }
+        if sent > 0 && !progress(format!("正在上传，已发送 {sent} 次请求")) {
+            return Err("已停止上传".into());
         }
         sent += 1;
         Ok(serde_json::from_slice(&request(
             "mxd.ruit.me",
-            "/api/v1/observations",
-            Some(t),
+            route,
+            Some(&t),
             body,
             1024 * 1024,
         )?)?)
     })?;
-    Ok(format!("官网确认了 {n} 条市场记录"))
+    Ok(format!("官网确认了 {n} 条记录"))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn extra_upload_retry_and_strict_schema() -> Result<()> {
+        use crate::evidence::ROSTER;
+        let root =
+            std::env::temp_dir().join(format!("cw-extra-{}-{}", std::process::id(), crate::now()));
+        fs::create_dir(&root)?;
+        let dir = root.join("statistics");
+        let room = json!({"kind":"Room","record":{"event_id":"a".repeat(32),"version":1,
+            "world":"ClassicWorld","parser":"cw_room_roster_v1","complete":true,
+            "location":{"channel":3,"room":5},"started_at":301,"observed_at":302,"character_ids":[1,2]}});
+        let run = json!({"kind":"Run","record":{"event_id":"b".repeat(32),"started_at":1,"ended_at":301,
+            "segments":[{"map_id":42,"level":31,"job":210,"active_seconds":300,"exp":500,
+                "kills":1,"kills_estimated":false,"mesos":50,"item_value":99,"consume_cost":8,
+                "drops":[],"mobs":[]}] }});
+        for body in [room, run] {
+            let event: Evidence = serde_json::from_value(body.clone())?;
+            enqueue_extra(&dir, &event, 303.)?;
+            let p = dir.join(format!("{}.json", event.filename()));
+            let mut foreign = body.clone();
+            foreign["record"]["private"] = json!("discard");
+            fs::write(&p, serde_json::to_vec(&foreign)?)?;
+            assert_eq!(drain(&dir, 303., |_, _| panic!())?, 0);
+            fs::write(&p, serde_json::to_vec(&body)?)?;
+            assert_eq!(drain(&dir, 3e6, |_, _| panic!())?, 0);
+            assert!(drain(&dir, 303., |_, _| Ok(json!({"ok":false}))).is_err());
+            assert!(p.exists());
+            assert_eq!(
+                drain(&dir, 303., |route, bytes| {
+                    assert_eq!(
+                        route,
+                        if body["kind"] == "Room" {
+                            ROSTER
+                        } else {
+                            GRIND
+                        }
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(bytes)?["event_id"],
+                        body["record"]["event_id"]
+                    );
+                    Ok(json!({"ok":true}))
+                })?,
+                1
+            );
+            enqueue_extra(&dir, &event, 303.)?;
+            assert_eq!(drain(&dir, 303., |_, _| panic!())?, 0);
+            assert_eq!(p.with_extension("sent").metadata()?.len(), 0);
+            fs::remove_file(p.with_extension("sent"))?;
+        }
+        fs::remove_dir(dir)?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+    #[test]
+    fn market_batch_acks_and_fallback() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("cw-batch-{}-{}", std::process::id(), crate::now()));
+        fs::create_dir(&dir)?;
+        for i in 0..27 {
+            let v = json!({"version":1,"world":"ClassicWorld","complete":true,"observation_id":format!("{i:064x}"),"observed_at":123,"title":"test","shop_id":9,"items":[],"secret":"forbidden"});
+            enqueue(&dir, &v, 123.)?
+        }
+        assert!(drain(&dir, 123., |_, _| Ok(json!({"ok":true,"results":[]}))).is_err());
+        assert!(drain(&dir, 123., |r, b| {
+            assert_eq!(r, BATCH);
+            assert!(!String::from_utf8_lossy(b).contains("forbidden"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(b)?["observations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                25
+            );
+            let mut res = vec![json!({"status":201}); 25];
+            res[1] = json!({"status":200});
+            res[2] = json!({"status":503});
+            Ok(json!({"ok":true,"results":res}))
+        })
+        .is_err());
+        let mut batch_calls = 0;
+        assert_eq!(
+            drain(&dir, 123., |r, _| {
+                if r == BATCH {
+                    batch_calls += 1;
+                    return Err("HTTP 404".into());
+                }
+                assert_eq!(r, MARKET);
+                Ok(json!({"ok":true}))
+            })?,
+            3
+        );
+        assert_eq!(batch_calls, 1);
+        assert_eq!(drain(&dir, 123., |_, _| panic!())?, 0);
+        for file in fs::read_dir(&dir)? {
+            let p = file?.path();
+            assert_eq!(p.extension().unwrap(), "sent");
+            fs::remove_file(p)?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
     #[test]
     fn clean_retry_ack_and_dedupe() -> Result<()> {
         let root =
@@ -244,21 +466,21 @@ mod tests {
         fs::create_dir(&root)?;
         let v = json!({"version":1,"world":"ClassicWorld","complete":true,"observation_id":"b".repeat(64),"observed_at":123,"title":"test","shop_id":9,"items":[],"secret":"forbidden"});
         enqueue(&root, &v, 123.)?;
-        assert!(drain(&root, 123., |_| Ok(json!({"ok":false}))).is_err());
+        assert!(drain(&root, 123., |_, _| Ok(json!({"ok":false}))).is_err());
         assert_eq!(
-            drain(&root, 123., |b| {
+            drain(&root, 123., |_, b| {
                 assert!(!String::from_utf8_lossy(b).contains("forbidden"));
                 Ok(json!({"ok":true}))
             })?,
             1
         );
         enqueue(&root, &v, 123.)?;
-        assert_eq!(drain(&root, 123., |_| panic!())?, 0);
+        assert_eq!(drain(&root, 123., |_, _| panic!())?, 0);
         fs::remove_file(root.join(format!("{}.sent", "b".repeat(64))))?;
         let screen = json!({"version":1,"source":"screen","world":"ClassicWorld","reader_version":"r1","complete":true,"observation_id":"scr-11111111-1234-00000000","observed_at":123,"title":"screen","shop_id":9,"items":[]});
         enqueue(&root, &screen, 123.)?;
         assert_eq!(
-            drain(&root, 123., |b| {
+            drain(&root, 123., |_, b| {
                 assert_eq!(serde_json::from_slice::<Value>(b)?["source"], "screen");
                 Ok(json!({"ok":true}))
             })?,

@@ -50,8 +50,16 @@ pub fn normalize(mut code: u16, t: f64, mut marked: usize, client: bool) -> u16 
         .unwrap_or(0xf000 | code)
 }
 
-#[derive(Default, Serialize, serde::Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, serde::Deserialize, Debug)]
+#[serde(default)]
 pub struct Stats {
+    pub exp_bridged: u64,
+    pub positions: u64,
+    pub rosters: u64,
+    pub roster_members: u64,
+    pub combat: crate::combat::Meter,
+    pub hp: Option<[u32; 2]>,
+    pub mp: Option<[u32; 2]>,
     pub frames: u64,
     pub invalid_uploads: u64,
     pub runs: Vec<crate::ledger::Segment>,
@@ -88,6 +96,11 @@ pub struct Stats {
 }
 #[derive(Default)]
 pub struct State {
+    roster: crate::evidence::Observer,
+    pub evidence: Option<crate::evidence::Evidence>,
+    battle: crate::combat::Battle,
+    hp: Option<[u32; 2]>,
+    mp: Option<[u32; 2]>,
     opened: Option<Vec<u8>>,
     bag: Option<Bag>,
     pending: VecDeque<(f64, u16, u32, bool)>,
@@ -100,7 +113,7 @@ pub struct State {
     changes: VecDeque<(f64, u16, u32, u16)>,
     hits: HashMap<u32, f64>,
     buffs: HashMap<i32, (f64, [u8; 124])>,
-    location: Option<(u8, u32)>,
+    pub location: Option<(u8, u32)>,
 }
 fn book_shift(d: &[u8]) -> Option<usize> {
     if d.len() < 512 || d[14..24] != [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] || d[229] > 20 {
@@ -238,8 +251,14 @@ impl State {
     pub fn client(&mut self, s: &mut Stats, t: f64, index: Option<u16>, data: &[u8]) {
         s.frames += 1;
         s.client += 1;
+        if index == Some(20) && crate::route::movement(data).is_some() {
+            s.positions += 1;
+        }
         if index.is_some() {
             self.mapped_at = Some(t)
+        }
+        if let Some((skill, meter)) = index.and_then(|i| crate::combat::action(i, data)) {
+            s.account(self.actor, t, Event::Action(skill, meter));
         }
         let pet = index == Some(321);
         if !pet && index != Some(73) {
@@ -321,6 +340,7 @@ impl State {
         }
         let mask = word(d, 5);
         let mut pos = 9;
+        let mut vitals = [None, None];
         let mut xp = None;
         let mut money = None;
         for bit in 0..32 {
@@ -328,7 +348,10 @@ impl State {
                 continue;
             }
             match bit {
-                10 | 12 => pos += 4,
+                10 | 12 if pos + 4 <= d.len() => {
+                    vitals[(bit - 10) / 2] = Some(word(d, pos));
+                    pos += 4
+                }
                 16 | 18 if pos + 8 <= d.len() => {
                     let value = u64::from_le_bytes(d[pos..pos + 8].try_into().unwrap());
                     pos += 8;
@@ -348,6 +371,32 @@ impl State {
         }
         if !matches!(d.get(pos..), Some([0, 0] | [1, _, 0])) {
             return;
+        }
+        if let (Some([old, max]), Some(hp)) = (self.hp, vitals[0]) {
+            if hp <= 999999 {
+                if hp < old {
+                    s.account(
+                        self.actor,
+                        t,
+                        Event::Action(
+                            0,
+                            crate::combat::Meter {
+                                hp_lost: u64::from(old - hp),
+                                deaths: u64::from(hp == 0),
+                                ..Default::default()
+                            },
+                        ),
+                    )
+                }
+                self.hp = Some([hp, max.max(hp)]);
+                s.hp = self.hp;
+            }
+        }
+        if let (Some([_, max]), Some(mp)) = (self.mp, vitals[1]) {
+            if mp <= 999999 {
+                self.mp = Some([mp, max.max(mp)]);
+                s.mp = self.mp;
+            }
         }
         if let Some(n) = money {
             if let Some(old) = self.balance.replace(n) {
@@ -375,6 +424,7 @@ impl State {
                     s.account(self.actor, t, Event::Gain(gain))
                 }
             }
+            s.reading(self.actor, t, self.level, n, false);
         }
     }
     pub fn server(&mut self, s: &mut Stats, session: &str, t: f64, d: &[u8]) -> Option<Value> {
@@ -382,11 +432,27 @@ impl State {
         if d.len() < 2 {
             return None;
         }
+        if matches!(short(d, 0), 0x1a6 | 0x1a9) {
+            self.roster.begin(d, 0, 0, t);
+        } else if let Some(r) = self.roster.observe(d, t) {
+            s.rosters += 1;
+            s.roster_members += r.character_ids.len() as u64;
+            self.evidence = Some(crate::evidence::Evidence::Room(r));
+        }
         match short(d, 0) {
             0x1a6 | 0x1a9 => {
                 self.location = None;
                 self.opened = None;
                 let map = if let Some(n) = book_shift(d) {
+                    let pair = |p| {
+                        let (v, max) = (word(d, p), word(d, p + 4));
+                        (v <= max && (1..=999999).contains(&max)).then_some([v, max])
+                    };
+                    self.hp = pair(211);
+                    self.mp = pair(219);
+                    s.hp = self.hp;
+                    s.mp = self.mp;
+                    self.battle = Default::default();
                     self.actor = Some(word(d, 158));
                     s.level = Some(d[197]);
                     s.job = Some(short(d, 201));
@@ -394,6 +460,9 @@ impl State {
                     self.balance = Bag::balance(d, n);
                     self.experience =
                         Some(u64::from_le_bytes(d[230 + n..238 + n].try_into().ok()?));
+                    if let Some(xp) = self.experience {
+                        s.reading(self.actor, t, self.level, xp, true);
+                    }
                     self.announced = 0;
                     self.changes.clear();
                     self.bag = Bag::snapshot(d, n);
@@ -411,6 +480,8 @@ impl State {
                     self.hits.clear();
                     self.pending.clear();
                     self.changes.clear();
+                    self.battle.reset_map();
+                    self.roster.begin(d, ch, map, t);
                     self.location = Some((ch, map));
                     s.channel = Some(ch);
                     s.map = Some(map);
@@ -431,18 +502,48 @@ impl State {
                     s.account(self.actor, t, Event::Item(value, n.into()))
                 }
             }
+            0x3c9 | 0x3d5 if d.len() >= 40 => self.battle.spawn(d),
+            0xa7 => self.battle.update(d, self.actor),
+            0x2a8..=0x2aa if d.len() >= 6 && self.battle.member(self.actor, word(d, 2)) => {
+                let m = crate::combat::attack(d, false).unwrap_or(crate::combat::Meter {
+                    partial: 1,
+                    ..Default::default()
+                });
+                s.account(self.actor, t, Event::Action(0, m));
+            }
             0x44d if d.len() >= 10 && self.actor != Some(word(d, 6)) => {
+                if self.battle.credit.len() >= 4000 {
+                    self.battle.credit.clear();
+                }
+                self.battle.credit.insert(word(d, 2), (t, word(d, 6)));
                 self.hits.remove(&word(d, 2));
             }
             0x44d if d.len() >= 10 && self.actor == Some(word(d, 6)) => {
                 if self.hits.len() > 4096 {
                     self.hits.clear()
                 }
+                self.battle.credit.remove(&word(d, 2));
                 self.hits.insert(word(d, 2), t);
             }
             0x3d4 if d.len() == 16 && d[6] == 1 => {
-                if self.hits.remove(&word(d, 2)).is_some() {
-                    s.account(self.actor, t, Event::Kill)
+                let id = word(d, 2);
+                let mob = self.battle.mobs.remove(&id).unwrap_or_default();
+                if self.hits.remove(&id).is_some() {
+                    s.account(self.actor, t, Event::Kill(mob))
+                } else if self.battle.credit.remove(&id).is_some_and(|(at, who)| {
+                    (0.0..=120.).contains(&(t - at)) && self.battle.member(self.actor, who)
+                }) {
+                    s.account(
+                        self.actor,
+                        t,
+                        Event::Action(
+                            0,
+                            crate::combat::Meter {
+                                party_kills: 1,
+                                ..Default::default()
+                            },
+                        ),
+                    )
                 }
             }
             0x471
@@ -492,8 +593,8 @@ impl State {
 
 impl Stats {
     pub fn summary(&self) -> String {
-        format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}",
-        self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum)
+        format!("帧数 {}    客户端 {}    未识别 {}\r\n等级 {}    职业 {}    地图 {}    频道 {}\r\n经验 {}    金币 {}    击杀 {}    地面掉落 {}\r\n拾取 {}    装备 {}    消耗 {}    宠物确认 {}    Buff {}\r\n商店 {}    店主 {}    商品 {}    库存 {}\r\n伤害 {}    命中行 {}    队友伤害 {}    队友击杀 {}    未解攻击 {}\r\nHP {}    MP {}    死亡 {}",
+        self.frames,self.client,self.rejected,show(self.level),show(self.job),show(self.map),show(self.channel),self.exp,self.mesos,self.kills,self.drops,self.items,self.equipment,self.used,self.pet_used,self.buffs,self.shops,self.owners,self.rows,self.stock_sum,self.combat.damage,self.combat.hits,self.combat.party_damage,self.combat.party_kills,self.combat.partial,crate::scanner::vitals(self.hp),crate::scanner::vitals(self.mp),self.combat.deaths)
     }
 }
 

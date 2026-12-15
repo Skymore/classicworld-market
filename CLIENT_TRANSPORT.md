@@ -1,6 +1,6 @@
 # Windows 客户端采集和离线验证
 
-## 独立 Rust 测试版 v0.8.34
+## 独立 Rust 测试版 v0.8.35
 
 [本机使用说明](client-rust/desktop/README.md) 记录本机兼容性结果及缺口。新入口在 `client-rust/desktop`，依赖传输库时关闭默认的 Python 适配层。Winsock 和可选的系统 Packet Monitor 独立会话输出到同一条连接状态机，无需 WinDivert。只有进程所有权确认的流才进入解码。新 SYN 触发所有权刷新，不缓存未确认的载荷。协议、背包、账本、重算、读屏、上传、更新和 Win32 窗口分别放在独立模块。既有 Python 包保留供兼容性对照。
 
@@ -9,10 +9,17 @@
 ```powershell
 cargo test --locked --release --manifest-path client-rust/desktop/Cargo.toml
 cargo clippy --locked --manifest-path client-rust/desktop/Cargo.toml --all-targets -- -D warnings
-./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/cw-preview-034"
+./client-rust/build_preview.ps1 -OutputDir "$env:TEMP/cw-preview-035"
 ```
 
-两个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 传入本地包绝对路径。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+两个本地验收测试需额外输入。CW_TEST_PREVIEW_ZIP 仅传入本机刚构建的可信测试包绝对路径，测试会解压并启动其中的隐藏窗口自检，校验正确与错误的启动信号。CW_OFFLINE_REFERENCE 传入私有摘要索引路径，索引是包含 path 和 cases 的数组。每个 case 的 indices 为原会话文件内的服务端与客户端索引，digest 为独立参考解码产生的分方向 SHA-256。私有文件和索引不入库。正式清单没有独立 Rust 项时只查询版本。浏览器和服务器构建不变。
+
+### v0.8.35 验收范围
+
+- 账本与重算标识 r25-2026-12-15。combat 处理可确认的攻防和队伍状态，ledger 归并场次，prices 将仓库已生成的 NPC 数值表编译进程序，history 写入恢复摘要。构建不启动 Python。
+- evidence 和 sync 分离统计与市场上传。identity 允许只读旧配置或注册本机 DPAPI 身份。单元测试使用合成身份和模拟应答，不向官网提交测试数据。
+- scanner 的普通读屏与 sweep、route 的主动操作分开。自动化只经 GUI 确认后启用，验收仅跑模板、菜单、状态机和位置回放测试，不把真游戏操作加入回归。
+- 安装器、正式通道和生产服务不变。预览包内 THIRD_PARTY_NOTICES.md 追加固定版本 scanner 的来源说明。对外分发前仍需确认上游授权和游戏界面素材许可。
 
 ## v0.8.33 兼容包的采集边界
 

@@ -133,7 +133,10 @@ pub fn capture(
     seconds: u64,
     queue: &std::path::Path,
     mut emit: impl FnMut(String) -> bool,
+    control: Option<std::sync::mpsc::Receiver<&'static str>>,
+    route: Option<&crate::route::Feed>,
 ) -> Result<String> {
+    let extra = crate::home()?.join("statistics");
     let mut source = Source::new()?;
     let (v4, v6, _) = source.counts();
     let monitor = cw_transport::monitor::Monitor::open().ok();
@@ -161,6 +164,15 @@ pub fn capture(
     let start = Instant::now();
     let mut refresh = start;
     let mut notify = start;
+    let history = crate::home()?.join("history");
+    let backup = history.join(format!(
+        "recovery-{}-{}.json",
+        std::process::id(),
+        crate::now()
+    ));
+    let mut save_at = start + Duration::from_secs(30);
+    let mut persisted = 0;
+    let mut paused = false;
     let mut pids = HashSet::new();
     let mut owners = HashSet::new();
     let mut v6flows = Vec::new();
@@ -182,6 +194,9 @@ pub fn capture(
         }
         if now >= refresh {
             pids = game_pids()?;
+            if route.is_some() && pids.len() != 1 {
+                return Err("跨房需要唯一游戏进程".into());
+            }
             if let Some(m) = &monitor {
                 m.watch_connections(!pids.is_empty());
             }
@@ -192,8 +207,35 @@ pub fn capture(
                 .filter(|k| k.0.contains(':'))
                 .cloned()
                 .collect();
-            sessions.retain(|k, _| owners.contains(k));
+            sessions.retain(|k, s| {
+                let keep = owners.contains(k);
+                if !keep {
+                    if let Some(feed) = route {
+                        feed.lock().unwrap().invalidate(&s.name);
+                    }
+                }
+                keep
+            });
             refresh = now + Duration::from_millis(if pids.is_empty() { 750 } else { 150 });
+        }
+        if let Some(rx) = &control {
+            for command in rx.try_iter() {
+                if command == "toggle" {
+                    paused = !paused;
+                } else {
+                    paused = false;
+                }
+                stats.control(command, time);
+                notify = now;
+            }
+        }
+        if now >= save_at && stats.frames != persisted {
+            if crate::history::checkpoint(&backup, &stats, time).is_ok() {
+                persisted = stats.frames
+            } else {
+                failed += 1
+            }
+            save_at = now + Duration::from_secs(30);
         }
         if now >= notify {
             reminders.clear();
@@ -208,6 +250,12 @@ pub fn capture(
             );
             if !owners.is_empty() && stats.frames == 0 && start.elapsed().as_secs() > 10 {
                 summary += "\r\n尚未解出游戏握手。请确认使用 IPv4 回环或尝试画面识别。";
+            }
+            if paused {
+                summary += "\r\n已请求暂停当前场次"
+            }
+            if stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
+                summary += "\r\n低血量提醒    HP 不足 25%"
             }
             if !emit(summary.clone()) {
                 break;
@@ -272,7 +320,11 @@ pub fn capture(
         };
         counts[usize::from(client)] += 1;
         if flags & 4 != 0 {
-            sessions.remove(&k);
+            if let Some(removed) = sessions.remove(&k) {
+                if let Some(feed) = route {
+                    feed.lock().unwrap().invalidate(&removed.name);
+                }
+            }
             continue;
         }
         if sessions.len() >= 64 && !sessions.contains_key(&k) {
@@ -288,19 +340,48 @@ pub fn capture(
         match session.wire.feed(client, seq, flags, &raw[at..end], time) {
             Err(_) => {
                 errors += 1;
-                sessions.remove(&k);
+                if let Some(removed) = sessions.remove(&k) {
+                    if let Some(feed) = route {
+                        feed.lock().unwrap().invalidate(&removed.name);
+                    }
+                }
             }
             Ok(events) => {
                 for event in events {
                     match event {
-                        Event::Client(i, d) => session.state.client(&mut stats, time, i, &d),
+                        Event::Client(i, d) => {
+                            if let (Some(20), Some(track)) = (i, route) {
+                                track.lock().unwrap().position(&session.name, &d)
+                            }
+                            session.state.client(&mut stats, time, i, &d)
+                        }
                         Event::Server(d) => {
                             if let Some(payload) =
                                 session.state.server(&mut stats, &session.name, time, &d)
                             {
                                 match crate::sync::enqueue(queue, &payload, time) {
-                                    Ok(()) => saved += 1,
+                                    Ok(()) => {
+                                        saved += 1;
+                                        if let Some(track) = route {
+                                            track.lock().unwrap().shops += 1
+                                        }
+                                    }
                                     Err(_) => failed += 1,
+                                }
+                            }
+                            if let Some(track) = route {
+                                if d.len() >= 2
+                                    && matches!(crate::business::short(&d, 0), 0x1a6 | 0x1a9)
+                                {
+                                    track
+                                        .lock()
+                                        .unwrap()
+                                        .enter(&session.name, session.state.location)
+                                }
+                            }
+                            if let Some(event) = session.state.evidence.take() {
+                                if crate::sync::enqueue_extra(&extra, &event, time).is_err() {
+                                    failed += 1;
                                 }
                             }
                         }
@@ -309,13 +390,30 @@ pub fn capture(
             }
         }
         if flags & 1 != 0 {
-            sessions.remove(&k);
+            if let Some(removed) = sessions.remove(&k) {
+                if let Some(feed) = route {
+                    feed.lock().unwrap().invalidate(&removed.name);
+                }
+            }
         }
     }
     stats.control("end", crate::now());
     if stats.frames > 0 {
-        let path = crate::history::save(&crate::home()?.join("history"), &stats)?;
-        summary = format!("{}\r\n已保存摘要    {}", stats.summary(), path.display());
+        let prices = crate::prices::Book::load();
+        for e in crate::evidence::uploads(&stats, &prices) {
+            if crate::sync::enqueue_extra(&extra, &e, crate::now()).is_err() {
+                failed += 1
+            }
+        }
+        let path = crate::history::save(&history, &stats)?;
+        if persisted > 0 {
+            let _ = std::fs::remove_file(backup);
+        }
+        summary = format!(
+            "{}\r\n已保存摘要    {}\r\n入队失败 {failed} 条",
+            stats.summary(),
+            path.display()
+        );
     }
     Ok(summary)
 }

@@ -119,11 +119,16 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
     pending.done = true;
     Ok(dest)
 }
+struct Candidate {
+    path: PathBuf,
+    hash: String,
+    version: String,
+}
 fn stage(
     dir: &Path,
     info: &Value,
     get: impl FnOnce(&str) -> Result<Vec<u8>>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Candidate>> {
     if info["schema"] != 1 || info["channel"] != "stable" {
         return Err("无效的更新清单".into());
     }
@@ -144,14 +149,114 @@ fn stage(
     {
         return Err("更新来源或大小无效".into());
     }
-    if dir.join(tag).exists() {
-        return Err("已有同名版本目录，已跳过下载".into());
-    }
     let data = get(&path)?;
     verify(&data, asset)?;
-    extract(&data, tag, dir).map(Some)
+    // Take the executable digest from the checked archive, never the local
+    // version marker. A stale or altered local copy can't authorize a launch.
+    let mut zip = zip::ZipArchive::new(Cursor::new(&data))?;
+    let mut exe = vec![];
+    zip.by_name(&format!("ClassicWorldRust-{tag}/ClassicWorldRust.exe"))?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut exe)?;
+    if exe.len() > LIMIT || !exe.starts_with(b"MZ") {
+        return Err("新版程序无效".into());
+    }
+    let path = if dir.join(tag).exists() {
+        dir.join(tag)
+    } else {
+        extract(&data, tag, dir)?
+    };
+    let candidate = Candidate {
+        path,
+        hash: digest(&exe),
+        version: tag.to_string(),
+    };
+    candidate.lock()?;
+    Ok(Some(candidate))
 }
-pub fn check(dir: &Path) -> Result<String> {
+impl Candidate {
+    fn lock(&self) -> Result<File> {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = self.path.join("ClassicWorldRust.exe");
+        if fs::symlink_metadata(&self.path)?.file_attributes() & 0x400 != 0
+            || fs::symlink_metadata(&path)?.file_attributes() & 0x400 != 0
+        {
+            return Err("拒绝重定向目录".into());
+        }
+        let mut file = File::options().read(true).share_mode(1).open(path)?;
+        if file.metadata()?.len() > LIMIT as u64 {
+            return Err("程序过大".into());
+        }
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes)?;
+        if digest(&bytes) != self.hash {
+            return Err("磁盘程序与官网包不一致".into());
+        }
+        Ok(file)
+    }
+    fn handoff(&self, testing: bool, mut proceed: impl FnMut() -> bool) -> Result<()> {
+        use std::{
+            io::BufRead,
+            process::{Command, Stdio},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+        let _guard = self.lock()?;
+        let mut child = Command::new(self.path.join("ClassicWorldRust.exe"))
+            .arg(if testing { "--trial-test" } else { "--trial" })
+            .current_dir(&self.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().ok_or("没有启动管道")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut line = String::new();
+            if std::io::BufReader::new(out.take(128))
+                .read_line(&mut line)
+                .is_ok()
+            {
+                let _ = tx.send(line);
+            }
+        });
+        let mut check = || -> Result<()> {
+            let ready = rx.recv_timeout(Duration::from_secs(10))?;
+            if ready.trim() != format!("READY {}", self.version) {
+                return Err("新版启动标识不符".into());
+            }
+            if testing {
+                for _ in 0..40 {
+                    if let Some(rc) = child.try_wait()? {
+                        return if rc.success() {
+                            Ok(())
+                        } else {
+                            Err("窗口测试失败".into())
+                        };
+                    }
+                    thread::sleep(Duration::from_millis(50))
+                }
+                return Err("测试超时".into());
+            }
+            for _ in 0..20 {
+                if !proceed() || child.try_wait()?.is_some() {
+                    return Err("新版本未能保持运行".into());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        };
+        let result = check();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+}
+fn fetch(dir: &Path) -> Result<(String, Option<Candidate>)> {
     let info: Value = serde_json::from_slice(&request(
         "mxd.ruit.me",
         "/web/releases/stable.json",
@@ -159,15 +264,32 @@ pub fn check(dir: &Path) -> Result<String> {
         &[],
         1024 * 1024,
     )?)?;
-    if let Some(dest) = stage(dir, &info, |p| {
-        request("download.ruit.me", p, None, &[], LIMIT)
-    })? {
-        return Ok(format!("新版本已验证，保留当前版。目录 {}", dest.display()));
-    }
-    Ok(format!(
-        "官网正式版 {}，没有更高的兼容 Rust 版本",
-        info["version"].as_str().unwrap_or("未知")
+    let candidate = stage(dir, &info, |path| {
+        request("download.ruit.me", path, None, &[], LIMIT)
+    })?;
+    Ok((
+        info["version"].as_str().unwrap_or("未知").to_owned(),
+        candidate,
     ))
+}
+pub fn check(dir: &Path) -> Result<String> {
+    let (tag, next) = fetch(dir)?;
+    Ok(match next {
+        Some(c) => format!("已验证 {tag}。目录 {}", c.path.display()),
+        None => format!("官网正式版 {tag}，没有更高的兼容 Rust 版本"),
+    })
+}
+pub const SWITCHED: &str = "已切换至通过启动检查的新版本";
+pub fn upgrade(dir: &Path, mut progress: impl FnMut(String) -> bool) -> Result<String> {
+    let (tag, next) = fetch(dir)?;
+    let Some(candidate) = next else {
+        return Ok(format!("官网正式版 {tag}，没有更高的兼容 Rust 版本"));
+    };
+    if !progress(format!("正在验证 {tag} 启动状态，旧版保留")) {
+        return Err("取消更新".into());
+    }
+    candidate.handoff(false, || progress("正在确认新版窗口".into()))?;
+    Ok(SWITCHED.into())
 }
 #[cfg(test)]
 mod tests {
@@ -176,7 +298,7 @@ mod tests {
     use std::io::Write;
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.35","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.36","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -188,10 +310,10 @@ mod tests {
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
-            ("version.txt", "v0.8.35"),
+            ("version.txt", "v0.8.36"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.35/{name}"),
+                format!("ClassicWorldRust-v0.8.36/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -200,20 +322,23 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.35","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.35/ClassicWorldRust-windows-x64-v0.8.35.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.36","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.36/ClassicWorldRust-windows-x64-v0.8.36.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("ClassicWorldRust-v0.8.35/{name}"),
+                format!("ClassicWorldRust-v0.8.36/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.35")?;
+            unsafe_package.write_all(b"v0.8.36")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.35", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.36", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
-        let path = stage(&root, &info, |_| Ok(data))?.unwrap();
-        assert!(stage(&root, &info, |_| panic!()).is_err());
+        let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
+        let path = candidate.path.clone();
+
         assert_eq!(fs::read(path.join("ClassicWorldRust.exe"))?, b"MZtest");
+        fs::write(path.join("ClassicWorldRust.exe"), b"MZtampered")?;
+        assert!(candidate.lock().is_err());
         for file in ["ClassicWorldRust.exe", "version.txt"] {
             fs::remove_file(path.join(file))?
         }
@@ -233,6 +358,14 @@ fn verify_local_package() -> Result<()> {
         std::env::temp_dir().join(format!("cw-verify-{}-{}", std::process::id(), crate::now()));
     let zip = std::fs::read(source)?;
     let out = extract(&zip, concat!("v", env!("CARGO_PKG_VERSION")), &root)?;
+    let mut candidate = Candidate {
+        hash: digest(&fs::read(out.join("ClassicWorldRust.exe"))?),
+        path: out.clone(),
+        version: concat!("v", env!("CARGO_PKG_VERSION")).into(),
+    };
+    candidate.handoff(true, || true)?;
+    candidate.version = "v0.0.0".into();
+    assert!(candidate.handoff(true, || true).is_err());
     let files = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 8);
     for f in files {

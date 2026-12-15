@@ -11,20 +11,29 @@ struct Saved {
     stats: Stats,
 }
 pub fn save(dir: &Path, stats: &Stats) -> Result<PathBuf> {
-    fs::create_dir_all(dir)?;
     let file = dir.join(format!(
         "session-{}-{}.json",
         crate::now(),
         std::process::id()
     ));
+    persist(&file, stats)?;
+    Ok(file)
+}
+pub fn checkpoint(path: &Path, stats: &Stats, t: f64) -> Result<()> {
+    let mut saved = stats.clone();
+    saved.control("end", t);
+    persist(path, &saved)
+}
+fn persist(file: &Path, stats: &Stats) -> Result<()> {
+    fs::create_dir_all(file.parent().ok_or("缺少历史目录")?)?;
     let temp = file.with_extension("part");
     let mut f = File::create_new(&temp)?;
     let data = serde_json::json!({"replay_version":REPLAY_VERSION,"stats":stats});
     f.write_all(&serde_json::to_vec(&data)?)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(temp, &file)?;
-    Ok(file)
+    fs::rename(temp, file)?;
+    Ok(())
 }
 pub fn load(path: &Path) -> Result<Stats> {
     let mut buf = Vec::new();
@@ -35,7 +44,7 @@ pub fn load(path: &Path) -> Result<Stats> {
         return Err("摘要过大".into());
     }
     let data: Saved = serde_json::from_slice(&buf)?;
-    if data.replay_version != REPLAY_VERSION {
+    if data.replay_version != REPLAY_VERSION && data.replay_version != "r24-2026-12-15" {
         return Err("摘要版本不同，请用录像重算".into());
     }
     Ok(data.stats)
@@ -53,6 +62,7 @@ fn local_summary_without_identity() -> Result<()> {
     s.frames = 42;
     s.loot.insert(2000000, 10);
     let path = save(&dir, &s)?;
+    checkpoint(&path, &s, 1.)?;
     let t = load(&path)?;
     assert_eq!((t.frames, t.loot[&2000000]), (42, 10));
     assert!(!fs::read_to_string(&path)?.contains("123456789"));

@@ -1,8 +1,8 @@
 //! Win32 desktop. Only the UI thread accesses HWNDs. Work and backpressure
-//! are bounded; stop/close use a cancellation flag and never drive the game.
+//! are bounded; stop/close use a cancellation flag and release pending work at shutdown.
 use crate::{wide, Result};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::OsString,
     io,
     os::windows::ffi::OsStringExt,
@@ -18,17 +18,80 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
+    UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 struct Job {
+    id: usize,
+    control: std::sync::mpsc::SyncSender<&'static str>,
     rx: Receiver<(bool, String)>,
     stop: Arc<AtomicBool>,
 }
 thread_local! {static JOB:RefCell<Option<Job>>=const{RefCell::new(None)};}
+thread_local! {
+ static HUD:Cell<HWND>=const{Cell::new(null_mut())};
+}
+unsafe fn overlay(h: HWND, id: usize) {
+    if id == 11 {
+        HUD.with(|v| {
+            let panel = v.get();
+            if IsWindowVisible(panel) != 0 {
+                ShowWindow(panel, SW_HIDE);
+            } else {
+                ShowWindow(panel, SW_SHOWNOACTIVATE);
+            }
+        });
+    } else {
+        let sent = JOB.with_borrow(|j| {
+            j.as_ref().is_some_and(|j| {
+                j.id == 1
+                    && j.control
+                        .try_send(if id == 12 { "toggle" } else { "end" })
+                        .is_ok()
+            })
+        });
+        if !sent {
+            set(h, STATUS, "请先启动实时采集。")
+        }
+    }
+}
+unsafe fn show_summary(text: &str) {
+    let lines = text
+        .lines()
+        .filter(|s| {
+            [
+                "经验",
+                "等级",
+                "HP ",
+                "伤害",
+                "拾取 ",
+                "待上传",
+                "低血量",
+                "已请求",
+                "画面 ",
+                "店主 ",
+                "可见店铺",
+            ]
+            .iter()
+            .any(|p| s.starts_with(*p))
+        })
+        .take(7)
+        .collect::<Vec<_>>();
+    let visible = if lines.is_empty() {
+        text.lines().next().unwrap_or_default().to_string()
+    } else {
+        lines.join("\r\n")
+    };
+    let value = wide(&format!(
+        "一根蕉   ·   统计       Ctrl + Alt + F8 隐藏\r\n{visible}"
+    ));
+    HUD.with(|v| {
+        SetWindowTextW(v.get(), value.as_ptr());
+    });
+}
 const TITLE: i32 = 101;
 const OUTPUT: i32 = 102;
 const STATUS: i32 = 103;
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 10] = [
     "实时采集",
     "录像与历史",
     "画面识别",
@@ -36,6 +99,9 @@ const ACTIONS: [&str; 7] = [
     "上传市场记录",
     "检查更新",
     "停止",
+    "上传刷图与名单",
+    "本房跑店",
+    "跑店并换线",
 ];
 unsafe fn choose(h: HWND, filter: &str) -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
@@ -55,10 +121,22 @@ unsafe fn choose(h: HWND, filter: &str) -> Option<PathBuf> {
 unsafe fn set(h: HWND, id: i32, msg: &str) {
     SetWindowTextW(GetDlgItem(h, id), wide(msg).as_ptr());
 }
-fn work(id: usize, path: Option<PathBuf>, send: impl FnMut(String) -> bool) -> Result<String> {
+fn work(
+    id: usize,
+    path: Option<PathBuf>,
+    member: Option<PathBuf>,
+    control: Receiver<&'static str>,
+    send: impl FnMut(String) -> bool,
+) -> Result<String> {
     match id {
-        1 => crate::live::capture(24 * 3600, &crate::home()?.join("pending"), send),
-        2 => {
+        1 => crate::live::capture(
+            24 * 3600,
+            &crate::home()?.join("pending"),
+            send,
+            Some(control),
+            None,
+        ),
+        2 | 16 => {
             let file = path.ok_or("缺少录像或摘要")?;
             let stats = if file.extension().is_some_and(|e| e == "json") {
                 crate::history::load(&file)?
@@ -67,9 +145,12 @@ fn work(id: usize, path: Option<PathBuf>, send: impl FnMut(String) -> bool) -> R
                 crate::replay::run_with_progress(&file, &mut stats, send)?;
                 stats
             };
+            if id == 16 {
+                return crate::prices::Book::refresh(&stats, &member.ok_or("缺少采集身份")?);
+            }
             Ok(format!(
-                "{}\r\n\r\n分场统计\r\n{}\r\n\r\n物品明细    编号 × 数量\r\n{}\r\n\r\n消耗明细\r\n{}",
-                stats.summary(),stats.runs.iter().map(|r|r.summary()).collect::<Vec<_>>().join("\r\n"),
+                "{}\r\n{}\r\n\r\n分场统计\r\n{}\r\n\r\n物品明细    编号 × 数量\r\n{}\r\n\r\n消耗明细\r\n{}",
+                stats.summary(),crate::prices::Book::load().summary(&stats),stats.runs.iter().map(|r|r.summary()).collect::<Vec<_>>().join("\r\n"),
                 stats
                     .loot
                     .iter()
@@ -91,12 +172,24 @@ fn work(id: usize, path: Option<PathBuf>, send: impl FnMut(String) -> bool) -> R
             &path.ok_or("缺少身份文件")?,
             send,
         ),
-        6 => crate::update::check(&crate::home()?.join("updates")),
+        8 => crate::sync::upload(
+            &crate::home()?.join("statistics"),
+            &path.ok_or("缺少身份文件")?,
+            send,
+        ),
+        17 => crate::identity::register(),
+        14 => crate::sweep::tour(send),
+        9 | 10 => crate::sweep::run(id == 10, send),
+        6 => crate::update::upgrade(&crate::home()?.join("updates"), send),
         _ => Err("未知操作".into()),
     }
 }
 unsafe fn action(h: HWND, id: usize) {
-    if !(1..=7).contains(&id) {
+    if (11..=13).contains(&id) {
+        overlay(h, id);
+        return;
+    }
+    if !matches!(id, 14 | 16 | 17) && !(1..=ACTIONS.len()).contains(&id) {
         return;
     }
     if id == 7 {
@@ -111,8 +204,48 @@ unsafe fn action(h: HWND, id: usize) {
         set(h, STATUS, "当前任务还在运行，请先停止或等待完成。");
         return;
     }
+    if id == 14 && MessageBoxW(h,wide("实验性跨房扫描会自动移动、穿过传送点并打开可见店铺，依次尝试 1 至 20 房，不购买。需管理员权限和新建游戏连接。请在 5 秒内切至游戏，在市场入口移动以提供位置。按 Ctrl+Alt+F11、按住 F12 或切出窗口停止。仅做过离线验证。现在启动吗？").as_ptr(),wide("确认自动移动与跑店").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return}
+    if matches!(id, 9 | 10) {
+        let change = if id == 10 {
+            "扫描完毕后尝试切换到下一频道并再扫一轮。"
+        } else {
+            "只扫描本房间当前可见区域。"
+        };
+        let text=format!("将自动双击可见店铺、滚动列表并关闭商店。{change}\r\n只支持 1920 × 1080 游戏客户区，不购买商品。请在确认后 5 秒内切到自由市场房间。按 Ctrl+Alt+F11、按住 F12 或切出游戏停止。\r\n\r\n此功能仅通过离线测试。现在启动吗？");
+        if MessageBoxW(
+            h,
+            wide(&text).as_ptr(),
+            wide("确认启动自动跑店").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return;
+        }
+    }
+    let confirm = |msg: &str| {
+        MessageBoxW(
+            h,
+            wide(msg).as_ptr(),
+            wide("确认连接官网").as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    };
+    if id==17 && !confirm("将向 mxd.ruit.me 注册匿名采集身份，使用当前 Windows 用户加密保存。已有身份不会被覆盖。如果已有旧版 member.json，可直接用它上传，无需注册。是否继续？"){return}
+    let member = if id == 16 {
+        if !confirm("请先选择 member.json，再选择录像或摘要。将向 mxd.ruit.me 查询物品编号对应的价格，更新本机缓存。不会上传录像、数量或战斗明细。是否继续？"){return}
+        let Some(p) = choose(h, "采集器身份文件\0member.json\0") else {
+            return;
+        };
+        Some(p)
+    } else {
+        None
+    };
     let path = match id {
-        2 => choose(h, "录像与摘要\0*.jsonl;*.jsonl.gz;*.gz;*.json\0"),
+        8 => {
+            if MessageBoxW(h,wide("将发送本机统计队列的匿名刷图汇总，以及包含频道、房间和角色编号的完整房间名单。缺价的物品将按零计入估值。不会发送录像或战斗明细。").as_ptr(),wide("确认上传到官网").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return}
+            choose(h, "采集器身份文件\0member.json\0")
+        }
+        2 | 16 => choose(h, "录像与摘要\0*.jsonl;*.jsonl.gz;*.gz;*.json\0"),
         4 => choose(h, "PNG 截图\0*.png\0"),
         5 => {
             if MessageBoxW(h,wide("选择本机 member.json 后，将把本测试版队列中的市场记录发送至 mxd.ruit.me。不会上传录像或截图。").as_ptr(),wide("确认上传").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return}
@@ -120,22 +253,40 @@ unsafe fn action(h: HWND, id: usize) {
         }
         _ => None,
     };
-    if matches!(id, 2 | 4 | 5) && path.is_none() {
+    if matches!(id, 2 | 4 | 5 | 8 | 16) && path.is_none() {
         return;
     }
-    set(h, TITLE, ACTIONS[id - 1]);
+    if matches!(id, 9 | 10 | 14)
+        && RegisterHotKey(h, 15, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.into()) == 0
+    {
+        set(h, STATUS, "停止热键 Ctrl+Alt+F11 被占用，未启动跑店。");
+        return;
+    }
+    set(
+        h,
+        TITLE,
+        match id {
+            14 => "跨房扫描",
+            16 => "查询物价",
+            17 => "采集身份",
+            _ => ACTIONS[id - 1],
+        },
+    );
     set(h, OUTPUT, "正在读取…");
     set(h, STATUS, "运行中");
     let (tx, rx) = sync_channel(4);
+    let (sender, control) = sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
     JOB.with_borrow_mut(|j| {
         *j = Some(Job {
+            id,
+            control: sender,
             rx,
             stop: stop.clone(),
         })
     });
     std::thread::spawn(move || {
-        let result = work(id, path, |text| {
+        let result = work(id, path, member, control, |text| {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -160,19 +311,49 @@ unsafe fn refresh(h: HWND) {
             Err(_) => (true, "工作线程已退出".into()),
         };
         if row.0 {
+            if matches!(j.id, 9 | 10 | 14) {
+                UnregisterHotKey(h, 15);
+            }
             *v = None
         }
         Some(row)
     });
     if let Some((done, msg)) = msg {
         set(h, STATUS, if done { "已结束" } else { "运行中" });
+        if done && msg == crate::update::SWITCHED {
+            DestroyWindow(h);
+            return;
+        }
         set(h, OUTPUT, &msg);
+        show_summary(&msg);
     }
 }
 unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if w == 15 => {
+            action(h, 7);
+            0
+        }
+        WM_HOTKEY if (11..=13).contains(&w) => {
+            overlay(h, w);
+            0
+        }
         WM_COMMAND if w >> 16 == 0 => {
             action(h, w & 65535);
+            0
+        }
+        WM_TIMER if w == 4 => {
+            KillTimer(h, 4);
+            for (id, key) in [(11, VK_F8), (12, VK_F9), (13, VK_F10)] {
+                if RegisterHotKey(h, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key.into()) == 0 {
+                    set(h, STATUS, "部分热键被占用，请用下方按钮操作。")
+                }
+            }
+            0
+        }
+        WM_TIMER if w == 5 => {
+            KillTimer(h, 5);
+            println!("READY v{}", env!("CARGO_PKG_VERSION"));
             0
         }
         WM_TIMER if w == 3 => {
@@ -182,7 +363,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_TIMER if w == 2 => {
-            if JOB.with_borrow(|x| x.is_none()) {
+            if IsWindowEnabled(h) != 0 && JOB.with_borrow(|x| x.is_none()) {
                 action(h, 6)
             }
             0
@@ -198,6 +379,16 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_DESTROY => {
+            UnregisterHotKey(h, 15);
+            for id in 11..=13 {
+                UnregisterHotKey(h, id);
+            }
+            HUD.with(|v| {
+                let hwnd = v.replace(null_mut());
+                if !hwnd.is_null() {
+                    DestroyWindow(hwnd);
+                }
+            });
             JOB.with_borrow_mut(|j| {
                 if let Some(job) = j.take() {
                     job.stop.store(true, Ordering::Relaxed)
@@ -244,7 +435,7 @@ pub fn run(test: bool) -> Result<()> {
         let win = CreateWindowExW(
             0,
             cls.as_ptr(),
-            wide("一根蕉 · ClassicWorld Market    /    Rust 测试版 0.8.34").as_ptr(),
+            wide("一根蕉 · ClassicWorld Market    /    Rust 测试版 0.8.35").as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -304,7 +495,7 @@ pub fn run(test: bool) -> Result<()> {
         add(
             "STATIC",
             104,
-            "RUST   /   0.8.34",
+            "RUST   /   0.8.35",
             0,
             [28, 67, 165, 32],
             body,
@@ -315,11 +506,35 @@ pub fn run(test: bool) -> Result<()> {
                 i as i32 + 1,
                 label,
                 WS_TABSTOP,
-                [24, 118 + i as i32 * 55, 155, 43],
+                [24, 106 + i as i32 * 44, 155, 37],
                 body,
             )?;
         }
-        add("STATIC", TITLE, "采集工作台", 0, [214, 29, 630, 46], title)?;
+        add(
+            "BUTTON",
+            14,
+            "跨房扫描",
+            WS_TABSTOP,
+            [712, 28, 140, 38],
+            body,
+        )?;
+        add(
+            "BUTTON",
+            16,
+            "查询物价",
+            WS_TABSTOP,
+            [444, 28, 124, 38],
+            body,
+        )?;
+        add(
+            "BUTTON",
+            17,
+            "采集身份",
+            WS_TABSTOP,
+            [578, 28, 124, 38],
+            body,
+        )?;
+        add("STATIC", TITLE, "采集工作台", 0, [214, 29, 225, 46], title)?;
         add(
             "STATIC",
             STATUS,
@@ -328,11 +543,58 @@ pub fn run(test: bool) -> Result<()> {
             [215, 79, 628, 30],
             body,
         )?;
-        add("EDIT",OUTPUT,"实时采集需要管理员权限。打开采集后，等待下一次游戏连接。\r\n\r\n支持 JSONL、gzip 录像和本版 JSON 摘要。采集结束后保存摘要。\r\n\r\n画面识别只读前台游戏，稳定店铺加入本地队列。导入 PNG 仅预览。\r\n\r\n选择上传市场记录才会发送队列。不会自动登录或操作游戏。",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,[214,125,638,384],body)?;
+        add("EDIT",OUTPUT,"实时采集需要管理员权限。打开采集后，等待下一次游戏连接。\r\n\r\n支持 JSONL、gzip 录像和本版 JSON 摘要。采集结束后保存摘要。\r\n\r\n画面识别只读前台游戏，稳定店铺加入本地队列。导入 PNG 仅预览。\r\n\r\n两类上传均需确认。跑店功能默认关闭，单独启动。Ctrl + Alt + F11 停止跑店。下方热键需同时按 Ctrl + Alt。",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,[214,125,638,360],body)?;
+        for (id, label) in [
+            (11, "悬浮窗   F8"),
+            (12, "暂停 / 继续   F9"),
+            (13, "结束本场   F10"),
+        ] {
+            add(
+                "BUTTON",
+                id,
+                label,
+                WS_TABSTOP,
+                [214 + (id - 11) * 213, 500, 200, 38],
+                body,
+            )?;
+        }
+        let panel = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            wide("STATIC").as_ptr(),
+            wide("一根蕉   ·   等待统计").as_ptr(),
+            WS_POPUP | WS_BORDER | 0x80,
+            scale(18),
+            scale(36),
+            scale(590),
+            scale(195),
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if panel.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        SetLayeredWindowAttributes(panel, 0, 222, LWA_ALPHA);
+        SendMessageW(panel, WM_SETFONT, body as usize, 1);
+        HUD.with(|v| v.set(panel));
+        if std::env::args_os().nth(1).is_some_and(|a| a == "--trial") {
+            SetTimer(win, 5, 300, None);
+            SetTimer(win, 4, 3500, None);
+        } else if !test {
+            for (id, key) in [(11, VK_F8), (12, VK_F9), (13, VK_F10)] {
+                if RegisterHotKey(win, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key.into()) == 0 {
+                    set(win, STATUS, "部分热键被占用，请用下方按钮操作。")
+                }
+            }
+        }
         SetTimer(win, 1, 150, None);
         SetTimer(win, 2, 3600000, None);
         if test {
-            if GetWindowTextLengthW(GetDlgItem(win, OUTPUT)) < 40 {
+            show_summary("经验 42");
+            if GetWindowTextLengthW(panel) < 10
+                || GetWindowTextLengthW(GetDlgItem(win, OUTPUT)) < 40
+            {
                 return Err("missing UI text".into());
             }
             DestroyWindow(win);
