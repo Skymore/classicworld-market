@@ -266,7 +266,7 @@ fn calibration() -> Result<Value> {
         }
     }
     let message = if n == 0 {
-        "未找到测试版录像，等待实时数据"
+        "未找到客户端录像，等待实时数据"
     } else {
         "已核对本机录像"
     };

@@ -758,7 +758,7 @@ pub unsafe fn dispatch(h: HWND, id: u64, req: &Value) -> bool {
             if crate::ui::job().is_some() || crate::diagnostics::active() || !buyer::available() {
                 crate::web::post(
                     false,
-                    json!({"id":id,"error":"请先停止其他任务，并以管理员启动测试版"}),
+                    json!({"id":id,"error":"请先停止其他任务，并以管理员启动客户端"}),
                 );
                 return true;
             }

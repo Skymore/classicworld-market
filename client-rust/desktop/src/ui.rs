@@ -430,7 +430,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         && crate::settings::current().record_frames
         && MessageBoxW(
             h,
-            wide("本机录像已启用，将在测试版 frames 目录保存解码报文，可能含私人内容。确认开始？")
+            wide("本机录像已启用，将在客户端 frames 目录保存解码报文，可能含私人内容。确认开始？")
                 .as_ptr(),
             wide("OneBanana").as_ptr(),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
@@ -507,7 +507,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         2 | 16 => choose(h, "录像与摘要\0*.jsonl;*.jsonl.gz;*.gz;*.json\0"),
         4 => choose(h, "PNG 截图\0*.png\0"),
         5 => {
-            if MessageBoxW(h,wide("选择本机 member.json 后，将把本测试版队列中的市场记录发送至 mxd.ruit.me。不会上传录像或截图。").as_ptr(),wide("确认上传").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return}
+            if MessageBoxW(h,wide("选择本机 member.json 后，将把本客户端队列中的市场记录发送至 mxd.ruit.me。不会上传录像或截图。").as_ptr(),wide("确认上传").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return}
             choose(h, "采集器身份文件\0member.json\0")
         }
         _ => None,

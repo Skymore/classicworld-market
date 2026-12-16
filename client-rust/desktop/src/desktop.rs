@@ -555,7 +555,7 @@ unsafe fn tools(h: HWND) -> Result<()> {
     if selected == 20 {
         if let Some(path) = ui::choose(h, "设置文件\0*.json\0") {
             let s = settings::current().import(&path)?;
-            let mut msg = "将导入所选设置并更新本机测试版，原文件保持不变。".to_owned();
+            let mut msg = "将导入所选设置并更新本机客户端，原文件保持不变。".to_owned();
             if s.sweep != settings::current().sweep {
                 msg.push_str(&format!("\n网页发起普通扫货 {}，单轮限额 {}，单笔限额 {}，保留金币 {}。每轮仍需本机确认。",if s.sweep.allow_web_start{"开启"}else{"关闭"},s.sweep.max_spend,s.sweep.max_order,s.sweep.reserve_mesos))
             }
@@ -790,7 +790,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
         ("grind", "settings") => return save(h, v.clone()),
         ("grind", "command") => return run_control(v.as_str().unwrap_or("")),
         ("grind", "compare") => return Ok(Value::Null),
-        _ => return Err("此测试版未接入该服务".into()),
+        _ => return Err("此客户端未接入该服务".into()),
     }
     Ok(state(h))
 }

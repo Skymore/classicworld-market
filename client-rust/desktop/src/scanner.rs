@@ -12,6 +12,21 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::WindowsAndMessaging::*,
 };
+pub fn self_test() -> Result<()> {
+    let rgba = vec![0u8; 1280 * 720 * 4];
+    let frame = Rgba::new(&rgba, 1280, 720)?;
+    let output = render(
+        &mut Session::default(),
+        &mut GrindSession::default(),
+        &frame,
+        1.,
+        None,
+    )?;
+    if !output.contains("商品 0") {
+        return Err("空白画面识别异常".into());
+    }
+    Ok(())
+}
 pub fn png(path: &Path) -> Result<String> {
     let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
     decoder.set_transformations(png::Transformations::normalize_to_color8());

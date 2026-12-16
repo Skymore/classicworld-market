@@ -1,6 +1,7 @@
-//! Preview and stable packages cannot replace each other. Only a future
-//! rust_windows_x64 entry in the official manifest can stage a new native app.
+//! Only the rust_windows_x64 field can update a running OneBanana installation.
+mod classic;
 use crate::{sync::request, Result};
+pub use classic::migrate;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -131,7 +132,7 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
     }
     let dest = dir.join(tag);
     if dest.exists() {
-        return Err("该测试版本已存在".into());
+        return Err("该版本已存在".into());
     }
     fs::rename(stage, &dest)?;
     pending.done = true;
@@ -387,7 +388,7 @@ mod tests {
     use std::io::Write;
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.42","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.43","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -405,16 +406,16 @@ mod tests {
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
             ("ClassicWorldProbe.exe", "MZprobe"),
-            ("version.txt", "v0.8.42"),
+            ("version.txt", "v0.8.43"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.42/{name}"),
+                format!("ClassicWorldRust-v0.8.43/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
         }
         let data = z.finish()?.into_inner();
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.42","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.42/ClassicWorldRust-windows-x64-v0.8.42.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.43","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.43/ClassicWorldRust-windows-x64-v0.8.43.zip","size":data.len(),"sha256":digest(&data)}});
         let c = stage(&dir, &info, |_| Ok(data))?.unwrap();
         assert_eq!(fs::read(c.path.join("OneBananaProbe.exe"))?, b"MZprobe");
         for name in ["OneBananaProbe.exe", "OneBanana.exe", "version.txt"] {
@@ -427,9 +428,9 @@ mod tests {
     #[test]
     fn isolated_staging() -> Result<()> {
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
-        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.42")] {
+        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.43")] {
             z.start_file(
-                format!("OneBanana-v0.8.42/{name}"),
+                format!("OneBanana-v0.8.43/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -438,16 +439,16 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.42","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.42/OneBanana-windows-x64-v0.8.42.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.43","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.43/OneBanana-windows-x64-v0.8.43.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("OneBanana-v0.8.42/{name}"),
+                format!("OneBanana-v0.8.43/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.42")?;
+            unsafe_package.write_all(b"v0.8.43")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.42", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.43", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();

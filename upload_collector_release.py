@@ -10,13 +10,29 @@ from publish_collector_release import publish
 
 
 def upload(archive, root, config, source=None, stage_only=False):
+    archive, root = Path(archive), Path(root)
+    manifest = publish(archive, root, activate=False)
+    tag = manifest['version']
+    folder = root/'web/releases'/tag
+    names = [archive.name, 'SHA256SUMS.txt', 'start-here.txt', 'guide.txt', 'release-notes.txt']
+    paths = [folder/name for name in names]
+    if source is not None:
+        source = Path(source)
+        if source.name != f'ClassicWorldCollector-{tag}-source.zip':
+            raise ValueError('Expected the corresponding reviewed source archive')
+        paths.append(source)
+    upload_files(config, tag, paths)
+    # Verify the actual public download before switching installed collectors.
+    return publish(archive, root, update.DOWNLOAD_BASES[1], activate=not stage_only)
+
+
+def upload_files(config, tag, paths):
     import truststore
     truststore.inject_into_ssl()
     import boto3
     from botocore.config import Config
     from botocore.exceptions import ClientError
 
-    archive, root = Path(archive), Path(root)
     credentials = json.loads(Path(config).read_text(encoding='utf-8'))
     account = credentials['account_id']
     if not re.fullmatch(r'[0-9a-f]{32}', account):
@@ -28,16 +44,6 @@ def upload(archive, root, config, source=None, stage_only=False):
         config=Config(connect_timeout=10, read_timeout=45, retries={'total_max_attempts': 2}),
         aws_access_key_id=credentials['access_key_id'],
         aws_secret_access_key=credentials['secret_access_key'])
-    manifest = publish(archive, root, activate=False)
-    tag = manifest['version']
-    folder = root/'web/releases'/tag
-    names = [archive.name, 'SHA256SUMS.txt', 'start-here.txt', 'guide.txt', 'release-notes.txt']
-    paths = [folder/name for name in names]
-    if source is not None:
-        source = Path(source)
-        if source.name != f'ClassicWorldCollector-{tag}-source.zip':
-            raise ValueError('Expected the corresponding reviewed source archive')
-        paths.append(source)
     for path in paths:
         with path.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -59,8 +65,6 @@ def upload(archive, root, config, source=None, stage_only=False):
             'Metadata': {'sha256': digest},
         })
         print('Uploaded:', path.name)
-    # Verify the actual public download before switching installed collectors.
-    return publish(archive, root, update.DOWNLOAD_BASES[1], activate=not stage_only)
 
 
 if __name__ == '__main__':

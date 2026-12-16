@@ -76,6 +76,8 @@ fn main() -> Result<()> {
         Some(
             "--version"
                 | "--self-test"
+                | "--scanner-self-test"
+                | "--apply-update"
                 | "--trial-test"
                 | "--trial-failure-test"
                 | "--import-settings"
@@ -121,7 +123,14 @@ fn main() -> Result<()> {
             ui::run(true)?;
             println!("READY v{}", env!("CARGO_PKG_VERSION"));
         }
+        Some("--apply-update") => update::migrate(path()?)?,
+        Some("--scanner-self-test") => {
+            scanner::self_test()?;
+            println!("Scanner self-test passed");
+        }
         Some("--self-test") => {
+            bridge::check_codec()?;
+            println!("Codec self-test passed");
             ui::run(true)?;
             println!("OneBanana {} UI OK", env!("CARGO_PKG_VERSION"));
         }
