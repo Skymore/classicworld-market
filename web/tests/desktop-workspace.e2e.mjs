@@ -23,10 +23,10 @@ const rules={watches:products.map(p=>({item_id:p.item_id,name:p.name_zh,limit:2,
 const holdings={observed_at:Date.now()/1000,mesos:3243300,categories:[1],items:[{item_id:1002000,quantity:1}]};
 const signedIn=()=>({linked:true,account:{id:'acct-1',nickname:'测试玩家'},device:{id:'dev-a',name:'书房电脑'},
  sweep:{settings:{allow_web_start:false,max_spend:0,max_order:0,reserve_mesos:0},executor:{ready:false,reason:'购买功能加载失败'},run:null,recent:[],message:'',rules,holdings}});
-let status=signedIn();
+let status=signedIn(), laptopOnline=false;
 const devices=()=>({devices:[
  {id:'dev-a',name:status.device?.name||'书房电脑',created_at:'2026-10-27T08:00:00Z',last_seen_at:new Date().toISOString(),online:true,client_version:'0.8.2',state:{sweep:{shared_sweep:true,executor:{ready:true},holdings}}},
- {id:'dev-b',name:'笔记本',created_at:'2026-09-01T08:00:00Z',last_seen_at:new Date(Date.now()-7200e3).toISOString(),online:false,client_version:'0.8.1',state:null}]});
+ {id:'dev-b',name:'笔记本',created_at:'2026-09-01T08:00:00Z',last_seen_at:new Date(Date.now()-7200e3).toISOString(),online:laptopOnline,client_version:'0.8.1',state:{sweep:{executor:{ready:true}}}}]});
 const state={version:'0.6.15',phase:'idle',mode:'scan',message:'',capture:'connected',upload:'ready',updates:'ready',windows:[{id:1,title:'MapleStory'}],selected:1,theme:'light',activities:[],run_shops:0,run_items:0};
 // The cap matches all three; only the skullcap has known upgrades, so it alone meets `minUpgrades: 0`.
 const listings=products.map((p,n)=>({id:'offer-'+n,item_id:p.item_id,unit_price:1000,stock:5,bundle:1,observed:Date.now()/1000,shop:'测试店铺',location:{channel:3,room:2},
@@ -42,7 +42,7 @@ const server=createServer(async(req,res)=>{
    const path={home:'/prices',dex:'/search?kind=item',watch:'/watch',selling:'/selling',tools:'/tools',sweep:'/client/sweep',account:'/client/account'}[value.page];return json(res,{url:origin+path+(path.includes('?')?'&':'?')+'lang='+value.lang+'&theme='+value.theme+'&embed=1'+(['sweep','account','selling'].includes(value.page)?'&own=1':'')});}
   if(action==='devices')return json(res,devices());
   if(action==='rename')status.device={...status.device,name:value.name};
-  if(action==='login')return json(res,{opened:true});
+  if(action==='login'){status={...status,login_pending:true};return json(res,{...status,opened:true});}
   if(action==='logout')status={linked:false,account:null,device:null,sweep:null};
   if(action==='settings')status.sweep.settings={...value};
   if(action==='start')status.sweep={...status.sweep,message:'正在扫 3 洞',recent,run:{id:'run-1',status:'running',budget:value.budget,remaining:value.budget-1100,ends_at:new Date(Date.now()+value.minutes*60000).toISOString(),started_by:'dev-a',state:'active',message:'',spent_here:100,plan_version:1,
@@ -240,5 +240,28 @@ try{
   parent.postMessage({type:'cwm-rpc',id:987654,action:'start',value:{budget:1,minutes:60,devices:[]}},'*');}));
  assert.deepEqual([refused.ok,refused.error],[false,'invalid_request'],'the account page cannot start a sweep');
  assert.equal(calls.filter(c=>c.action==='start').length,1);
+ await tabs.getByRole('button',{name:'账号',exact:true}).click();
+ const pending=acct.locator('.workspace-notice');
+ status.login_pending=false;
+ await pending.waitFor({state:'detached',timeout:9000});
+ await acct.getByRole('button',{name:'登录',exact:true}).click();
+ await pending.waitFor();
+ laptopOnline=true;
+ status=signedIn();
+ await account.waitFor({timeout:9000});
+ assert.equal(await pending.count(),0,'login prompt removed when linked');
+ const laptop=acct.locator('[data-device="dev-b"]');
+ await laptop.filter({hasText:'可以扫货'}).waitFor();
+ await account.locator('[name=device_name]').fill('未保存的名称');
+ laptopOnline=false;
+ await laptop.filter({hasText:'最后在线'}).waitFor({timeout:21000});
+ assert.doesNotMatch(await text(laptop),/可以扫货/);
+ assert.equal(await account.locator('[name=device_name]').inputValue(),'未保存的名称');
+ await page.screenshot({path:path.join(shots,'desktop-account-refreshed.png')});
+ await tabs.getByRole('button',{name:'扫货',exact:true}).click();
+ await account.waitFor({state:'hidden'});
+ laptopOnline=true;
+ await tabs.getByRole('button',{name:'账号',exact:true}).click();
+ await laptop.filter({hasText:'可以扫货'}).waitFor({timeout:4000});
  assert.deepEqual(errors,[]);console.log('PASS embedded watch/price pages, same-account sync, upgrade-zero, delete/undo, sweep tab (status cells, quick budget, durations, read-only rules, folded settings, run progress, recent), status line, account rename/devices, sign-out/in');
 }catch(e){console.error(e);throw e;}finally{for(const s of streams)s.end();server.closeAllConnections();server.close();await browser.close();}

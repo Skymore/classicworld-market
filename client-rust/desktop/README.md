@@ -1,10 +1,10 @@
-# OneBanana · Rust 客户端 v0.8.42 正式版
+# OneBanana · Rust 客户端 v0.8.43 正式版
 
 适用于 Windows x64。解压到单独的本地目录，保留原版。双击 OneBanana.exe 打开旧版界面。需要支持 ICoreWebView2_22 的 Microsoft Edge WebView2 运行时。本包内嵌前端与微软加载器，未打包浏览器运行时。普通权限可读录像、导入截图和检查更新。原生被动采集和探针需要管理员权限，本机回环转接使用普通权限。此包没有 Python、PyO3、WinDivert 或额外驱动安装程序。
 
 ## 从旧版升级
 
-官网下载兼容包请运行 ClassicWorldCollector.exe，它和独立包的 OneBanana.exe 是同一程序。首次从旧版更新时会保留原有数据及旧程序，在安装目录内另存 OneBanana-v0.8.42。旧快捷方式仍然有效。若需回退，退出新版，运行同目录下 ClassicWorldCollector-before-OneBanana.exe。原有单独解压的目录不变。
+官网下载兼容包请运行 ClassicWorldCollector.exe，它和独立包的 OneBanana.exe 是同一程序。首次从旧版更新时会保留原有数据及旧程序，在安装目录内另存 OneBanana-v0.8.43。旧快捷方式仍然有效。若需回退，退出新版，运行同目录下 ClassicWorldCollector-before-OneBanana.exe。原有单独解压的目录不变。
 
 旧版更新时会结束采集，切换可能需要等待约 15 秒。请以管理员身份启动，按 F1 开启采集，然后重新建立游戏连接。需要时重新登录并导入旧设置。报价上传需要确认。使用 IPv6 本机代理前请先看下方兼容性说明。
 

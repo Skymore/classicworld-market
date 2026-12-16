@@ -187,8 +187,8 @@
       "_shared-HF01v9Z-.js"
     ]
   },
-  "_main-B7SbNgK6.js": {
-    "file": "chunks/main-B7SbNgK6.js",
+  "_main-BgJUcuwT.js": {
+    "file": "chunks/main-BgJUcuwT.js",
     "name": "main",
     "imports": [
       "_shared-HF01v9Z-.js",
@@ -469,7 +469,7 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_main-B7SbNgK6.js"
+      "_main-BgJUcuwT.js"
     ]
   },
   "src/pages/account.tsx": {
@@ -552,7 +552,7 @@
     ]
   },
   "src/pages/client.tsx": {
-    "file": "chunks/client-BEgrT02N.js",
+    "file": "chunks/client-BFyEvyIS.js",
     "name": "client",
     "src": "src/pages/client.tsx",
     "isDynamicEntry": true,
@@ -800,7 +800,7 @@
     "src": "src/server.tsx",
     "isEntry": true,
     "imports": [
-      "_main-B7SbNgK6.js"
+      "_main-BgJUcuwT.js"
     ]
   }
 }

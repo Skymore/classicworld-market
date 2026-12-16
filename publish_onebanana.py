@@ -98,6 +98,7 @@ def publish(native, root, source, activate):
     for path in files:
         save(folder/path.name, path.read_bytes())
     notes = (f"OneBanana {tag} Windows x64\n\n"
+             "修复登录完成后仍显示浏览器提示的问题。账号页自动刷新设备状态，离线设备不再显示可以扫货。\n"
              "Rust 正式版，沿用原界面，使用 Windows 原生采集，无需安装 WinDivert。需 WebView2。\n"
              "官网下载兼容包运行 ClassicWorldCollector.exe，独立包运行 OneBanana.exe。\n"
              "从旧版升级时暂停采集。请以管理员身份运行，按 F1 启动采集后重新连接游戏。"
@@ -114,7 +115,8 @@ def publish(native, root, source, activate):
     upload_files(root/"shared_data/r2-publisher.json", tag, files)
     for path in files:
         url = base + path.name
-        with urllib.request.urlopen(url, timeout=60) as response:
+        request = urllib.request.Request(url, headers={"User-Agent": f"OneBanana/{tag[1:]} (release verification)"})
+        with urllib.request.urlopen(request, timeout=60) as response:
             if response.geturl() != url or response.read(path.stat().st_size+1) != path.read_bytes():
                 raise ValueError("Public file verification failed: " + path.name)
         print("Verified", path.name)

@@ -19,7 +19,7 @@ function SignedIn({ status, busy, run, shell }: { status: WorkspaceStatus; busy:
   const [draft, setDraft] = useState(name), [renamed, setRenamed] = useState(false);
   useEffect(() => setDraft(name), [name]);
   useEffect(() => { if (!renamed) return; const timer = setTimeout(() => setRenamed(false), 2000); return () => clearTimeout(timer); }, [renamed]);
-  const { devices, failed } = useDevices(true, name);
+  const { devices, failed } = useDevices(status.device?.id, name, 15_000);
   const here = devices?.find(d => d.id === status.device?.id);
   const clean = draft.trim(), canRename = !busy && clean !== '' && clean !== name && [...clean].length <= MAX_NAME;
   async function rename() { if (canRename && await run('rename', { name: clean })) setRenamed(true); }
@@ -52,7 +52,7 @@ function SignedIn({ status, busy, run, shell }: { status: WorkspaceStatus; busy:
 function DeviceRow({ device, here }: { device: Device; here: boolean }) {
   const parts = [here && tr('本机', 'This PC'),
     device.online ? tr('在线', 'Online') : device.last_seen_at ? tr(`最后在线 ${ago(device.last_seen_at)}`, `Last online ${ago(device.last_seen_at)}`) : tr('离线', 'Offline'),
-    device.client_version && `v${device.client_version}`, device.state?.sweep?.executor?.ready && tr('可以扫货', 'Can sweep')].filter(Boolean);
+    device.client_version && `v${device.client_version}`, device.online && device.state?.sweep?.executor?.ready && tr('可以扫货', 'Can sweep')].filter(Boolean);
   return <div className="device-row" data-device={device.id}><i className={'sq-dot' + (device.online ? '' : ' off')} aria-hidden="true" />
     <b>{device.name}</b><span className="sweep-sub">{parts.join(' · ')}</span></div>;
 }

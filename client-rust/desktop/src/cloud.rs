@@ -255,7 +255,7 @@ impl Client {
     }
     fn status(&self) -> Value {
         let Some(r) = &self.record else {
-            return json!({"linked":false,"device":null,"account":null,"sweep":null});
+            return json!({"linked":false,"login_pending":self.login.is_some(),"device":null,"account":null,"sweep":null});
         };
         let message = if self.settlement_warning {
             "扫货结算尚未同步，请先核对上次交易"
@@ -433,7 +433,9 @@ impl Client {
                 let login = Login::new()?;
                 login.open()?;
                 self.login = Some(login);
-                return Ok(json!({"opened":true}));
+                let mut status = self.status();
+                status["opened"] = true.into();
+                return Ok(status);
             }
             "logout" => {
                 buyer::cancel();
@@ -911,7 +913,13 @@ mod tests {
             std::env::temp_dir().join(format!("ob-cloud-{}-{}", std::process::id(), crate::now()));
         let mut c = Client::new(dir.clone(), fake)?;
         assert_eq!(c.status()["linked"], false);
+        assert_eq!(c.status()["login_pending"], false);
+        c.login = Some(Login::new()?);
+        assert_eq!(c.status()["login_pending"], true);
+        c.login = None;
+        assert_eq!(c.status()["login_pending"], false);
         c.exchange(json!({}))?;
+        assert!(c.status().get("login_pending").is_none());
         c.poll()?;
         let profile = c.watch(&json!({"get":true,"path":"/api/v1/account"}))?;
         assert_eq!(profile["public_id"], "account");

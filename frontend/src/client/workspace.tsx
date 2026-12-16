@@ -25,6 +25,7 @@ export interface RecentPurchase {
 }
 export interface WorkspaceStatus {
   linked: boolean;
+  login_pending?: boolean;
   account: { id: string; nickname: string } | null;
   device: { id: string; name: string } | null;
   sweep: {
@@ -70,16 +71,40 @@ export function useWorkspaceStatus() {
 }
 export type Workspace = ReturnType<typeof useWorkspaceStatus>;
 
-/** This account's devices; reloads when `version` changes. Null while loading, [] when unavailable. */
-export function useDevices(enabled: boolean, version: unknown) {
+/** Tabs stay mounted in hidden iframes. Refresh on return and never overlap polls. */
+export function useDevices(deviceId: string | undefined, name: string, interval: number) {
   const [devices, setDevices] = useState<Device[] | null>(null), [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    invoke('devices').then((r: any) => { if (alive) { setDevices(Array.isArray(r?.devices) ? r.devices : []); setFailed(false); } })
-      .catch(() => { if (alive) { setDevices([]); setFailed(true); } });
-    return () => { alive = false; };
-  }, [enabled, version]);
+    let alive = true, visible = false, running = false;
+    let timer: number | undefined;
+    async function refresh() {
+      window.clearTimeout(timer);
+      if (!alive || running || !visible || document.hidden) return;
+      running = true;
+      try {
+        const result = await invoke('devices');
+        if (!Array.isArray(result?.devices)) throw new Error('devices');
+        if (alive) { setDevices(result.devices); setFailed(false); }
+      } catch {
+        if (alive) { setDevices([]); setFailed(true); }
+      } finally {
+        running = false;
+        if (alive && visible && !document.hidden) timer = window.setTimeout(refresh, interval);
+      }
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting && entry.intersectionRatio > 0;
+      void refresh();
+    }, { threshold: [0, 0.001] });
+    observer.observe(document.documentElement);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      alive = false;
+      observer.disconnect();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [deviceId, name, interval]);
   return { devices, failed };
 }
 
@@ -93,16 +118,22 @@ export default function WorkspaceTab({ tab }: { tab: 'sweep' | 'account' }) {
     openWatch: () => void hostCall('shell:watch').catch(() => {}),
     openWebsite: () => void hostCall('shell:website').catch(() => {}),
   };
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [legacyPending, setLegacyPending] = useState(false);
   const run: Run = async (action, value) => {
     if (busy) return null;
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError(''); setLegacyPending(false);
     try { const next = await invoke(action, value); if (next && 'linked' in next) setStatus(next); return next; }
     catch (e) { setError(errorText(e)); return null; }
     finally { setBusy(false); }
   };
-  async function login() { if (await run('login')) setNotice(tr('请在浏览器中完成登录', 'Finish signing in in your browser')); }
+  async function login() {
+    const result = await run('login');
+    // Older hosts only return {opened:true}, without an explicit pending state.
+    setLegacyPending(Boolean(result?.opened && result.login_pending === undefined));
+  }
   const linked = Boolean(status?.linked);
+  useEffect(() => { if (linked) setLegacyPending(false); }, [linked]);
+  const pending = !linked && (status?.login_pending ?? legacyPending);
   const signedOut = tr('未登录', 'Signed out');
   const meta = !status ? tr('正在连接…', 'Connecting…') : tab === 'account' ? (linked ? tr('已登录', 'Signed in') : signedOut)
     : linked ? [status.account?.nickname, status.device?.name].filter(Boolean).join(' · ') : signedOut;
@@ -110,9 +141,9 @@ export default function WorkspaceTab({ tab }: { tab: 'sweep' | 'account' }) {
     <span className="bar-meta" data-workspace-meta>{meta}</span></div>
     <div className="workspace-scroll">
       {(error || pollError) && <p className="error-banner" role="alert">{error || pollError}</p>}
-      {notice && <p role="status" className="workspace-notice">{notice}</p>}
+      {pending && <p role="status" className="workspace-notice">{tr('请在浏览器中完成登录', 'Finish signing in in your browser')}</p>}
       {!status ? <p className="workspace-note">{tr('正在连接客户端…', 'Connecting to the collector…')}</p>
-        : tab === 'account' ? <AccountPane status={status} busy={busy} run={run} login={login} shell={shell} />
+        : tab === 'account' ? <AccountPane key={status.device?.id} status={status} busy={busy} run={run} login={login} shell={shell} />
         : !linked ? <div className="native-account" data-account-pane="signed-out"><h2>{tr('登录后扫货', 'Sign in to sweep')}</h2><button className="ui-btn primary" disabled={busy} onClick={login}>{tr('登录', 'Sign in')}</button></div>
         : status.sweep ? <SweepPane sweep={status.sweep} deviceId={status.device?.id} busy={busy} run={run} shell={shell} />
         : <p className="workspace-note">{tr('扫货暂不可用', 'Sweeping is unavailable right now')}</p>}

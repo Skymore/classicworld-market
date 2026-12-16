@@ -43,7 +43,7 @@ function bag(holdings: Holdings | null | undefined, itemId: number) {
 
 export default function SweepPane({ sweep, deviceId, busy, run, shell }: { sweep: Sweep; deviceId?: string; busy: boolean; run: Run; shell: Shell }) {
   const { executor, run: current } = sweep, rules = sweep.rules?.watches ?? null;
-  const { devices } = useDevices(true, Math.floor(Date.now() / 5000));
+  const { devices } = useDevices(deviceId, '', 5_000);
   const [excluded, setExcluded] = useState<string[]>([]);
   const chosen = (devices || []).filter(d => !deviceBlocker(d, tr) && !excluded.includes(d.id)).map(d => d.id);
   // The status cells already show why purchases are unavailable; the start block names only the other blockers.
