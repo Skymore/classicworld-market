@@ -5,8 +5,8 @@ use crate::{
     Result,
 };
 use cw_transport::{
-    ip::tcp_header,
-    native::{restore_v6, Flow, Source},
+    ip::tcp_view,
+    native::{restore_owned, EndpointFlow as Flow, Source},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -54,24 +54,45 @@ pub fn verified(
     pids: &HashSet<u32>,
 ) -> io::Result<bool> {
     Ok(owned(pids)?.contains(&(
-        local.ip().to_string(),
+        local.ip().to_canonical(),
         local.port(),
-        peer.ip().to_string(),
+        peer.ip().to_canonical(),
         peer.port(),
     )))
 }
+fn topology(owners: &HashSet<Flow>) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for &(remote, _, _, _) in owners {
+        let ip = remote.to_canonical();
+        counts[2 * usize::from(ip.is_loopback()) + usize::from(ip.is_ipv6())] += 1;
+    }
+    counts
+}
+pub fn accelerator_status() -> Result<String> {
+    let pids = game_pids()?;
+    let owners = owned(&pids)?;
+    let [v4, v6, loop4, loop6] = topology(&owners);
+    Ok(
+        serde_json::json!({"game_processes":pids.len(),"external_v4":v4,"external_v6":v6,
+        "loopback_v4":loop4,"loopback_v6":loop6,"payload_verified":false})
+        .to_string(),
+    )
+}
 fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
+    read_owners(pids, &mut Vec::new())
+}
+fn read_owners(pids: &HashSet<u32>, buf: &mut Vec<u32>) -> io::Result<HashSet<Flow>> {
     let mut result = HashSet::new();
     if pids.is_empty() {
         return Ok(result);
     }
     for family in [AF_INET, AF_INET6] {
-        let mut cap = 16384u32;
+        let mut cap = 16384u32.max((buf.len() * 4) as u32);
         for attempt in 0..4 {
             if cap > 16 * 1024 * 1024 {
                 return Err(io::Error::other("TCP table too large"));
             }
-            let mut buf = vec![0u32; cap.div_ceil(4) as usize];
+            buf.resize(cap.div_ceil(4) as usize, 0);
             // SAFETY: the table and both row variants are DWORD-aligned POD.
             // Read only when the entire row fits in the returned allocation.
             let rc = unsafe {
@@ -130,9 +151,9 @@ fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
                 };
                 if pids.contains(&pid) && (3..=5).contains(&state) {
                     result.insert((
-                        r.to_canonical().to_string(),
+                        r.to_canonical(),
                         u16::from_be(rp as u16),
-                        l.to_canonical().to_string(),
+                        l.to_canonical(),
                         u16::from_be(lp as u16),
                     ));
                 }
@@ -319,11 +340,11 @@ pub fn capture(
             m.set(
                 owners
                     .iter()
-                    .filter_map(|(r, rp, l, lp)| {
-                        Some((
-                            std::net::SocketAddr::new(r.parse().ok()?, *rp),
-                            std::net::SocketAddr::new(l.parse().ok()?, *lp),
-                        ))
+                    .map(|&(r, rp, l, lp)| {
+                        (
+                            std::net::SocketAddr::new(r, rp),
+                            std::net::SocketAddr::new(l, lp),
+                        )
                     })
                     .collect(),
             );
@@ -347,6 +368,7 @@ pub fn capture(
     let mut paused = false;
     let mut pids = HashSet::new();
     let mut owners = HashSet::new();
+    let mut table = Vec::new();
     let mut v6flows = Vec::new();
     let mut counts = [0u64; 2];
     let mut errors = 0;
@@ -380,7 +402,7 @@ pub fn capture(
             retry_at = now + Duration::from_millis(25);
         }
         if now >= refresh {
-            let snapshot = game_pids().and_then(|p| owned(&p).map(|o| (p, o)));
+            let snapshot = game_pids().and_then(|p| read_owners(&p, &mut table).map(|o| (p, o)));
             (pids, owners) = match snapshot {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -395,11 +417,7 @@ pub fn capture(
                 m.watch_connections(!pids.is_empty());
             }
             filter(monitor.as_ref(), &owners);
-            v6flows = owners
-                .iter()
-                .filter(|k| k.0.contains(':'))
-                .cloned()
-                .collect();
+            v6flows = owners.iter().filter(|k| k.0.is_ipv6()).copied().collect();
             sessions.retain(|k, s| {
                 let keep = owners.contains(k);
                 if !keep {
@@ -452,6 +470,13 @@ pub fn capture(
                 summary +=
                     &format!("\r\n连接表读取失败 {table_errors} 次    补充源队列丢包 {drops} 个");
             }
+            let [_, _, v4, v6] = topology(&owners);
+            if v4 + v6 > 0 {
+                summary += &format!("\r\n本机代理或回环连接    IPv4 {v4}    IPv6 {v6}");
+                if v6 > 0 && !sessions.keys().any(|x| x.0.is_loopback() && x.0.is_ipv6()) {
+                    summary += "    IPv6 仅确认连接，未确认载荷";
+                }
+            }
             if !owners.is_empty() && stats.frames == 0 && start.elapsed().as_secs() > 10 {
                 summary += "\r\n尚未解出游戏握手。请在采集后重连。若使用本机代理，可尝试 F1 回环兼容或画面识别。";
             }
@@ -488,7 +513,7 @@ pub fn capture(
         let may_refresh = now >= retry_at;
         let mut rediscover = |owners: &mut HashSet<Flow>, v6flows: &mut Vec<Flow>| -> bool {
             retry_at = now + Duration::from_millis(25);
-            match owned(&pids) {
+            match read_owners(&pids, &mut table) {
                 Ok(found) => *owners = found,
                 Err(_) => {
                     table_errors += 1;
@@ -497,19 +522,20 @@ pub fn capture(
                 }
             }
             filter(monitor.as_ref(), owners);
-            *v6flows = owners
-                .iter()
-                .filter(|k| k.0.contains(':'))
-                .cloned()
-                .collect();
+            *v6flows = owners.iter().filter(|k| k.0.is_ipv6()).copied().collect();
             !owners.is_empty()
         };
         let raw = if let Some(raw) = packet {
             burst += 1;
             raw
         } else {
+            let d = if burst >= 32 {
+                source.try_poll()?
+            } else {
+                source.poll()?
+            };
             burst = 0;
-            let Some(d) = source.poll()? else { continue };
+            let Some(d) = d else { continue };
             if pids.is_empty() {
                 continue;
             }
@@ -520,13 +546,14 @@ pub fn capture(
                         && usize::from(u16::from_be_bytes([d.data[4], d.data[5]])) + 40
                             == d.data.len()) =>
                 {
-                    match restore_v6(&d.data, l, r, &v6flows) {
+                    match restore_owned(&d.data, l, r, v6flows.iter().copied()) {
                         Some(raw) => raw,
                         None if may_refresh
                             && tcp_start(&d.data)
                             && rediscover(&mut owners, &mut v6flows) =>
                         {
-                            let Some(raw) = restore_v6(&d.data, l, r, &v6flows) else {
+                            let Some(raw) = restore_owned(&d.data, l, r, v6flows.iter().copied())
+                            else {
                                 continue;
                             };
                             raw
@@ -537,10 +564,11 @@ pub fn capture(
                 _ => d.data,
             }
         };
-        let Some((src, sp, dst, dp, seq, flags, at, end)) = tcp_header(&raw) else {
+        let Some((src, sp, dst, dp, seq, flags, at, end)) = tcp_view(&raw) else {
             continue;
         };
-        let direct = (src.clone(), sp, dst.clone(), dp);
+        let (src, dst) = (src.to_canonical(), dst.to_canonical());
+        let direct = (src, sp, dst, dp);
         let reverse = (dst, dp, src, sp);
         if !owners.contains(&direct)
             && !owners.contains(&reverse)
@@ -569,7 +597,7 @@ pub fn capture(
         if sessions.len() >= 64 && !sessions.contains_key(&k) {
             continue;
         }
-        let session = sessions.entry(k.clone()).or_insert_with(|| {
+        let session = sessions.entry(k).or_insert_with(|| {
             serial += 1;
             Session {
                 name: format!("{time:.6}-{serial}"),
@@ -798,6 +826,19 @@ pub fn relay(
 mod tests {
     use super::*;
     #[test]
+    fn count_native_and_mapped_local_paths_without_addresses() {
+        let src = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let flows = [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::1",
+            "192.0.2.1",
+            "2001:db8::1",
+        ]
+        .map(|ip| (ip.parse().unwrap(), 1234, src, 5000));
+        assert_eq!(topology(&flows.into()), [1, 1, 2, 1]);
+    }
+    #[test]
     fn raw_v6_discovery_only_on_syn_or_handshake() {
         let mut data = [0u8; 24];
         for end in 0..20 {
@@ -820,7 +861,7 @@ mod tests {
             let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
             let (_s, _) = l.accept().unwrap();
             let (r, b) = (c.peer_addr().unwrap(), c.local_addr().unwrap());
-            let key = (r.ip().to_string(), r.port(), b.ip().to_string(), b.port());
+            let key = (r.ip(), r.port(), b.ip(), b.port());
             assert!(owned(&[std::process::id()].into()).unwrap().contains(&key));
             assert!(!owned(&[0].into()).unwrap().contains(&key));
         }

@@ -1,9 +1,11 @@
 //! Bounded, stateless parsing. Keep the payload in the caller until process
 //! ownership has been checked. Never concatenate IP fragments as TCP segments.
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-fn ip6(bytes: &[u8]) -> String {
-    let addr = Ipv6Addr::from(<[u8; 16]>::try_from(bytes).unwrap());
+fn formatted(ip: IpAddr) -> String {
+    let IpAddr::V6(addr) = ip else {
+        return ip.to_string();
+    };
     // Match Python ipaddress / the ownership table for v4-mapped sockets.
     if addr.to_ipv4_mapped().is_some() {
         let parts = addr.segments();
@@ -17,6 +19,13 @@ pub type Header = (String, u16, String, u16, u32, u8, usize, usize);
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn tcp_header(raw: &[u8]) -> Option<Header> {
+    let (a, p, b, q, seq, flags, at, end) = tcp_view(raw)?;
+    Some((formatted(a), p, formatted(b), q, seq, flags, at, end))
+}
+pub type TcpView = (IpAddr, u16, IpAddr, u16, u32, u8, usize, usize);
+/// Retain binary addresses on the native path. Only legacy Python callers
+/// require textual addresses, including their mapped IPv6 spelling.
+pub fn tcp_view(raw: &[u8]) -> Option<TcpView> {
     if raw.len() < 40 {
         return None;
     }
@@ -59,10 +68,13 @@ pub fn tcp_header(raw: &[u8]) -> Option<Header> {
     }
     let (src, dst) = if raw[0] >> 4 == 4 {
         let ip =
-            |i: usize| Ipv4Addr::from(<[u8; 4]>::try_from(&raw[i..i + 4]).unwrap()).to_string();
+            |i: usize| IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&raw[i..i + 4]).unwrap()));
         (ip(12), ip(16))
     } else {
-        (ip6(&raw[8..24]), ip6(&raw[24..40]))
+        (
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&raw[8..24]).ok()?)),
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&raw[24..40]).ok()?)),
+        )
     };
     let seq = u32::from_be_bytes(raw[offset + 4..offset + 8].try_into().unwrap());
     Some((

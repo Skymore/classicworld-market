@@ -19,6 +19,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub upstream: SocketAddr,
     #[serde(default)]
+    pub fallback: Option<SocketAddr>,
+    #[serde(default)]
     pub dual_stack: bool,
 }
 impl Config {
@@ -30,6 +32,12 @@ impl Config {
                 SocketAddr::from(([127, 0, 0, 1], self.listen.port()))
             }
         })
+    }
+    pub fn targets(self) -> String {
+        match self.fallback {
+            Some(other) => format!("{}（仅连接失败时尝试 {}）", self.upstream, other),
+            None => self.upstream.to_string(),
+        }
     }
     pub fn endpoints(self) -> String {
         match self.sibling() {
@@ -47,6 +55,9 @@ impl Config {
             || !local(self.upstream)
             || self.listen == self.upstream
             || self.sibling() == Some(self.upstream)
+            || self.fallback.is_some_and(|v| {
+                !local(v) || v == self.listen || Some(v) == self.sibling() || v == self.upstream
+            })
             || (self.dual_stack
                 && self.listen.is_ipv4()
                 && self.listen.ip() != std::net::Ipv4Addr::LOCALHOST)
@@ -105,8 +116,24 @@ impl Pipe {
             dst.write_all(&buf[..n])?;
         }
     }
-    fn connect(self, client: TcpStream, addr: SocketAddr) -> io::Result<()> {
-        let remote = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    fn connect(
+        self,
+        client: TcpStream,
+        addr: SocketAddr,
+        fallback: Option<SocketAddr>,
+        failovers: &AtomicUsize,
+    ) -> io::Result<()> {
+        // Only dial the user-confirmed alternate before reading any client
+        // bytes. A disconnect, proxy refusal, or partial write is terminal.
+        let remote = match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(socket) => socket,
+            Err(e) => {
+                let Some(other) = fallback else { return Err(e) };
+                let socket = TcpStream::connect_timeout(&other, Duration::from_secs(3))?;
+                failovers.fetch_add(1, Ordering::Relaxed);
+                socket
+            }
+        };
         for s in [&client, &remote] {
             s.set_nodelay(true)?;
             s.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -127,6 +154,8 @@ impl Pipe {
 pub struct Bridge {
     listeners: std::collections::VecDeque<TcpListener>,
     upstream: SocketAddr,
+    fallback: Option<SocketAddr>,
+    failovers: Arc<AtomicUsize>,
     seq: u64,
     alive: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
@@ -143,6 +172,7 @@ impl Bridge {
     }
     fn bound(listener: TcpListener, config: Config) -> Result<Self> {
         let mut bridge = Self::new(listener, config.upstream)?;
+        bridge.fallback = config.fallback;
         if let Some(addr) = config.sibling() {
             // Both must bind or neither. Never fall back to a wildcard.
             let other = TcpListener::bind(addr)?;
@@ -157,6 +187,8 @@ impl Bridge {
         Ok(Self {
             listeners: [listener].into(),
             upstream,
+            fallback: None,
+            failovers: Default::default(),
             seq: 0,
             alive: Default::default(),
             dropped: Default::default(),
@@ -212,9 +244,11 @@ impl Bridge {
             forwarding_only: self.forwarding_only.clone(),
         };
         let target = self.upstream;
+        let fallback = self.fallback;
+        let failovers = self.failovers.clone();
         let failed = self.failed.clone();
         thread::Builder::new().spawn(move || {
-            if pipe.connect(s, target).is_err() {
+            if pipe.connect(s, target, fallback, &failovers).is_err() {
                 failed.fetch_add(1, Ordering::Relaxed);
             }
         })?;
@@ -225,10 +259,11 @@ impl Bridge {
     }
     pub fn summary(&self) -> String {
         format!(
-            "回环转接    连接 {}    拒绝或失败 {}    分析过载 {}",
+            "回环转接    连接 {}    拒绝或失败 {}    分析过载 {}    备用连接 {}",
             self.active(),
             self.failed.load(Ordering::Relaxed),
-            self.dropped.load(Ordering::Relaxed)
+            self.dropped.load(Ordering::Relaxed),
+            self.failovers.load(Ordering::Relaxed)
         )
     }
     pub fn poll(&mut self) -> Result<Option<Chunk>> {
@@ -273,12 +308,45 @@ pub fn check_loopback() -> Result<()> {
             "socks5",
             "connect-info",
             "socks5-name",
+            "connect-socks5",
+            "socks5-connect",
         ] {
             exercise(first, last, mode, false)?;
             exercise(first, last, mode, true)?;
         }
     }
-    concurrent()
+    concurrent()?;
+    failover()
+}
+fn failover() -> Result<()> {
+    // An existing outbound socket reserves a port without a listener.
+    let held = TcpListener::bind("[::1]:0")?;
+    let idle = TcpStream::connect(held.local_addr()?)?;
+    let _peer = held.accept()?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let up = TcpListener::bind("127.0.0.1:0")?;
+    up.set_nonblocking(true)?;
+    let cfg = Config {
+        listen: listener.local_addr()?,
+        upstream: idle.local_addr()?,
+        fallback: Some(up.local_addr()?),
+        dual_stack: false,
+    }
+    .checked()?;
+    let mut b = Bridge::bound(listener, cfg)?;
+    let mut client = TcpStream::connect(cfg.listen)?;
+    b.accept(|l, p| live::verified(l, p, &[std::process::id()].into()))?;
+    client.write_all(b"ok")?;
+    let mut server = accept_test(&up)?;
+    server.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut buf = [0; 2];
+    server.read_exact(&mut buf)?;
+    if buf != *b"ok" || b.failovers.load(Ordering::Acquire) != 1 {
+        return Err("转接备用入口校验失败".into());
+    }
+    drop(client);
+    drop(server);
+    wait_closed(&b)
 }
 fn concurrent() -> Result<()> {
     let listener = TcpListener::bind("[::1]:0")?;
@@ -286,6 +354,7 @@ fn concurrent() -> Result<()> {
     let cfg = Config {
         listen: listener.local_addr()?,
         upstream: up.local_addr()?,
+        fallback: None,
         dual_stack: true,
     }
     .checked()?;
@@ -353,6 +422,7 @@ fn exercise(first: &str, last: &str, mode: &str, dual: bool) -> Result<()> {
     let config = Config {
         listen: addr,
         upstream: up.local_addr()?,
+        fallback: None,
         dual_stack: dual,
     }
     .checked()?;
@@ -407,6 +477,19 @@ fn exercise(first: &str, last: &str, mode: &str, dual: bool) -> Result<()> {
         "socks4" => {
             transfer(true, &[4, 1, 33, 52, 127, 0, 0, 1, 0])?;
             transfer(false, &[0, 90, 0, 0, 0, 0, 0, 0])?;
+        }
+        "connect-socks5" | "socks5-connect" => {
+            for http in [mode == "connect-socks5", mode != "connect-socks5"] {
+                if http {
+                    transfer(true, b"CONNECT localhost:8500 HTTP/1.1\r\n\r\n")?;
+                    transfer(false, b"HTTP/1.1 200 OK\r\n\r\n")?;
+                } else {
+                    transfer(true, &[5, 1, 0])?;
+                    transfer(false, &[5, 0])?;
+                    transfer(true, &[5, 1, 0, 1, 127, 0, 0, 1, 33, 52])?;
+                    transfer(false, &[5, 0, 0, 1, 127, 0, 0, 1, 33, 52])?;
+                }
+            }
         }
         "socks5-name" => {
             transfer(true, &[5, 1, 0])?;
@@ -473,6 +556,23 @@ fn wait_closed(b: &Bridge) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn alternate_is_loopback_only_and_not_either_listener() -> Result<()> {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"listen":"[::1]:2000","dual_stack":true,"upstream":"127.0.0.1:3000"}"#,
+        )?;
+        for addr in [
+            "127.0.0.1:2000",
+            "[::1]:2000",
+            "127.0.0.1:3000",
+            "[::1]:80",
+            "192.0.2.2:4444",
+        ] {
+            cfg.fallback = Some(addr.parse()?);
+            assert!(cfg.checked().is_err())
+        }
+        Ok(())
+    }
+    #[test]
     fn simultaneous_forwarding() -> Result<()> {
         concurrent()
     }
@@ -483,6 +583,7 @@ mod tests {
         let mut c = Config {
             listen,
             upstream: hold.local_addr()?,
+            fallback: None,
             dual_stack: true,
         };
         assert!(c.checked().is_err());
@@ -505,6 +606,7 @@ mod tests {
         ] {
             assert!(Config {
                 listen: addr.parse()?,
+                fallback: None,
                 dual_stack: false,
                 upstream: "127.0.0.1:7100".parse()?
             }

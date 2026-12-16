@@ -20,6 +20,96 @@ struct Row<'a> {
     n: Option<usize>,
     a: Option<&'a str>,
 }
+// Fast path only for the canonical server records emitted by the old
+// JSONL recorder. No general-purpose JSON shortcuts: any different spacing,
+// escapes, extra fields, commands, client metadata or bad hex fall back to
+// serde_json, retaining the same error classification and line boundaries.
+fn recorded_server<'a>(line: &'a [u8], out: &mut Vec<u8>) -> Option<Row<'a>> {
+    let line = line.strip_suffix(b"\n")?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let raw = line.strip_prefix(b"{\"t\": ")?;
+    if raw.get(10) != Some(&b'.') || raw[0] == b'0' {
+        return None;
+    }
+    let mut millis = 0u64;
+    for &c in &raw[..10] {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        millis = millis * 10 + u64::from(c - b'0');
+    }
+    let mut end = 11;
+    for _ in 0..3 {
+        millis *= 10;
+        let &c = raw.get(end)?;
+        if c.is_ascii_digit() {
+            millis += u64::from(c - b'0');
+            end += 1
+        }
+    }
+    if end == 11 {
+        return None;
+    }
+    let raw = raw[end..].strip_prefix(b", \"s\": \"")?;
+    let s = raw.get(..12)?;
+    if !s.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let body = raw[12..]
+        .strip_prefix(b"\", \"h\": \"")?
+        .strip_suffix(b"}")?;
+    let (hex, n) = if let Some(h) = body.strip_suffix(b"\"") {
+        (h, None)
+    } else {
+        let (&digit, other) = body.split_last()?;
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        (
+            other.strip_suffix(b"\", \"n\": ")?,
+            Some(usize::from(digit - b'0')),
+        )
+    };
+    if !(4..=131070).contains(&hex.len()) || !unhex(hex, out) {
+        return None;
+    }
+    // The numerator is an exact integer below 10^13. A single correctly
+    // rounded division reproduces the original decimal timestamp.
+    Some(Row {
+        t: millis as f64 / 1000.,
+        s: Some(std::str::from_utf8(s).ok()?),
+        h: Some(std::str::from_utf8(hex).ok()?),
+        n,
+        c: None,
+        i: None,
+        a: None,
+    })
+}
+#[test]
+fn canonical_server_is_identical_to_json() {
+    let mut buf = vec![];
+    for t in [
+        "1000000000.0",
+        "1780000000.1",
+        "1780000000.01",
+        "1780000000.073",
+        "9999999999.999",
+    ] {
+        for suffix in ["}\n", ", \"n\": 3}\r\n"] {
+            let line = format!("{{\"t\": {t}, \"s\": \"abcdef123456\", \"h\": \"00ffA1\"{suffix}");
+            let row = recorded_server(line.as_bytes(), &mut buf).unwrap();
+            let old: Row = serde_json::from_str(&line).unwrap();
+            assert_eq!(old.t.to_bits(), row.t.to_bits());
+            assert_eq!((old.s, old.h, old.n), (row.s, row.h, row.n));
+            assert_eq!(buf, [0, 255, 161]);
+            for i in 0..line.len() {
+                let mut b = line.as_bytes().to_vec();
+                b[i] = 0;
+                assert!(recorded_server(&b, &mut buf).is_none())
+            }
+        }
+    }
+}
 pub fn run(path: &Path, stats: &mut Stats) -> Result<()> {
     run_with_progress(path, stats, |_| true)
 }
@@ -72,7 +162,64 @@ fn all_hex_bytes_match_reference() {
         }
     }
 }
-type States = HashMap<String, (f64, State)>;
+// Consecutive frames normally share one connection. Cache its stable slot
+// rather than hashing a long session name two or three times per packet.
+#[derive(Default)]
+struct Sessions {
+    names: HashMap<String, usize>,
+    slots: Vec<(f64, State)>,
+    last: Option<(String, usize)>,
+}
+impl Sessions {
+    fn state(&mut self, name: &str, t: f64) -> &mut State {
+        let slot = match &self.last {
+            Some((last, i)) if last == name => *i,
+            _ => {
+                let i = if let Some(&i) = self.names.get(name) {
+                    i
+                } else {
+                    let i = if self.slots.len() < 128 {
+                        self.slots.push((t, State::default()));
+                        self.slots.len() - 1
+                    } else {
+                        let (old, &i) = self
+                            .names
+                            .iter()
+                            .min_by(|a, b| self.slots[*a.1].0.total_cmp(&self.slots[*b.1].0))
+                            .unwrap();
+                        let old = old.clone();
+                        self.names.remove(&old);
+                        self.slots[i] = (t, State::default());
+                        i
+                    };
+                    self.names.insert(name.to_owned(), i);
+                    i
+                };
+                let (last, slot) = self.last.get_or_insert_with(Default::default);
+                last.clear();
+                last.push_str(name);
+                *slot = i;
+                i
+            }
+        };
+        let entry = &mut self.slots[slot];
+        entry.0 = t;
+        &mut entry.1
+    }
+}
+#[test]
+fn evicted_session_cannot_leak_state() {
+    let mut sessions = Sessions::default();
+    for t in 0..128 {
+        sessions.state(&t.to_string(), f64::from(t)).actor = Some(t);
+    }
+    assert_eq!(sessions.state("0", 129.).actor, Some(0));
+    assert!(sessions.state("new", 130.).actor.is_none());
+    assert_eq!(sessions.state("0", 131.).actor, Some(0));
+    assert!(sessions.state("1", 132.).actor.is_none());
+    assert_eq!(sessions.slots.len(), 128);
+}
+
 #[test]
 fn local_chart_and_totals_parity() -> Result<()> {
     let Some(file) = std::env::var_os("CW_REPLAY_SAMPLES") else {
@@ -114,7 +261,7 @@ pub fn run_files(
     progress: &mut impl FnMut(String) -> bool,
     mut index: Option<&mut crate::repair::Index>,
 ) -> Result<()> {
-    let mut states = States::new();
+    let mut states = Sessions::default();
     stats.ledgers.clear();
     let mut last = 0.;
     let mut tick = 0.;
@@ -172,7 +319,9 @@ pub fn run_files(
                 }
                 break;
             }
-            let Ok(r) = serde_json::from_slice::<Row>(&line) else {
+            let fast = recorded_server(&line, &mut d);
+            let decoded = fast.is_some();
+            let Some(r) = fast.or_else(|| serde_json::from_slice::<Row>(&line).ok()) else {
                 stats.rejected += 1;
                 if let Some(ix) = &mut index {
                     ix.gap(last, 2);
@@ -198,7 +347,7 @@ pub fn run_files(
                 }
                 continue;
             }
-            if !unhex(h.as_bytes(), &mut d) {
+            if !decoded && !unhex(h.as_bytes(), &mut d) {
                 stats.rejected += 1;
                 if let Some(ix) = &mut index {
                     ix.gap(last, 4);
@@ -209,26 +358,10 @@ pub fn run_files(
                 stats.tick(r.t);
                 tick = r.t;
             }
-            // Recordings can span hundreds of channel switches. Keep only the
-            // most recently active connection states, never the whole file.
-            if states.len() >= 128 && !states.contains_key(name) {
-                if let Some(oldest) = states
-                    .iter()
-                    .min_by(|a, b| (a.1).0.total_cmp(&(b.1).0))
-                    .map(|(k, _)| k.clone())
-                {
-                    states.remove(&oldest);
-                }
-            }
-            let entry = if states.contains_key(name) {
-                states.get_mut(name).unwrap()
-            } else {
-                states.entry(name.to_owned()).or_default()
-            };
-            entry.0 = r.t;
-            let st = &mut entry.1;
+            let st = states.state(name, r.t);
             let s = &mut *stats;
             let version = r.n.unwrap_or_default();
+            let mut prior = None;
             if r.c.unwrap_or(0) != 0 {
                 st.client(
                     s,
@@ -240,8 +373,16 @@ pub fn run_files(
                 let op = business::normalize(short(&d, 0), r.t, version, false);
                 d[..2].copy_from_slice(&op.to_le_bytes());
                 if let Some(ix) = &mut index {
+                    if op == 0x7e {
+                        prior = st.experience.map(|exp| (st.level, exp));
+                    }
                     if matches!(op, 0x1a6 | 0x1a9) && d.len() >= 512 {
-                        ix.snapshot(name, &d)
+                        ix.snapshot(name, &d);
+                        if st.actor.is_none() {
+                            if let Some(actor) = ix.adoption(name, r.t) {
+                                s.saved_reconnect(actor);
+                            }
+                        }
                     }
                 }
                 if let Some(v) = st.server(s, name, r.t, &d) {
@@ -251,7 +392,10 @@ pub fn run_files(
                 }
             }
             if let Some(ix) = &mut index {
-                ix.observe(name, st, r.t)
+                ix.observe(name, st, r.t);
+                if let Some((_, old)) = prior.filter(|(level, _)| *level == st.level) {
+                    ix.confirmed_gain(st, r.t, old);
+                }
             }
         }
     }

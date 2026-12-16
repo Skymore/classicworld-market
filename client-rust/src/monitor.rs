@@ -47,21 +47,32 @@ struct Filter {
     discover: bool,
     changed: bool,
     dropped: u64,
+    probe: Option<[bool; 2]>,
 }
 static FILTER: Mutex<Option<Filter>> = Mutex::new(None);
 static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 fn view(d: &[u8]) -> Option<(&[u8], Endpoints, bool)> {
-    for at in [0, 14, 18, 22] {
+    for at in [0, 4, 14, 18, 22] {
         let Some(raw) = d.get(at..) else { break };
-        if at != 0 && !matches!(d[at - 2..at], [8, 0] | [0x86, 0xdd]) {
+        // A null loopback link uses a four-byte address family rather
+        // than an Ethernet header. Validate both it and the IP version.
+        if at == 4
+            && !matches!(
+                (&d[..4], raw.first().map(|v| v >> 4)),
+                ([2, 0, 0, 0], Some(4)) | ([23, 0, 0, 0], Some(6))
+            )
+        {
             continue;
         }
-        if let Some((a, p, b, q, _, flags, _, end)) = crate::ip::tcp_header(raw) {
+        if at > 4 && !matches!(d[at - 2..at], [8, 0] | [0x86, 0xdd]) {
+            continue;
+        }
+        if let Some((a, p, b, q, _, flags, _, end)) = crate::ip::tcp_view(raw) {
             return Some((
                 &raw[..end],
                 (
-                    SocketAddr::new(a.parse().ok()?, p),
-                    SocketAddr::new(b.parse().ok()?, q),
+                    SocketAddr::new(a.to_canonical(), p),
+                    SocketAddr::new(b.to_canonical(), q),
                 ),
                 flags & 2 != 0,
             ));
@@ -90,6 +101,23 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
         return;
     };
     let bytes = std::slice::from_raw_parts(d.data.add(d.offset as usize), d.len as usize);
+    if let Some(seen) = &mut f.probe {
+        // Self-test only: detect the two constant loopback markers before
+        // parsing link/IP headers. Never export or cache any bytes here.
+        if let Some(&(a, b)) = f.flows.iter().next() {
+            for (i, (src, dst, marker)) in [
+                (a, b, b"cw-local-client-test"),
+                (b, a, b"cw-local-server-test"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if !seen[i] && test_marker(bytes, src.port(), dst.port(), *marker) {
+                    seen[i] = true
+                }
+            }
+        }
+    }
     let Some((raw, (a, b), syn)) = view(bytes) else {
         return;
     };
@@ -101,6 +129,21 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
         // Only a bit, no address or bytes of an unowned connection.
         f.changed = true;
     }
+}
+fn test_marker(bytes: &[u8], src: u16, dst: u16, marker: &[u8]) -> bool {
+    if !bytes.ends_with(marker) {
+        return false;
+    }
+    let end = bytes.len() - marker.len();
+    (20..=60).step_by(4).any(|size| {
+        if size > end {
+            return false;
+        }
+        let t = &bytes[end - size..end];
+        t[..2] == src.to_be_bytes()
+            && t[2..4] == dst.to_be_bytes()
+            && usize::from(t[12] >> 4) * 4 == size
+    })
 }
 pub struct Monitor {
     lib: H,
@@ -125,9 +168,38 @@ impl Monitor {
     pub fn set(&self, flows: HashSet<Endpoints>) {
         if let Ok(mut g) = FILTER.lock() {
             if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
+                f.probe = None;
                 f.flows = flows
             }
         }
+    }
+    pub fn probe_local(
+        &self,
+        client: &std::net::TcpStream,
+        server: &std::net::TcpStream,
+    ) -> std::io::Result<()> {
+        let a = client.local_addr()?;
+        let b = server.local_addr()?;
+        if !a.ip().is_loopback()
+            || a.ip() != b.ip()
+            || client.peer_addr()? != b
+            || server.peer_addr()? != a
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if let Ok(mut g) = FILTER.lock() {
+            if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
+                f.flows = [(a, b)].into();
+                f.probe = Some([false; 2])
+            }
+        }
+        Ok(())
+    }
+    pub fn probe_seen(&self) -> Option<[bool; 2]> {
+        FILTER
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|f| f.id == self.id).and_then(|f| f.probe))
     }
     pub fn watch_connections(&self, on: bool) {
         if let Ok(mut g) = FILTER.lock() {
@@ -210,6 +282,7 @@ impl Monitor {
                     discover: false,
                     changed: false,
                     dropped: 0,
+                    probe: None,
                 });
             }
             checked("initialize", init(0x10000, null_mut(), &mut m.handle))?;
@@ -281,5 +354,27 @@ impl Drop for Monitor {
             }
             FreeLibrary(self.lib);
         }
+    }
+}
+
+#[test]
+fn loopback_envelope_and_fixed_probe() {
+    let mut v = vec![0u8; 84];
+    v[0] = 23;
+    v[4] = 0x60;
+    v[9] = 40;
+    v[10] = 6;
+    v[27] = 1;
+    v[43] = 1;
+    v[44..48].copy_from_slice(&[0, 50, 0, 51]);
+    v[56] = 0x50;
+    v[64..].copy_from_slice(b"cw-local-server-test");
+    assert_eq!(view(&v).unwrap().0.len(), 80);
+    assert!(test_marker(&v, 50, 51, b"cw-local-server-test"));
+    assert!(!test_marker(&v, 51, 50, b"cw-local-server-test"));
+    v[0] = 2;
+    assert!(view(&v).is_none());
+    for end in 0..v.len() {
+        assert!(view(&v[..end]).is_none())
     }
 }

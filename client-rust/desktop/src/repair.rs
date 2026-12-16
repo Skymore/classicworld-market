@@ -20,8 +20,28 @@ pub struct Index {
     sessions: HashMap<String, (u32, String, u16)>,
     spans: HashMap<u32, (f64, f64)>,
     starts: Vec<(f64, usize, String)>,
+    cursor: usize,
+    replayed: HashMap<usize, f64>,
+    windows: Vec<Window>,
+    latest_end: Vec<f64>,
+    subtotals: HashMap<usize, Subtotal>,
+    replay_windows: HashMap<u32, (f64, f64, usize)>,
     ends: Vec<(f64, usize, f64)>,
     evidence: HashMap<usize, Option<Facts>>,
+}
+// An old summary may end ten minutes after its last active segment.
+// These bounded windows provide independent evidence, never a new run.
+struct Window {
+    row: usize,
+    start: f64,
+    end: f64,
+    map: u32,
+}
+#[derive(Default)]
+struct Subtotal {
+    xp: u64,
+    gains: u64,
+    shared: u64,
 }
 #[derive(Clone)]
 struct Facts {
@@ -46,10 +66,75 @@ impl Index {
                 Value::Number(n) => n.to_string(),
                 _ => String::new(),
             };
+            // Identity-only repairs do not turn a live record into a
+            // ReplayTracker output (see grind_history_repair.apply_identities).
+            if r["replay_version"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('r'))
+            {
+                ix.replayed.insert(i, b);
+            }
+            if !ix.replayed.contains_key(&i) && r["gaps"].as_u64().unwrap_or(0) == 0 {
+                if let Some(parts) = r["segments"]
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 128)
+                {
+                    let mut prior = a - 0.002;
+                    let windows = parts
+                        .iter()
+                        .map(|seg| {
+                            let start = seg["started_at"].as_f64()?;
+                            let end = start + seg["active_seconds"].as_f64()?;
+                            let map = u32::try_from(seg["map_id"].as_u64()?).ok()?;
+                            if start < prior || end <= start || end > b + 0.51 {
+                                return None;
+                            }
+                            prior = end;
+                            Some(Window {
+                                row: i,
+                                start,
+                                end,
+                                map,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(parts) = windows {
+                        ix.windows.extend(parts)
+                    }
+                }
+            }
             ix.starts.push((a, i, key));
             ix.ends.push((b, i, a));
         }
+        ix.windows.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut longest = 0_f64;
+        for w in &ix.windows {
+            longest = longest.max(w.end);
+            ix.latest_end.push(longest);
+        }
         ix.starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Frame timestamps have millisecond precision. A persisted end may
+        // trail the next record’s first frame within that same millisecond.
+        // Flush before that frame, or finish() discards its staged rewards.
+        // Require one matching owner and one unambiguous later start.
+        let mut keys = vec![""; rows.len()];
+        for (_, i, key) in &ix.starts {
+            keys[*i] = key
+        }
+        for (end, i, begin) in &mut ix.ends {
+            let key = keys[*i];
+            if key.is_empty() {
+                continue;
+            }
+            let at = ix.starts.partition_point(|x| x.0 <= *end - 0.001);
+            let mut matches = ix.starts[at..]
+                .iter()
+                .take_while(|x| x.0 <= *end)
+                .filter(|(t, j, k)| *j != *i && *t > *begin && k == key);
+            if let Some((start, _, _)) = matches.next().filter(|_| matches.next().is_none()) {
+                *end = *start;
+            }
+        }
         ix.ends.sort_by(|a, b| b.0.total_cmp(&a.0));
         ix
     }
@@ -94,13 +179,25 @@ impl Index {
         let span = self.spans.entry(*actor).or_insert((t, t));
         span.0 = span.0.min(t);
         span.1 = span.1.max(t);
-        let start = self.starts.partition_point(|r| r.0 < t - 0.002);
-        for (time, i, k) in &self.starts[start..] {
+        // Walk once in chronological order; overlapping gzip files can
+        // jump backwards, in which case binary search relocates the cursor.
+        let bound = t - 0.002;
+        if self.cursor > 0 && self.starts[self.cursor - 1].0 >= bound {
+            self.cursor = self.starts.partition_point(|r| r.0 < bound)
+        } else {
+            while self.starts.get(self.cursor).is_some_and(|r| r.0 < bound) {
+                self.cursor += 1;
+            }
+        }
+        for (time, i, k) in &self.starts[self.cursor..] {
             if *time > t + 0.002 {
                 break;
             }
             if !k.is_empty() && k != key && *k != actor.to_string() {
                 continue;
+            }
+            if let Some(end) = self.replayed.get(i) {
+                self.replay_windows.insert(*actor, (*time, *end, *i));
             }
             self.evidence
                 .entry(*i)
@@ -121,6 +218,44 @@ impl Index {
                     })
                 });
         }
+    }
+    pub fn confirmed_gain(&mut self, st: &State, t: f64, old: u64) {
+        let (Some(actor), Some((_, map)), Some(total)) = (st.actor, st.location, st.experience)
+        else {
+            return;
+        };
+        let Some(delta) = total.checked_sub(old).filter(|n| *n > 0) else {
+            return;
+        };
+        let lo = self.latest_end.partition_point(|end| *end <= t);
+        let mut candidates = self.windows[lo..]
+            .iter()
+            .take_while(|w| w.start <= t + 0.0005)
+            .filter(|w| {
+                w.map == map
+                    && t < w.end
+                    && self
+                        .evidence
+                        .get(&w.row)
+                        .is_some_and(|f| f.as_ref().is_some_and(|f| f.actor == actor))
+            })
+            .map(|w| w.row);
+        let Some(i) = candidates.next() else { return };
+        if let Some(other) = candidates.next() {
+            for row in [i, other].into_iter().chain(candidates) {
+                self.subtotals.entry(row).or_default().shared += 1;
+            }
+        } else {
+            let item = self.subtotals.entry(i).or_default();
+            item.gains += 1;
+            item.xp = item.xp.saturating_add(delta);
+        }
+    }
+    pub fn adoption(&self, name: &str, t: f64) -> Option<u32> {
+        let (actor, key, _) = self.sessions.get(name)?;
+        let &(a, b, i) = self.replay_windows.get(actor)?;
+        let f = self.evidence.get(&i)?.as_ref()?;
+        (a < t && t < b && f.actor == *actor && f.key == *key).then_some(*actor)
     }
     pub fn advance(&mut self, stats: &mut Stats, t: f64) {
         while self.ends.last().is_some_and(|r| r.0 <= t) {
@@ -181,6 +316,7 @@ struct Report {
     equal_totals: usize,
     aligned_segments: usize,
     manual_bridge_notes: usize,
+    before_r7: usize,
     balance_bridge_notes: usize,
     idle_coin_notes: usize,
     review_only: usize,
@@ -337,6 +473,28 @@ fn restore(row: &mut Value, f: &Facts) -> bool {
     }
     changed
 }
+// r7 introduced snapshot EXP bridging. Only documented legacy revisions
+// without an explicit bridge field use the pre-r7 comparison. Keep the
+// current replay and reconstructed gross/net totals intact for inspection.
+fn predates_exp_bridge(r: &Value) -> bool {
+    if r.get("exp_bridged").is_some() {
+        return false;
+    }
+    let Some(version) = r
+        .get("replay_version")
+        .or_else(|| r.get("identity_replay_version"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let Some((rev, date)) = version.split_once('-') else {
+        return false;
+    };
+    matches!(rev, "r1" | "r2" | "r3" | "r4" | "r5" | "r6")
+        && date.len() == 10
+        && date.starts_with("2026-11-")
+        && date[8..].parse::<u8>().is_ok_and(|v| (1..=21).contains(&v))
+}
 fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: &mut Report) {
     // Each lookup is limited to one actor and the original time window.
     let mut runs = HashMap::<u32, Vec<_>>::new();
@@ -357,6 +515,8 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                 "replay_notes",
                 "replay_status",
                 "replay_delta",
+                "legacy_comparison",
+                "segment_check",
                 "review_only",
             ] {
                 record.remove(key);
@@ -416,7 +576,18 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                         r["rebuilt_parts"] = json!(pieces);
                         report.split += 1;
                     }
-                    if r["exp"].as_i64() == Some(run.net_exp())
+                    let mut net = run.net_exp();
+                    if run.bridged > 0 && predates_exp_bridge(r) {
+                        if let Some(before) = i64::try_from(run.bridged)
+                            .ok()
+                            .and_then(|n| net.checked_sub(n))
+                        {
+                            r["legacy_comparison"] = json!({"exp_net":before,"excluded_bridge":run.bridged,"policy":"pre_r7"});
+                            report.before_r7 += 1;
+                            net = before;
+                        }
+                    }
+                    if r["exp"].as_i64() == Some(net)
                         && [("mesos", run.mesos), ("kills", run.kills)]
                             .iter()
                             .all(|(k, n)| r[*k].as_u64() == Some(*n))
@@ -471,7 +642,13 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
 fn difference(row: &Value, report: &mut Report) -> (Option<Value>, Vec<&'static str>) {
     let r = &row["rebuilt"];
     let mut notes = vec![];
-    let diff = |new: &str, old: &str| r[new].as_i64()?.checked_sub(row[old].as_i64()?);
+    let diff = |new: &str, old: &str| {
+        row["legacy_comparison"]
+            .get(new)
+            .unwrap_or(&r[new])
+            .as_i64()?
+            .checked_sub(row[old].as_i64()?)
+    };
     let (Some(x), Some(m), Some(k)) = (
         diff("exp_net", "exp"),
         diff("mesos", "mesos"),
@@ -613,12 +790,21 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
         if legacy_pause {
             report.manual_bridge_notes += 1;
         }
+        let before_r7 = row["legacy_comparison"]["policy"] == "pre_r7";
         if r.is_object()
-            && row["exp"] == r["exp_net"]
+            && row["exp"]
+                == *row["legacy_comparison"]
+                    .get("exp_net")
+                    .unwrap_or(&r["exp_net"])
             && row["mesos"] == r["mesos"]
             && row["kills"] == r["kills"]
         {
-            if legacy_pause {
+            if before_r7 {
+                row["replay_notes"] = json!([format!(
+                    "按 r7 之前规则核对一致，当前规则另含 {} 重连经验",
+                    r["bridged"]
+                )]);
+            } else if legacy_pause {
                 row["replay_notes"] =
                     json!(["按旧版规则对照了手动暂停期间的重连经验，新版实时统计不计入"]);
             }
@@ -627,6 +813,9 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
         let (delta, mut flags) = difference(row, report);
         if legacy_pause {
             flags.push("旧版重算含手动暂停期间的重连经验");
+        }
+        if before_r7 {
+            flags.push("按 r7 之前规则对照，不含重连补记");
         }
         let mut review_only = false;
         if let Some(status) = row["replay_status"].as_str() {
@@ -659,7 +848,20 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
         if flags.is_empty() {
             flags.push("原始事件和场次边界待核对")
         }
+        let check = index.subtotals.get(&i).map(|e| {
+            if e.shared != 0 {
+                flags.push("部分经验事件落在多个旧分段，已从核对小计排除");
+            }
+            let same = e.gains > 0 && e.shared == 0 && row["exp"] == e.xp;
+            if same {
+                flags.push("分段内同级经验增量与原值相等，仅核对经验");
+            }
+            json!({"xp":e.xp,"events":e.gains,"ambiguous":e.shared,"same_exp":same})
+        });
         let notes = json!(flags);
+        if let Some(check) = check {
+            row["segment_check"] = check;
+        }
         row["replay_notes"] = notes;
         if let Some(v) = delta {
             row["replay_delta"] = v
@@ -771,6 +973,76 @@ mod tests {
                     .any(|&(j, k, x, _)| i != j && k == key && (x - a).abs() <= 0.002)
             );
         }
+    }
+    #[test]
+    fn segment_evidence_excludes_shared_events_and_wrong_maps() {
+        let old = |t: f64| json!({"started_at":t,"ended_at":800.,"segments":[{"started_at":t,"active_seconds":30.,"map_id":5}]});
+        let mut ix = Index::new(&[old(10.), old(30.)]);
+        ix.sessions.insert("s".into(), (1, "same".into(), 10));
+        let mut st = State::default();
+        st.actor = Some(1);
+        st.location = Some((1, 5));
+        st.experience = Some(50);
+        for t in [10., 30.] {
+            ix.observe("s", &st, t);
+            ix.confirmed_gain(&st, t, 30);
+        }
+        ix.confirmed_gain(&st, 70., 0);
+        st.location = Some((1, 6));
+        ix.confirmed_gain(&st, 50., 20);
+        assert_eq!((ix.subtotals[&0].xp, ix.subtotals[&0].shared), (20, 1));
+        assert_eq!((ix.subtotals[&1].xp, ix.subtotals[&1].shared), (0, 1));
+    }
+    #[test]
+    fn identity_repair_is_not_a_tracker_replay() {
+        for full in [false, true] {
+            let mut row = json!({"started_at":10.,"ended_at":100.,"character":{"key":"actor"},"identity_replay_version":"r4-2026-11-17"});
+            if full {
+                row["replay_version"] = "r21-2026-12-14".into();
+            }
+            let mut index = Index::new(&[row]);
+            index
+                .sessions
+                .insert("s".to_owned(), (22, "actor".to_owned(), 10));
+            let mut st = State::default();
+            st.actor = Some(22);
+            st.location = Some((1, 456));
+            index.observe("s", &st, 80.);
+            index.observe("s", &st, 10.);
+            assert_eq!(index.adoption("s", 30.), full.then_some(22));
+            assert!(index.adoption("s", 100.).is_none());
+            assert!(index.adoption("other", 30.).is_none());
+        }
+    }
+    #[test]
+    fn old_bridge_policy_requires_positive_revision_evidence() {
+        assert!(predates_exp_bridge(
+            &json!({"identity_replay_version":"r4-2026-11-17"})
+        ));
+        for r in [
+            json!({}),
+            json!({"identity_replay_version":"0.7.21"}),
+            json!({"replay_version":"r7-2026-11-22","identity_replay_version":"r4-2026-11-17"}),
+            json!({"replay_version":"r5-2026-11-19","exp_bridged":0}),
+        ] {
+            assert!(!predates_exp_bridge(&r))
+        }
+    }
+    #[test]
+    fn sub_ms_end_is_closed_before_first_frame_only_for_unique_owner() {
+        let row = |key: &str, start: f64, end: f64| json!({"character":{"key":key},"started_at":start,"ended_at":end});
+        let cut = |key: &str, end: f64, rest: &[Value]| {
+            let mut v = vec![row(key, 1., end)];
+            v.extend_from_slice(rest);
+            Index::new(&v).ends.iter().find(|x| x.1 == 0).unwrap().0
+        };
+        let next = row("a", 100., 500.);
+        let single = std::slice::from_ref(&next);
+        assert_eq!(cut("a", 100.00094, single), 100.);
+        assert_eq!(cut("b", 100.00094, single), 100.00094);
+        assert_eq!(cut("a", 100.002, single), 100.002);
+        assert_eq!(cut("a", 100.00094, &[next.clone(), next]), 100.00094);
+        assert_eq!(cut("", 100.00094, &[row("", 100., 500.)]), 100.00094);
     }
     #[test]
     fn signed_reconciliation_never_mutates_totals() {

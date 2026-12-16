@@ -160,6 +160,7 @@ fn read_saved(path: &Path) -> Result<Saved> {
                 | "r26-2026-12-15"
                 | "r27-2026-12-15"
                 | "r28-2026-12-15"
+                | "r29-2026-12-15"
         )
     {
         return Err("摘要版本不同，请用录像重算".into());
@@ -187,7 +188,10 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
                 .map(str::to_owned)
                 .unwrap_or_else(|| row["map_id"].to_string());
             let candidate = &row["rebuilt"];
-            let exp = candidate.get("exp_net").unwrap_or(&candidate["exp"]);
+            let exp = row["legacy_comparison"]
+                .get("exp_net")
+                .or_else(|| candidate.get("exp_net"))
+                .unwrap_or(&candidate["exp"]);
             let state = if !candidate.is_object() {
                 "保留原记录"
             } else if row["review_only"] == true {
@@ -209,6 +213,13 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
                         .filter_map(serde_json::Value::as_str)
                         .collect::<Vec<_>>()
                         .join(" · ")
+                );
+            }
+            if let Some(v) = row.get("segment_check") {
+                let _ = write!(
+                    text,
+                    "旧分段核对    同级经验增加 {}    计入 {} 次    重叠未计 {} 次（仅供参考）\r\n",
+                    v["xp"], v["events"], v["ambiguous"]
                 );
             }
             if let Some(parts) = row["rebuilt_parts"].as_array() {

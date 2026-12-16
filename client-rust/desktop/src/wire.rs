@@ -82,6 +82,31 @@ pub fn initial(data: &[u8]) -> bool {
             .any(|p| data.starts_with(p) || p.starts_with(data))
 }
 fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
+    let mut at = 0;
+    for _ in 0..2 {
+        let Some(n) = proxy_prefix(&data[at..])? else {
+            return Ok(None);
+        };
+        if n == 0 {
+            break;
+        }
+        at += n;
+        if at > 8192 {
+            return Err("proxy header limit");
+        }
+        if data.len() < at {
+            return Ok(None);
+        }
+    }
+    if data.len() < at + 21 {
+        return Ok(None);
+    }
+    if data[at..at + 11] != *GREETING {
+        return Err("unknown greeting");
+    }
+    Ok(Some(at))
+}
+fn proxy_prefix(data: &[u8]) -> Decode<Option<usize>> {
     let at = match data.first() {
         Some(0) => {
             if data.len() < 8 {
@@ -126,12 +151,6 @@ fn greeting_at(data: &[u8]) -> Decode<Option<usize>> {
         }
         _ => 0,
     };
-    if data.len() < at + 21 {
-        return Ok(None);
-    }
-    if data[at..at + 11] != *GREETING {
-        return Err("unknown greeting");
-    }
     Ok(Some(at))
 }
 #[derive(Default)]

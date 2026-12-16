@@ -113,7 +113,7 @@ mod probe {
         let a = client.local_addr()?;
         let b = server.local_addr()?;
         if let Some(m) = mon {
-            m.set([(a, b)].into());
+            m.probe_local(&client, &server)?;
         }
         // Fixed SOCKS5 no-auth conversation for a self-owned loopback pair.
         // No incoming request can select a destination.
@@ -199,7 +199,7 @@ mod probe {
                 }
             }
         }
-        *detail = json!({"winsock":seen,"pktmon":other,"marker_delivered":markers});
+        *detail = json!({"winsock":seen,"pktmon":other,"pktmon_before_parse":mon.and_then(Monitor::probe_seen),"marker_delivered":markers});
         if let Some(test) = tcp6 {
             match test {
                 Ok(socket) => {
@@ -318,7 +318,67 @@ mod probe {
         }
         Ok(json!({"connected":true,"winsock":seen,"pktmon":packets}))
     }
+    fn local_binding(indexed: bool, v6_only: bool) -> io::Result<serde_json::Value> {
+        let s = super::native::loopback6(indexed, v6_only)?;
+        let host = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+        let (mut c, mut p) = link(host)?;
+        let (a, b) = (c.local_addr()?, p.local_addr()?);
+        let mut exact = [false; 2];
+        let mut delivered = [false; 2];
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 65535];
+        let mut data = [0; 20];
+        c.write_all(UP)?;
+        p.read_exact(&mut data)?;
+        check(&data, UP)?;
+        p.write_all(DOWN)?;
+        c.read_exact(&mut data)?;
+        check(&data, DOWN)?;
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until && exact != [true, true] {
+            match s.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let Some(peer) = from.as_socket().filter(|v| v.ip() == host) else {
+                        continue;
+                    };
+                    // SAFETY: the first n bytes are initialized by recv_from.
+                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                    for (i, pattern) in [UP, DOWN].iter().enumerate() {
+                        if bytes.windows(20).any(|w| w == *pattern) {
+                            delivered[i] = true;
+                            if identify(
+                                Datagram {
+                                    local: host,
+                                    sender: peer.ip(),
+                                    data: bytes.to_vec(),
+                                },
+                                a,
+                                b,
+                            ) == Some(i)
+                            {
+                                exact[i] = true;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(3))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(json!({"markers":delivered,"tcp":exact}))
+    }
     pub fn run() -> io::Result<bool> {
+        let mut alternatives = json!({});
+        for (name, indexed, v6_only) in [
+            ("address", false, false),
+            ("ipv6_only", false, true),
+            ("interface", true, false),
+            ("interface_ipv6_only", true, true),
+        ] {
+            alternatives[name] = local_binding(indexed, v6_only)
+                .unwrap_or_else(|e| json!({"error":e.raw_os_error()}));
+        }
         let monitor = Monitor::open();
         let mon = monitor.as_ref().ok();
         let mut src = Source::new()?;
@@ -348,6 +408,7 @@ mod probe {
             }
         }
         let mut report = json!({"ipv4":v4,"ipv6":v6,"loopback":loopback,"failed_binds":src.failed,"last_error":src.last_error,"cases":rows,"capture_pass":ok});
+        report["loopback6_bindings"] = alternatives;
         report["monitor_error"] = json!(monitor.as_ref().err());
         if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-site")) {
             for (key, v6) in [("site_tcp", false), ("site_tcp6", true)] {

@@ -454,6 +454,15 @@ impl Stats {
             anchor.at = t;
         }
     }
+    // A fresh connection adopted into an active ReplayTracker run gets
+    // a map pause before inventory(). An idle pause preserves the anchor.
+    pub fn saved_reconnect(&mut self, actor: u32) {
+        if self.saved_clock {
+            if let Some(l) = self.ledgers.get_mut(&actor).filter(|l| l.active.is_some()) {
+                l.anchor = None;
+            }
+        }
+    }
     pub fn end_saved(&mut self, actor: u32, start: f64, end: f64) {
         if let Some(l) = self.ledgers.get_mut(&actor) {
             if l.parts
@@ -793,6 +802,36 @@ fn custom_start_idle_and_spend() {
     assert_eq!(s.segments[0].last, 18.);
 }
 
+#[test]
+fn legacy_anchor_only_survives_same_map_when_already_idle() {
+    for (legacy, idle, same, expect) in [
+        (true, false, true, false),
+        (true, true, true, true),
+        (true, true, false, false),
+        (false, false, true, true),
+    ] {
+        let mut s = Stats {
+            saved_clock: legacy,
+            ..Default::default()
+        };
+        let a = Some(1);
+        s.account(a, 0., Event::Map(1, true));
+        for t in 1..=3 {
+            s.account(a, f64::from(t), Event::Gain(1))
+        }
+        s.ledgers.get_mut(&1).unwrap().anchor = Some(Anchor {
+            at: 3.,
+            map: 1,
+            balance: Some(55),
+            bags: Default::default(),
+        });
+        let t = if idle { 100. } else { 40. };
+        s.tick(t);
+        s.saved_reconnect(1);
+        s.account(a, t, Event::Map(if same { 1 } else { 2 }, true));
+        assert_eq!(s.ledgers[&1].anchor.is_some(), expect)
+    }
+}
 #[test]
 fn legacy_repair_reproduces_snapshot_and_tick_rules() {
     let mut s = Stats {

@@ -37,7 +37,7 @@ mod sync;
 mod timeline;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r29-2026-12-15";
+const REPLAY_VERSION: &str = "r30-2026-12-15";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -94,6 +94,7 @@ fn main() -> Result<()> {
             println!("OneBanana settings saved")
         }
         Some("--settings") => println!("{}", settings::current().text()?),
+        Some("--check-accelerator") => println!("{}", live::accelerator_status()?),
         Some("--check-loopback") => {
             let rounds = args
                 .get(1)
@@ -107,7 +108,7 @@ fn main() -> Result<()> {
                     println!("loopback {i}/{rounds} OK");
                 }
             }
-            println!("本机转接与双向解码通过（单栈和双栈、直连、HTTP CONNECT、SOCKS4、SOCKS5 共 48 组，另含双栈并发与停止后转发）    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
+            println!("本机转接与双向解码通过（单栈和双栈、直连、HTTP CONNECT、SOCKS4、SOCKS5 和两级代理共 64 组，另含双栈并发、备用入口与停止后转发）    IPv4→IPv4、IPv4→IPv6、IPv6→IPv4、IPv6→IPv6");
         }
         Some("--trial") => ui::run(false)?,
         Some("--trial-failure-test") => {

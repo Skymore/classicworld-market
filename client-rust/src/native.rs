@@ -60,7 +60,19 @@ fn addresses() -> io::Result<BTreeSet<Binding>> {
     }
 }
 
+/// Check additional receive-only bindings against fixed loopback test traffic.
+/// No wildcard addresses, NIC promiscuous mode, or persistent changes.
+pub fn loopback6(indexed: bool, only_v6: bool) -> io::Result<Socket> {
+    let (index, addr) = addresses()?
+        .into_iter()
+        .find(|(_, a)| a.is_ipv6() && a.ip().is_loopback())
+        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+    bind_socket(addr, indexed.then_some(index), only_v6)
+}
 fn socket(addr: SocketAddr) -> io::Result<Socket> {
+    bind_socket(addr, None, false)
+}
+fn bind_socket(addr: SocketAddr, index: Option<u32>, only_v6: bool) -> io::Result<Socket> {
     let protocol = if addr.is_ipv4() {
         IPPROTO_IP
     } else {
@@ -71,19 +83,39 @@ fn socket(addr: SocketAddr) -> io::Result<Socket> {
         Type::RAW,
         Some(Protocol::from(protocol)),
     )?;
+    if only_v6 {
+        sock.set_only_v6(true)?;
+    }
     sock.bind(&addr.into())?;
     sock.set_recv_buffer_size(4 * 1024 * 1024)?;
     sock.set_nonblocking(true)?;
     let level = RCVALL_IPLEVEL;
+    let params = RCVALL_IF {
+        Mode: level,
+        Interface: index.unwrap_or_default(),
+    };
+    let (code, input, size) = if index.is_some() {
+        (
+            SIO_RCVALL_IF,
+            ptr::from_ref(&params).cast(),
+            size_of::<RCVALL_IF>(),
+        )
+    } else {
+        (
+            SIO_RCVALL,
+            ptr::from_ref(&level).cast(),
+            size_of::<RCVALL_VALUE>(),
+        )
+    };
     let mut returned = 0;
     // SAFETY: synchronous input-only ioctl, no retained pointers. Closing the
     // socket also releases its RCVALL request. Do not enable promiscuous mode.
     let rc = unsafe {
         WSAIoctl(
             sock.as_raw_socket() as _,
-            SIO_RCVALL,
-            ptr::from_ref(&level).cast(),
-            4,
+            code,
+            input,
+            size as u32,
             ptr::null_mut(),
             0,
             &mut returned,
@@ -175,13 +207,22 @@ impl Source {
         }
     }
     pub fn poll(&mut self) -> io::Result<Option<Datagram>> {
+        self.poll_for(25)
+    }
+    /// Service raw sockets fairly without sleeping through a full stream queue.
+    pub fn try_poll(&mut self) -> io::Result<Option<Datagram>> {
+        self.poll_for(0)
+    }
+    fn poll_for(&mut self, timeout: i32) -> io::Result<Option<Datagram>> {
         if Instant::now() >= self.due {
             if let Err(e) = self.refresh() {
                 self.last_error = e.raw_os_error().unwrap_or(-1);
             }
         }
         if self.open.is_empty() {
-            std::thread::sleep(Duration::from_millis(25));
+            if timeout > 0 {
+                std::thread::sleep(Duration::from_millis(timeout as u64));
+            }
             return Ok(None);
         }
         self.fds.clear();
@@ -191,7 +232,7 @@ impl Source {
             revents: 0,
         }));
         // SAFETY: contiguous initialized array, no socket can close during this call.
-        let rc = unsafe { WSAPoll(self.fds.as_mut_ptr(), self.fds.len() as u32, 25) };
+        let rc = unsafe { WSAPoll(self.fds.as_mut_ptr(), self.fds.len() as u32, timeout) };
         if rc < 0 {
             let e = ws_error();
             if e.raw_os_error() == Some(WSAENOTSOCK) {
@@ -248,6 +289,22 @@ pub fn restore_v6(
     sender: Ipv6Addr,
     flows: &[Flow],
 ) -> Option<Vec<u8>> {
+    restore_owned(
+        data,
+        bound,
+        sender,
+        flows
+            .iter()
+            .filter_map(|(r, rp, l, lp)| Some((r.parse().ok()?, *rp, l.parse().ok()?, *lp))),
+    )
+}
+pub type EndpointFlow = (IpAddr, u16, IpAddr, u16);
+pub fn restore_owned(
+    data: &[u8],
+    bound: Ipv6Addr,
+    sender: Ipv6Addr,
+    flows: impl Iterator<Item = EndpointFlow>,
+) -> Option<Vec<u8>> {
     if !(20..=65535).contains(&data.len())
         || !(20..=data.len()).contains(&((data[12] >> 4) as usize * 4))
     {
@@ -259,13 +316,13 @@ pub fn restore_v6(
     );
     let mut pair = None;
     for (remote, rp, local, lp) in flows {
-        let (Ok(r), Ok(l)) = (remote.parse::<Ipv6Addr>(), local.parse::<Ipv6Addr>()) else {
+        let (IpAddr::V6(r), IpAddr::V6(l)) = (remote, local) else {
             continue;
         };
         if l != bound {
             continue;
         }
-        for (a, b, src, dst) in [(*rp, *lp, r, l), (*lp, *rp, l, r)] {
+        for (a, b, src, dst) in [(rp, lp, r, l), (lp, rp, l, r)] {
             if (a, b) != ports || sender != src {
                 continue;
             }
@@ -276,7 +333,8 @@ pub fn restore_v6(
         }
     }
     let (src, dst) = pair?;
-    let mut packet = vec![0; 40];
+    let mut packet = Vec::with_capacity(40 + data.len());
+    packet.resize(40, 0);
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&(data.len() as u16).to_be_bytes());
     packet[6] = 6;
