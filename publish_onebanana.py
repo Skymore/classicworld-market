@@ -33,7 +33,7 @@ def package(native, head, scanner):
     if not m or not 0 < native.stat().st_size < 80 << 20:
         raise ValueError("Invalid native package")
     tag = m[1]
-    names = ("OneBanana.exe", "OneBananaProbe.exe", "COPYING.Rust", "README.md",
+    names = ("OneBanana.exe", "COPYING.Rust", "README.md",
              "THIRD_PARTY_NOTICES.md", "COPYING.msnet", "COPYING.MapleLib", "version.txt")
     with zipfile.ZipFile(native) as z:
         expected = [f"OneBanana-{tag}/{n}" for n in names]
@@ -60,7 +60,10 @@ def package(native, head, scanner):
                 z.writestr(zipfile.ZipInfo("ClassicWorldCollector/" + name), data, zipfile.ZIP_DEFLATED)
         if path.stat().st_size >= 80 << 20:
             raise ValueError("Legacy update too large")
-        legacy.check_bundle(legacy.unpack(path, tmp/"check"), tag)
+        bundle = legacy.unpack(path, tmp/"check")
+        if subprocess.check_output([bundle/legacy.EXE, "--build-channel"], timeout=15).strip() != b"public":
+            raise ValueError("Internal builds cannot be published")
+        legacy.check_bundle(bundle, tag)
         save(archive, path.read_bytes())
     return tag, archive, files["README.md"]
 
@@ -98,13 +101,14 @@ def publish(native, root, source, activate):
     for path in files:
         save(folder/path.name, path.read_bytes())
     notes = (f"OneBanana {tag} Windows x64\n\n"
+             "采集期间可检查并下载更新，确认后等待任务结束再安装。动态栏不再显示收包计数，正式版移除调试菜单与探针。\n"
              "修复登录完成后仍显示浏览器提示的问题。账号页自动刷新设备状态，离线设备不再显示可以扫货。\n"
              "Rust 正式版，沿用原界面，使用 Windows 原生采集，无需安装 WinDivert。需 WebView2。\n"
              "官网下载兼容包运行 ClassicWorldCollector.exe，独立包运行 OneBanana.exe。\n"
-             "从旧版升级时暂停采集。请以管理员身份运行，按 F1 启动采集后重新连接游戏。"
+             "从旧版升级时暂停采集。请以管理员身份运行，选择手动逛摊后重新连接游戏。"
              "需要时重新登录和导入设置。上传需确认。旧版数据保留。\n"
              "修正相邻场次边界与重连金币，优化历史重算。旧记录有缺口时可能无法还原。\n"
-             "IPv6 本机回环被动收包仍有限制，支持自定义入口的代理可用 F1 回环兼容。"
+             "IPv6 本机回环被动收包仍有限制，支持自定义入口的代理可在刷图设置中选择代理转接。"
              "未验证所有商业加速器。安装包未签名。\n"
              f"独立包 {base}{native.name}\n源码 {base}{source.name}\n")
     sums = "".join(sha(f.read_bytes())+"  "+f.name+"\n" for f in files)

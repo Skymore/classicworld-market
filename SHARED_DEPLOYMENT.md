@@ -160,6 +160,8 @@ React 接管页面后会按自己的时效重新读取数据（物品 15 秒、�
 
 从干净且与已推送 main 同步的 worktree 运行 `client-rust/build_preview.ps1 -OutputDir <独立目录>`。审核对应源码包 `OneBanana-v<版本>-source.zip`，根目录 SOURCE_COMMIT.txt 为完整提交号。运行 `python publish_onebanana.py --archive <OneBanana 安装 ZIP> --source <源码 ZIP> --root <共享 main 目录>`，核对旧安装包升级、独立版升级和 R2 公网下载后，在同一命令加 `--activate`。从共享目录运行 `python announce_collector_update.py --version v<版本>`。客户端独立发布不切换网站。
 
+v0.8.44 起默认构建正式版。仅本机调试时添加 `-InternalTools`，对应 Rust 特性 `internal-tools`，产物单独写到 internal 子目录，包含 F1 诊断菜单、协议标定、远程诊断与独立探针。正式发布校验文件清单和主程序 `--build-channel`，拒绝内部包。客户端自动检查、接收推送、下载及验证新版。安装由用户触发，在前台工作结束后进行。
+
 stable.json 的 windows_x64 兼容官网和旧更新器，rust_windows_x64 供 OneBanana 使用。两份包的主程序字节相同。旧版迁移只替换与公开哈希匹配的旧入口，保留原目录中的用户文件、旧程序和运行库。哈希表取自旧正式发行目录各 ZIP 内 ClassicWorldCollector.exe，仅用于首次迁移。升级时不接续原采集连接。不要再用下面的旧版单包流程覆盖双包清单。
 
 ### 旧版构建

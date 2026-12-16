@@ -448,7 +448,11 @@ pub fn capture(
             for s in sessions.values_mut() {
                 reminders.extend(s.state.reminders(time, stats.rules.buff_warn_seconds))
             }
-            summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    即将到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            if cfg!(feature = "internal-tools") {
+                summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    即将到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
+            } else {
+                summary.clear();
+            }
             display.book.rules = stats.rules.clone();
             crate::desktop::publish(
                 &stats,
@@ -460,25 +464,29 @@ pub fn capture(
             if hungry > 0 {
                 summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
             }
-            let (ipv4, ipv6, _) = source.counts();
-            summary += &format!(
+            if cfg!(feature = "internal-tools") {
+                let (ipv4, ipv6, _) = source.counts();
+                summary += &format!(
                 "\r\n地址绑定    IPv4 {ipv4}    IPv6 {ipv6}    失败 {}    队列写入失败 {failed}",
                 source.failed
             );
-            let drops = monitor_drops.saturating_add(monitor.as_ref().map_or(0, |m| m.dropped()));
-            if table_errors > 0 || drops > 0 {
-                summary +=
-                    &format!("\r\n连接表读取失败 {table_errors} 次    补充源队列丢包 {drops} 个");
-            }
-            let [_, _, v4, v6] = topology(&owners);
-            if v4 + v6 > 0 {
-                summary += &format!("\r\n本机代理或回环连接    IPv4 {v4}    IPv6 {v6}");
-                if v6 > 0 && !sessions.keys().any(|x| x.0.is_loopback() && x.0.is_ipv6()) {
-                    summary += "    IPv6 仅确认连接，未确认载荷";
+                let drops =
+                    monitor_drops.saturating_add(monitor.as_ref().map_or(0, |m| m.dropped()));
+                if table_errors > 0 || drops > 0 {
+                    summary += &format!(
+                        "\r\n连接表读取失败 {table_errors} 次    补充源队列丢包 {drops} 个"
+                    );
+                }
+                let [_, _, v4, v6] = topology(&owners);
+                if v4 + v6 > 0 {
+                    summary += &format!("\r\n本机代理或回环连接    IPv4 {v4}    IPv6 {v6}");
+                    if v6 > 0 && !sessions.keys().any(|x| x.0.is_loopback() && x.0.is_ipv6()) {
+                        summary += "    IPv6 仅确认连接，未确认载荷";
+                    }
                 }
             }
             if !owners.is_empty() && stats.frames == 0 && start.elapsed().as_secs() > 10 {
-                summary += "\r\n尚未解出游戏握手。请在采集后重连。若使用本机代理，可尝试 F1 回环兼容或画面识别。";
+                summary += "\r\n尚未解出游戏握手。请在采集后重连。若使用本机代理，可在刷图设置中选择代理转接或画面识别。";
             }
             if paused {
                 summary += "\r\n已请求暂停当前场次"
@@ -694,7 +702,7 @@ pub fn relay(
     let mut sessions =
         HashMap::<u64, (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)>::new();
     let mut notify = Instant::now();
-    let mut summary: String;
+    let mut summary = String::new();
     let mut seen = [0u64; 2];
     loop {
         let time = crate::now();
@@ -704,14 +712,18 @@ pub fn relay(
         }
         if Instant::now() >= notify {
             policy.apply(&mut stats, &mut recorder, time);
-            summary = format!(
-                "{}    上行 / 下行字节 {} / {}    中断 {}\r\n{}",
-                bridge.summary(),
-                seen[1],
-                seen[0],
-                errors,
-                stats.summary()
-            );
+            if cfg!(feature = "internal-tools") {
+                summary = format!(
+                    "{}    上行 / 下行字节 {} / {}    中断 {}\r\n{}",
+                    bridge.summary(),
+                    seen[1],
+                    seen[0],
+                    errors,
+                    stats.summary()
+                );
+            } else {
+                summary.clear();
+            }
             let mut buff = Vec::new();
             let mut hungry = 0;
             for (session, _) in sessions.values_mut() {

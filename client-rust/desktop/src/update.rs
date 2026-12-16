@@ -138,7 +138,7 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
     pending.done = true;
     Ok(dest)
 }
-struct Candidate {
+pub(crate) struct Candidate {
     path: PathBuf,
     hash: String,
     archive: String,
@@ -353,11 +353,188 @@ fn supervise(dir: &Path, c: &Candidate, child: &mut std::process::Child) -> Resu
     .into())
 }
 pub const SWITCHED: &str = "已切换至通过启动检查的新版本";
-pub fn upgrade(dir: &Path, mut progress: impl FnMut(String) -> bool) -> Result<String> {
-    let (tag, next) = fetch(dir)?;
-    let Some(candidate) = next else {
-        return Ok(format!("官网正式版 {tag}，没有更高的兼容 Rust 版本"));
-    };
+// The public event stream carries hints only. Never obtain a download
+// location, hash or command from it. fetch() always checks the official manifest.
+#[derive(Default)]
+struct ReleaseEvents {
+    line: Vec<u8>,
+    update: bool,
+    data: Vec<u8>,
+    size: usize,
+}
+impl ReleaseEvents {
+    fn feed(&mut self, bytes: &[u8], mut notice: impl FnMut([u32; 3])) -> Result<()> {
+        for &b in bytes {
+            if b != b'\n' {
+                if self.line.len() >= 4096 {
+                    return Err("通知行过长".into());
+                }
+                self.line.push(b);
+                continue;
+            }
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+            self.size += self.line.len();
+            if self.size > 8192 {
+                return Err("通知过长".into());
+            }
+            if self.line.is_empty() {
+                if self.update {
+                    let info: Value = serde_json::from_slice(&self.data)?;
+                    if let Some(v) = info["version"].as_str().and_then(version) {
+                        notice(v)
+                    }
+                }
+                self.update = false;
+                self.size = 0;
+                self.data.clear();
+            } else if let Some(v) = self.line.strip_prefix(b"event:") {
+                self.update = v.strip_prefix(b" ").unwrap_or(v) == b"collector-update";
+            } else if let Some(v) = self.line.strip_prefix(b"data:") {
+                self.data.extend_from_slice(v);
+                self.data.push(b'\n');
+            }
+            self.line.clear();
+        }
+        Ok(())
+    }
+}
+pub(crate) fn subscribe() -> std::sync::mpsc::Receiver<()> {
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let current = version(concat!("v", env!("CARGO_PKG_VERSION"))).unwrap();
+        let mut highest = current;
+        let mut retry = 2;
+        loop {
+            let mut events = ReleaseEvents::default();
+            let mut closed = false;
+            let start = std::time::Instant::now();
+            let _ = crate::sync::release_stream(|chunk| {
+                events.feed(chunk, |v| {
+                    if v > highest {
+                        highest = v;
+                        closed = matches!(
+                            tx.try_send(()),
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                        );
+                    }
+                })?;
+                Ok(!closed)
+            });
+            if closed {
+                return;
+            }
+            if start.elapsed() >= Duration::from_secs(45) {
+                retry = 2;
+            }
+            std::thread::sleep(Duration::from_secs(retry));
+            retry = (retry * 2).min(120);
+        }
+    });
+    rx
+}
+#[test]
+fn split_release_events_are_bounded_and_only_accept_versions() -> Result<()> {
+    let mut parser = ReleaseEvents::default();
+    let mut tags = vec![];
+    for part in b":keepalive\n\nevent: other\ndata: {\"version\":\"v5.5.5\"}\n\nevent: collector-update\r\ndata: {\"version\":\"v0.8.45\"}\r\n\r\nevent: collector-update\ndata: {\"version\":null}\n\n".chunks(3){
+        parser.feed(part,|v| tags.push(v))?;
+    }
+    assert_eq!(tags, [[0, 8, 45]]);
+    assert!(parser.feed(&[b'x'; 4097], |_| panic!()).is_err());
+    Ok(())
+}
+#[test]
+fn check_public_stream_when_requested() -> Result<()> {
+    if std::env::var_os("CW_TEST_RELEASE_STREAM").is_none() {
+        return Ok(());
+    }
+    let mut parser = ReleaseEvents::default();
+    let mut tag = None;
+    crate::sync::release_stream(|chunk| {
+        parser.feed(chunk, |v| tag = Some(v))?;
+        Ok(tag.is_none())
+    })?;
+    assert!(tag.is_some());
+    Ok(())
+}
+// Preparing a signed-off asset does not own the foreground job slot. Only
+// handoff needs exclusive access to capture, hotkeys and the current window.
+#[derive(Default)]
+pub(crate) struct Checker {
+    rx: Option<std::sync::mpsc::Receiver<Result<Option<Candidate>>>>,
+    ready: Option<Candidate>,
+    queued: bool,
+    state: &'static str,
+}
+impl Checker {
+    pub fn status(&self) -> (&'static str, Option<&str>) {
+        (self.state, self.ready.as_ref().map(|c| c.version.as_str()))
+    }
+    pub fn check(&mut self) {
+        self.start(|| Ok(fetch(&crate::home()?.join("updates"))?.1));
+    }
+    fn start(&mut self, f: impl FnOnce() -> Result<Option<Candidate>> + Send + 'static) {
+        if self.rx.is_some() || self.ready.is_some() || self.state == "restarting" {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.rx = Some(rx);
+        self.state = "checking";
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+    }
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.rx else { return false };
+        self.state = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Ok(Ok(Some(c))) => {
+                self.ready = Some(c);
+                "ready_to_update"
+            }
+            Ok(Ok(None)) => "checked",
+            _ => "retry_later",
+        };
+        self.rx = None;
+        true
+    }
+    // Only a deliberate install request may queue a switch. Checking,
+    // including the hourly timer, never stops or restarts the collector.
+    pub fn request(&mut self, busy: bool) -> Option<Candidate> {
+        if self.ready.is_none() {
+            self.check();
+            return None;
+        }
+        if self.queued {
+            self.queued = false;
+            self.state = "ready_to_update";
+            return None;
+        }
+        self.queued = true;
+        self.state = "queued";
+        self.take_idle(busy)
+    }
+    pub fn take_idle(&mut self, busy: bool) -> Option<Candidate> {
+        if !self.queued || busy {
+            return None;
+        }
+        self.queued = false;
+        self.state = "restarting";
+        self.ready.take()
+    }
+    pub fn failed(&mut self) {
+        self.state = "retry_later";
+    }
+}
+pub fn upgrade(
+    dir: &Path,
+    candidate: Candidate,
+    mut progress: impl FnMut(String) -> bool,
+) -> Result<String> {
+    let tag = &candidate.version;
     if !progress(format!("正在验证 {tag} 启动状态，旧版保留")) {
         return Err("取消更新".into());
     }
@@ -387,8 +564,41 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     #[test]
+    fn checking_during_capture_never_interrupts_or_duplicates_work() {
+        let mut check = Checker::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        check.start(move || {
+            rx.recv()?;
+            Ok(Some(Candidate {
+                path: PathBuf::new(),
+                hash: String::new(),
+                archive: String::new(),
+                version: "v0.8.45".into(),
+            }))
+        });
+        assert!(check.request(true).is_none());
+        assert_eq!(check.status().0, "checking");
+        tx.send(()).unwrap();
+        for _ in 0..200 {
+            if check.poll() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(check.status(), ("ready_to_update", Some("v0.8.45")));
+        assert!(check.take_idle(false).is_none());
+        assert!(check.request(true).is_none());
+        assert_eq!(check.status().0, "queued");
+        assert!(check.take_idle(true).is_none());
+        assert!(check.request(true).is_none());
+        assert!(check.take_idle(false).is_none());
+        assert!(check.request(true).is_none());
+        assert_eq!(check.take_idle(false).unwrap().version, "v0.8.45");
+        assert!(check.take_idle(false).is_none());
+    }
+    #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.44","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.45","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -406,16 +616,16 @@ mod tests {
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
             ("ClassicWorldProbe.exe", "MZprobe"),
-            ("version.txt", "v0.8.44"),
+            ("version.txt", "v0.8.45"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.44/{name}"),
+                format!("ClassicWorldRust-v0.8.45/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
         }
         let data = z.finish()?.into_inner();
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.44","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.44/ClassicWorldRust-windows-x64-v0.8.44.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.45","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.45/ClassicWorldRust-windows-x64-v0.8.45.zip","size":data.len(),"sha256":digest(&data)}});
         let c = stage(&dir, &info, |_| Ok(data))?.unwrap();
         assert_eq!(fs::read(c.path.join("OneBananaProbe.exe"))?, b"MZprobe");
         for name in ["OneBananaProbe.exe", "OneBanana.exe", "version.txt"] {
@@ -428,9 +638,9 @@ mod tests {
     #[test]
     fn isolated_staging() -> Result<()> {
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
-        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.44")] {
+        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.45")] {
             z.start_file(
-                format!("OneBanana-v0.8.44/{name}"),
+                format!("OneBanana-v0.8.45/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -439,16 +649,16 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.44","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.44/OneBanana-windows-x64-v0.8.44.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v0.8.45","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.45/OneBanana-windows-x64-v0.8.45.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("OneBanana-v0.8.44/{name}"),
+                format!("OneBanana-v0.8.45/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.44")?;
+            unsafe_package.write_all(b"v0.8.45")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.44", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.45", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();
@@ -504,7 +714,14 @@ fn verify_local_package() -> Result<()> {
     candidate.version = "v0.0.0".into();
     assert!(candidate.handoff(true, || true).is_err());
     let files = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(files.len(), 8);
+    assert_eq!(
+        files.len(),
+        if cfg!(feature = "internal-tools") {
+            8
+        } else {
+            7
+        }
+    );
     for f in files {
         assert!(f.metadata()?.len() > 0);
         fs::remove_file(f.path())?;

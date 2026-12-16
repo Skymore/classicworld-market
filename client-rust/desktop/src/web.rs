@@ -104,6 +104,11 @@ fn response(path: &str) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>
                     "<script src=\"/native.js\"></script></head>"
                 },
             );
+            #[cfg(feature = "internal-tools")]
+            let html = html.replace(
+                "src=\"/native.js\"",
+                "src=\"/native.js\" data-internal=\"1\"",
+            );
             let html = if path == "index.html" {
                 html.replace(
                     "</head>",

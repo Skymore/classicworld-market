@@ -20,6 +20,53 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+thread_local! {
+    static RELEASES:RefCell<Option<Receiver<()>>>=const{RefCell::new(None)};
+    static RETRY_UPDATE:Cell<Option<std::time::Instant>>=const{Cell::new(None)};
+    static UPDATES: RefCell<crate::update::Checker> = RefCell::new(Default::default());
+    static CLOSING: Cell<bool> = const{Cell::new(false)};
+}
+pub fn update_status() -> (&'static str, Option<String>) {
+    UPDATES.with_borrow(|u| {
+        let (state, tag) = u.status();
+        (state, tag.map(str::to_owned))
+    })
+}
+fn update_busy() -> bool {
+    job().is_some()
+        || crate::diagnostics::active()
+        || EDITING.get()
+        || MONITORING.get()
+        || CLOSING.get()
+}
+pub fn check_updates(h: HWND) {
+    if !MONITORING.get() && !CLOSING.get() && !crate::web::testing() {
+        UPDATES.with_borrow_mut(|u| u.check());
+        crate::desktop::progress(h, false, "");
+    }
+}
+unsafe fn poll_updates(h: HWND) {
+    if !CLOSING.get() && !MONITORING.get() && !crate::web::testing() {
+        let now = std::time::Instant::now();
+        let pushed = RELEASES.with_borrow(|rx| rx.as_ref().is_some_and(|r| r.try_recv().is_ok()));
+        if pushed || RETRY_UPDATE.get().is_some_and(|due| now >= due) {
+            RETRY_UPDATE.set(None);
+            check_updates(h);
+        }
+    }
+    let busy = update_busy() || IsWindowEnabled(h) == 0;
+    let (changed, install) = UPDATES.with_borrow_mut(|u| (u.poll(), u.take_idle(busy)));
+    if let Some(c) = install {
+        launch(h, 6, None, None, None, Some(c));
+    }
+    if changed {
+        RETRY_UPDATE.set(
+            (update_status().0 == "retry_later")
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(300)),
+        );
+        crate::desktop::progress(h, false, "");
+    }
+}
 struct Job {
     id: usize,
     control: std::sync::mpsc::SyncSender<&'static str>,
@@ -246,7 +293,7 @@ fn work(
             out
         }
         9 | 10 => crate::sweep::run(id == 10, send),
-        6 => crate::update::upgrade(&crate::home()?.join("updates"), send),
+
         _ => Err("未知操作".into()),
     }
 }
@@ -404,6 +451,17 @@ pub unsafe fn action(h: HWND, id: usize) {
     if !matches!(id, 14 | 16 | 17 | 18 | 19 | 20) && !(1..=ACTIONS.len()).contains(&id) {
         return;
     }
+    if id == 6 {
+        if crate::web::testing() {
+            return;
+        }
+        let busy = update_busy() || IsWindowEnabled(h) == 0;
+        if let Some(c) = UPDATES.with_borrow_mut(|u| u.request(busy)) {
+            launch(h, 6, None, None, None, Some(c));
+        }
+        crate::desktop::progress(h, false, "");
+        return;
+    }
     if id == 7 {
         if job() == Some(20) {
             crate::buyer::cancel()
@@ -542,9 +600,21 @@ pub unsafe fn action(h: HWND, id: usize) {
             return;
         }
     }
+    launch(h, id, path, member, bridge, None);
+}
+unsafe fn launch(
+    h: HWND,
+    id: usize,
+    path: Option<PathBuf>,
+    member: Option<PathBuf>,
+    bridge: Option<crate::bridge::Config>,
+    candidate: Option<crate::update::Candidate>,
+) {
     set(h, OUTPUT, "正在读取…");
     set(h, STATUS, "运行中");
-    crate::desktop::begin(id);
+    if id != 6 {
+        crate::desktop::begin(id);
+    }
     let (tx, rx) = sync_channel(4);
     let (sender, control) = sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
@@ -557,7 +627,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         })
     });
     std::thread::spawn(move || {
-        let result = work(id, path, member, bridge, control, |text| {
+        let send = |text: String| {
             if stop.load(Ordering::Relaxed) && text != crate::update::SUPERVISING {
                 if id == 18 && text.starts_with(crate::live::FORWARD_ONLY) {
                     let _ = tx.try_send((false, text));
@@ -569,7 +639,12 @@ pub unsafe fn action(h: HWND, id: usize) {
             }
             let _ = tx.try_send((false, text));
             true
-        });
+        };
+        let result = match candidate {
+            Some(c) => crate::home()
+                .and_then(|home| crate::update::upgrade(&home.join("updates"), c, send)),
+            None => work(id, path, member, bridge, control, send),
+        };
         let _ = tx.send((
             true,
             match result {
@@ -579,6 +654,45 @@ pub unsafe fn action(h: HWND, id: usize) {
         ));
     });
 }
+// Packet counters, decoder state, raw OCR and updater handoff messages are
+// telemetry. Keep the live state refresh, but never log each sample as an event.
+fn activity(id: usize, done: bool, text: &str) -> Option<&str> {
+    if cfg!(feature = "internal-tools") {
+        return Some(text);
+    }
+    match id {
+        1 | 3 | 18 if done && text.starts_with("未完成") => {
+            Some("采集未完成，请检查管理员权限和游戏连接")
+        }
+        1 | 3 | 18 if done => Some("采集已结束"),
+        1 | 3 | 18 if text.starts_with(crate::live::FORWARD_ONLY) => {
+            Some("采集已停止，正在等待现有连接结束")
+        }
+        1 | 18 if text.contains("恢复文件写入失败") => {
+            Some("无法保存恢复记录，请检查磁盘空间")
+        }
+        1 | 18 if text.contains("本机录像已停止") => Some("本机录像已停止，请检查磁盘空间"),
+        1 | 18 if text.contains("尚未解出游戏握手") => {
+            Some("等待游戏连接，请在采集开启后重新连接游戏")
+        }
+        1 | 3 | 18 => None,
+        6 if done => Some("更新未能完成，已保留当前版本"),
+        6 => None,
+        _ => Some(text),
+    }
+}
+#[cfg(all(test, not(feature = "internal-tools")))]
+#[test]
+fn public_activity_excludes_samples_and_terminal_summaries() {
+    for id in [1, 3, 18] {
+        assert_eq!(
+            activity(id, false, "系统补充源 已连接 上行 18806 解码中断 12"),
+            None
+        );
+        assert_eq!(activity(id, true, "系统补充源 已连接"), Some("采集已结束"));
+    }
+    assert_eq!(activity(14, false, "正在扫描"), Some("正在扫描"));
+}
 unsafe fn refresh(h: HWND) {
     let msg = JOB.with_borrow_mut(|v| {
         let j = v.as_ref()?;
@@ -587,6 +701,7 @@ unsafe fn refresh(h: HWND) {
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
             Err(_) => (true, "工作线程已退出".into()),
         };
+        let id = j.id;
         if row.0 {
             if matches!(j.id, 9 | 10 | 14 | 20) {
                 UnregisterHotKey(h, 15);
@@ -594,9 +709,9 @@ unsafe fn refresh(h: HWND) {
             }
             *v = None
         }
-        Some(row)
+        Some((id, row))
     });
-    if let Some((done, msg)) = msg {
+    if let Some((id, (done, msg))) = msg {
         set(h, STATUS, if done { "已结束" } else { "运行中" });
         if !done && msg == crate::update::SUPERVISING {
             MONITORING.with(|v| v.set(true));
@@ -624,8 +739,13 @@ unsafe fn refresh(h: HWND) {
             apply_keys(h);
             apply_overlay(h);
         }
-        set(h, OUTPUT, &msg);
-        crate::desktop::progress(h, done, &msg);
+        if id == 6 && done {
+            UPDATES.with_borrow_mut(|u| u.failed());
+        }
+        if let Some(text) = activity(id, done, &msg) {
+            set(h, OUTPUT, text);
+        }
+        crate::desktop::progress(h, done && id != 6, &msg);
     }
 }
 unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -667,6 +787,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             overlay(h, w);
             0
         }
+        #[cfg(feature = "internal-tools")]
         WM_COMMAND if w >> 16 == 0 => {
             action(h, w & 65535);
             0
@@ -693,13 +814,17 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             0
         }
-        WM_TIMER if w == 2 => {
-            if !EDITING.with(Cell::get)
-                && IsWindowEnabled(h) != 0
-                && JOB.with_borrow(|x| x.is_none())
-            {
-                action(h, 6)
+        WM_TIMER if w == 8 => {
+            KillTimer(h, 8);
+            if !crate::web::testing() && !CLOSING.get() {
+                RELEASES.with_borrow_mut(|v| *v = Some(crate::update::subscribe()));
+                UPDATES.with_borrow_mut(|u| u.check());
+                crate::desktop::progress(h, false, "");
             }
+            0
+        }
+        WM_TIMER if w == 2 => {
+            check_updates(h);
             0
         }
         WM_TIMER => {
@@ -710,6 +835,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::desktop::progress(h, false, "")
             }
             refresh(h);
+            poll_updates(h);
             let idle = IsWindowEnabled(h) != 0
                 && !EDITING.with(Cell::get)
                 && JOB.with_borrow(|j| j.is_none());
@@ -718,6 +844,7 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_CLOSE if MONITORING.with(Cell::get) => 0,
         WM_CLOSE if JOB.with_borrow(|v| v.is_some()) => {
+            CLOSING.set(true);
             action(h, 7);
             set(h, STATUS, "正在停止并保存，请稍候…");
             SetTimer(h, 3, 200, None);
@@ -860,7 +987,10 @@ pub fn run(test: bool) -> Result<()> {
             apply_overlay(win);
         }
         SetTimer(win, 1, 150, None);
-        SetTimer(win, 2, 3600000, None);
+        if !test {
+            SetTimer(win, 8, 5000, None);
+            SetTimer(win, 2, 3600000, None);
+        }
         if test {
             SetTimer(
                 win,

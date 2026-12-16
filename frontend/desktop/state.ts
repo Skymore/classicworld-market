@@ -13,6 +13,7 @@ export interface State {
   theme: Theme; activities: Activity[]; maximized?: boolean;
   /** 'system' follows the Windows display language. */
   language?: LangChoice;
+  can_stop?: boolean;
   desired?: boolean; last_progress_at?: number | null; retries?: number; next_retry_at?: number | null; pending_uploads?: number;
   /** Staged release tag such as "v0.6.57", and whether the player clicked Update. */
   update_version?: string | null; update_requested?: boolean;
@@ -21,7 +22,7 @@ export interface State {
 }
 declare global {
   interface Window {
-    pywebview?: { api: { ready(): Promise<State>; command(name: string, value?: unknown): Promise<State>; workspace(name: string, value?: unknown): Promise<any>;
+    pywebview?: { internalTools?: boolean; api: { ready(): Promise<State>; command(name: string, value?: unknown): Promise<State>; workspace(name: string, value?: unknown): Promise<any>;
       grind?(name: string, value?: unknown): Promise<any>; state?(): Promise<any> } };
   }
 }

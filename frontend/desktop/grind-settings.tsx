@@ -1,3 +1,4 @@
+import type {} from './state';
 // 刷图 settings: the collector's 设置 tab and, with `site`, the site's (the account's shared
 // choices, grind_settings_sync.py); this PC's own (overlay position and capture, hotkeys,
 // recording) only in the collector.
@@ -222,7 +223,17 @@ export function SettingsView({ state, settings, save, refresh, site = false }: {
         <ExclusionList label={tr('消耗不计价', 'Consumables not costed')} kind="used" settings={settings} names={knownNames(state?.live)} save={save} />
       </>}
     </details>
-    {state && !site && <section className="well"><div className="well-h"><h3>{tr('协议标定', 'Calibration')}</h3>
+    {state && !site && window.pywebview?.internalTools !== undefined && <section className="well">
+      <div className="well-h"><h3>{tr('本机数据', 'Local data')}</h3></div>
+      <div style={{display:'flex', flexWrap:'wrap', gap:8}}>
+        {([['settings', '导入旧设置', 'Import settings'], ['history', '修复个人历史', 'Repair history'],
+          ['replay', '打开录像', 'Open recording'], ['prices', '更新估价', 'Refresh prices'],
+          ['statistics', '上传统计', 'Upload statistics'], ['proxy', '代理转接', 'Local proxy'],
+          ['screen', '画面识别', 'Screen reader']] as const).map(([key, zh, en]) =>
+          <button key={key} className="ui-btn" onClick={() => void window.pywebview?.api.command('local', key).then(() => refresh?.())}>{tr(zh,en)}</button>)}
+      </div>
+    </section>}
+    {state && !site && window.pywebview?.internalTools !== false && <section className="well"><div className="well-h"><h3>{tr('协议标定', 'Calibration')}</h3>
       <button className="text-link" disabled={state.calibrating} onClick={() => grind('calibrate').then(refresh)}><RefreshCw size={14} />{state.calibrating ? tr('标定中…', 'Calibrating…') : tr('立即标定', 'Calibrate now')}</button></div>
       {calibration.map(row => <div className="grind-cal" key={row.label}><span>{row.label}</span><b className={row.state === '已确认' ? 'ok' : ''}>{row.state}</b></div>)}
       {state.live && <p className="note">{state.live.recording ? tr('正在录制', 'Recording frames') : tr('未录制', 'Not recording')}</p>}

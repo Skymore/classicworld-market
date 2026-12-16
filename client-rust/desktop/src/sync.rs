@@ -109,6 +109,34 @@ pub fn request(
             "Content-Type: application/json\r\nAuthorization: Bearer {t}\r\n"
         ));
     }
+    let mut data = Vec::new();
+    receive(host, path, &header, body, false, |chunk| {
+        if data.len() + chunk.len() > limit {
+            return Err("响应过大".into());
+        }
+        data.extend_from_slice(chunk);
+        Ok(true)
+    })?;
+    Ok(data)
+}
+pub(crate) fn release_stream(on_chunk: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
+    receive(
+        "mxd.ruit.me",
+        "/api/v1/collector/updates",
+        "Accept: text/event-stream\r\nCache-Control: no-cache\r\n",
+        &[],
+        true,
+        on_chunk,
+    )
+}
+fn receive(
+    host: &str,
+    path: &str,
+    header: &str,
+    body: &[u8],
+    stream: bool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
     // SAFETY: synchronous WinHTTP; owned handles close in reverse order.
     // TLS validation is left enabled, and redirects are refused even for GET.
     unsafe {
@@ -120,7 +148,9 @@ pub fn request(
             null(),
             0,
         ))?;
-        if crate::cloud::route(path, !body.is_empty()) {
+        if stream {
+            check(WinHttpSetTimeouts(s.0, 5000, 8000, 12000, 45000))?;
+        } else if crate::cloud::route(path, !body.is_empty()) {
             check(WinHttpSetTimeouts(s.0, 3000, 4000, 4000, 6000))?;
         } else {
             check(WinHttpSetTimeouts(s.0, 5000, 8000, 12000, 15000))?;
@@ -142,7 +172,7 @@ pub fn request(
             std::ptr::from_ref(&no).cast(),
             4,
         ))?;
-        let headers = wide(&header);
+        let headers = wide(header);
         check(WinHttpSendRequest(
             req.0,
             headers.as_ptr(),
@@ -171,24 +201,44 @@ pub fn request(
             return Err(format!("HTTP {status}").into());
         }
         let mut buf = [0u8; 32768];
-        let mut data = vec![];
+        if stream {
+            let mut kind = [0u16; 128];
+            let mut bytes = std::mem::size_of_val(&kind) as u32;
+            check(WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_TYPE,
+                null(),
+                kind.as_mut_ptr().cast(),
+                &mut bytes,
+                null_mut(),
+            ))?;
+            let content = String::from_utf16_lossy(&kind[..bytes as usize / 2]);
+            if content.trim_end_matches('\0').split(';').next() != Some("text/event-stream") {
+                return Err("无效版本通知".into());
+            }
+        }
         loop {
             let mut n = 0;
+            // WinHTTP may wait for a full buffer on an open SSE response.
+            // Limit each streaming read to bytes actually available.
+            let mut available = buf.len() as u32;
+            if stream {
+                check(WinHttpQueryDataAvailable(req.0, &mut available))?;
+                if available == 0 {
+                    break;
+                }
+            }
             check(WinHttpReadData(
                 req.0,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                available.min(buf.len() as u32),
                 &mut n,
             ))?;
-            if n == 0 {
+            if n == 0 || !on_chunk(&buf[..n as usize])? {
                 break;
             }
-            if data.len() + n as usize > limit {
-                return Err("响应过大".into());
-            }
-            data.extend_from_slice(&buf[..n as usize]);
         }
-        Ok(data)
+        Ok(())
     }
 }
 pub fn read(path: &Path) -> Result<Value> {

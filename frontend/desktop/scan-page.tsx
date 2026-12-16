@@ -52,6 +52,7 @@ export default function ScanPage({ state, connected, busy, error, now, selected,
     {error && <div role="alert" className="error-banner"><AlertCircle size={18} /><span>{error}</span></div>}
     <section className="stall scan-panel" aria-label={tr('采集', 'Collect')}><div className="stall-bar"><ScanLine size={18} /><h2>{tr('采集', 'Collect')}</h2>
       <span role="status" title={state.message} className={`phase phase-${state.phase}`}>{phase}</span>
+      {state.can_stop && <button className="text-link" disabled={busy} onClick={() => action('stop')}>{tr('停止采集', 'Stop capture')}</button>}
       <span className={`connection ${live ? 'live' : ''}`}><i />{healthLabel(state)}</span>
       {state.capture_warning && <span className="capture-warning" data-capture-warning title={state.capture_warning}>{state.capture_warning}</span>}</div>
       {active ? <div className="scan-body scan-running" data-scan-running>
@@ -86,7 +87,9 @@ export default function ScanPage({ state, connected, busy, error, now, selected,
       </div>
     </section>
     <section className="stall activity-panel" aria-label={tr('动态', 'Activity')}><div className="stall-bar"><h2>{tr('动态', 'Activity')}</h2>
-      <span className="bar-meta">{active ? tr(`最近 ${state.activities.length} 条`, `latest ${state.activities.length}`) : tr(`待传 ${pending}`, `${pending} to upload`)}</span></div>
+      {window.pywebview?.internalTools !== undefined && pending > 0 && !active && !state.can_stop ?
+        <button className="bar-meta text-link" disabled={busy} onClick={() => action('local', 'market')}>{tr(`上传 ${pending} 条报价`, `Upload ${pending} quotes`)}</button> :
+      <span className="bar-meta">{active ? tr(`最近 ${state.activities.length} 条`, `latest ${state.activities.length}`) : tr(`待传 ${pending}`, `${pending} to upload`)}</span>}</div>
       <div className="activity-list">{state.activities.length ? state.activities.map((item, i) => <div className={`activity ${item.kind}`} key={`${item.at}-${i}`}>
         <i /><span title={item.text}>{item.text}</span><time>{new Date(item.at * 1000).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' })}</time></div>)
         : <div className="activity-empty">{tr('开始扫描后，进度会显示在这里。', 'Progress shows here once scanning starts.')}</div>}</div></section>

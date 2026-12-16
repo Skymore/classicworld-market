@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDir)
+param([Parameter(Mandatory)][string]$OutputDir,[switch]$InternalTools)
 $ErrorActionPreference = 'Stop'
 $OutputDir = [IO.Path]::GetFullPath($OutputDir, $PWD.Path)
 Push-Location $PSScriptRoot
@@ -22,6 +22,7 @@ try {
     $packages = @{}
     foreach ($file in 'Cargo.toml','desktop/Cargo.toml') {
         $base = @('--locked','--manifest-path',$file,'--no-default-features')
+        if ($InternalTools -and $file -eq 'desktop/Cargo.toml') { $base += @('--features','internal-tools') }
         $meta = cargo metadata @base --filter-platform $target --format-version 1 | ConvertFrom-Json
         if ($LASTEXITCODE -or !$meta.packages) { throw 'Dependency resolution failed' }
         foreach ($pkg in $meta.packages) {
@@ -33,12 +34,13 @@ try {
         if ($LASTEXITCODE) { throw 'Rust build failed' }
     }
     if (!$version -or $packages.Count -lt 1) { throw 'Missing version or dependency list' }
+    if ($InternalTools) { $OutputDir = Join-Path $OutputDir 'internal' }
     $root = "OneBanana-$version"
     $dir = Join-Path $OutputDir $root
     $zip = Join-Path $OutputDir "OneBanana-windows-x64-$version.zip"
     if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$OutputDir/SHA256SUMS-$version.txt")) { throw 'Output exists' }
     $null = New-Item -ItemType Directory -Path $dir
-    Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/OneBananaProbe.exe"
+    if ($InternalTools) { Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/OneBananaProbe.exe" }
     Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/OneBanana.exe"
     Copy-Item -LiteralPath 'desktop/README.md','../COPYING.MapleLib','../THIRD_PARTY_NOTICES.md' -Destination $dir
     Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value (Get-Content -LiteralPath 'desktop/COPYING.Frontend' -Raw) -Encoding utf8NoBOM
@@ -64,6 +66,9 @@ try {
         }
     }
     [IO.File]::WriteAllText("$dir/COPYING.Rust",$notices.ToString())
+    $expected = if ($InternalTools) { 'internal' } else { 'public' }
+    $channel = & "$dir/OneBanana.exe" --build-channel | Out-String
+    if ($LASTEXITCODE -or $channel.Trim() -ne $expected) { throw 'Executable channel mismatch' }
     $ver = & "$dir/OneBanana.exe" --version | Out-String
     if ($LASTEXITCODE -or "v$($ver.Trim())" -ne $version) { throw 'Executable version mismatch' }
     & "$dir/OneBanana.exe" --self-test | Out-Host

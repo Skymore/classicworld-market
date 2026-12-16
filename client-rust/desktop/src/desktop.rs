@@ -13,7 +13,6 @@ struct Shell {
     windows: Vec<Value>,
     paused: bool,
     last: usize,
-    updates: String,
     diagnostics: Value,
     calibration: Value,
     calibrating: bool,
@@ -246,6 +245,7 @@ pub fn counters() -> Value {
 fn state(h: HWND) -> Value {
     let cfg = settings::current();
     let running = ui::job();
+    let (updates, version) = ui::update_status();
     let live = LIVE.lock().unwrap();
     let v = live.as_deref().unwrap_or(&Value::Null);
     let c = COUNTS.lock().unwrap();
@@ -276,7 +276,7 @@ fn state(h: HWND) -> Value {
             "run_started_at":s.started.filter(|_|recording),
             "capture":if connected{"capturing"}else if recording{"waiting"}else{"no_game"},
             "upload":if running==Some(5){"uploading"}else{"ready"},
-            "updates":if s.updates.is_empty(){"current"}else{&s.updates},
+            "updates":updates,"update_version":version,"can_stop":matches!(running,Some(1|3|18)),
             "windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),
             "theme":cfg.theme,"language":cfg.language,
             "activities":s.events,"maximized":unsafe{IsZoomed(h)!=0}
@@ -300,15 +300,6 @@ pub fn progress(h: HWND, done: bool, msg: &str) {
         unsafe {
             MessageBoxW(h, wide(msg).as_ptr(), wide("OneBanana").as_ptr(), MB_OK);
         }
-    }
-    if done && SHELL.with_borrow(|s| s.last == 6) {
-        SHELL.with_borrow_mut(|s| {
-            s.updates = if msg.starts_with("未完成") {
-                "failed".into()
-            } else {
-                "current".into()
-            }
-        })
     }
     web::post(false, json!({"state":state(h)}));
 }
@@ -516,6 +507,7 @@ unsafe fn games() {
     }
     SHELL.with_borrow_mut(|s| s.windows = wins)
 }
+#[cfg(feature = "internal-tools")]
 unsafe fn tools(h: HWND) -> Result<()> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -553,26 +545,40 @@ unsafe fn tools(h: HWND) -> Result<()> {
     ) as usize;
     DestroyMenu(menu);
     if selected == 20 {
-        if let Some(path) = ui::choose(h, "设置文件\0*.json\0") {
-            let s = settings::current().import(&path)?;
-            let mut msg = "将导入所选设置并更新本机客户端，原文件保持不变。".to_owned();
-            if s.sweep != settings::current().sweep {
-                msg.push_str(&format!("\n网页发起普通扫货 {}，单轮限额 {}，单笔限额 {}，保留金币 {}。每轮仍需本机确认。",if s.sweep.allow_web_start{"开启"}else{"关闭"},s.sweep.max_spend,s.sweep.max_order,s.sweep.reserve_mesos))
-            }
-            msg.push_str("\n继续吗？");
-            if MessageBoxW(
-                h,
-                wide(&msg).as_ptr(),
-                wide("OneBanana").as_ptr(),
-                MB_YESNO | MB_DEFBUTTON2,
-            ) == IDYES
-            {
-                save(h, serde_json::to_value(s)?)?;
-                notice("已导入旧设置");
-            }
-        }
+        import_settings(h)?;
     } else if selected != 0 {
-        ui::action(h, selected)
+        ui::action(h, selected);
+    }
+    Ok(())
+}
+unsafe fn import_settings(h: HWND) -> Result<()> {
+    if let Some(path) = ui::choose(h, "设置文件\0*.json\0") {
+        let s = settings::current().import(&path)?;
+        let mut msg = "将导入所选设置并更新本机客户端，原文件保持不变。".to_owned();
+        if s.sweep != settings::current().sweep {
+            msg.push_str(&format!(
+                "\n网页发起普通扫货 {}，单轮限额 {}，单笔限额 {}，保留金币 {}。每轮仍需本机确认。",
+                if s.sweep.allow_web_start {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                s.sweep.max_spend,
+                s.sweep.max_order,
+                s.sweep.reserve_mesos
+            ))
+        }
+        msg.push_str("\n继续吗？");
+        if MessageBoxW(
+            h,
+            wide(&msg).as_ptr(),
+            wide("OneBanana").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2,
+        ) == IDYES
+        {
+            save(h, serde_json::to_value(s)?)?;
+            notice("已导入旧设置");
+        }
     }
     Ok(())
 }
@@ -711,6 +717,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
                 games()
             }
         }
+        #[cfg(feature = "internal-tools")]
         ("tools", _) => {
             if let Err(e) = tools(h) {
                 notice(&e.to_string())
@@ -748,9 +755,23 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             SHELL.with_borrow_mut(|s| s.paused = name == "pause");
             ui::action(h, 7)
         }
+        #[cfg(feature = "internal-tools")]
         ("command", "debug_start") => crate::diagnostics::start(h, v)?,
+        #[cfg(feature = "internal-tools")]
         ("command", "debug_stop") => crate::diagnostics::stop(h),
+        ("command", "check_updates") => ui::check_updates(h),
         ("command", "update") => ui::action(h, 6),
+        ("command", "local") => match v.as_str() {
+            Some("settings") => import_settings(h)?,
+            Some("history") => ui::action(h, 19),
+            Some("replay") => ui::action(h, 2),
+            Some("screen") => ui::action(h, 3),
+            Some("proxy") => ui::action(h, 18),
+            Some("prices") => ui::action(h, 16),
+            Some("market") => ui::action(h, 5),
+            Some("statistics") => ui::action(h, 8),
+            _ => return Err("未知操作".into()),
+        },
         ("workspace", "page")
             if web::testing()
                 && !web::public_probe()

@@ -1,9 +1,13 @@
 [package]
 name = "classicworld-desktop"
-version = "0.8.43"
+version = "0.8.44"
 edition = "2021"
 publish = false
 license = "GPL-3.0-or-later"
+
+[features]
+default = []
+internal-tools = []
 
 [dependencies]
 cw_transport = { package="classicworld-transport", path="..", default-features=false }

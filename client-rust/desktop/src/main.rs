@@ -11,7 +11,22 @@ mod channels;
 mod cloud;
 mod combat;
 mod details;
+#[cfg(feature = "internal-tools")]
 mod diagnostics;
+#[cfg(not(feature = "internal-tools"))]
+mod diagnostics {
+    use windows_sys::Win32::Foundation::HWND;
+    pub fn active() -> bool {
+        false
+    }
+    pub fn status() -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    pub fn stop(_: HWND) {}
+    pub fn tick(_: HWND) -> bool {
+        false
+    }
+}
 mod evidence;
 mod gear;
 mod history;
@@ -75,6 +90,7 @@ fn main() -> Result<()> {
         command.to_str(),
         Some(
             "--version"
+                | "--build-channel"
                 | "--self-test"
                 | "--scanner-self-test"
                 | "--apply-update"
@@ -96,8 +112,18 @@ fn main() -> Result<()> {
             println!("OneBanana settings saved")
         }
         Some("--settings") => println!("{}", settings::current().text()?),
-        Some("--check-accelerator") => println!("{}", live::accelerator_status()?),
-        Some("--check-loopback") => {
+        Some("--build-channel") => println!(
+            "{}",
+            if cfg!(feature = "internal-tools") {
+                "internal"
+            } else {
+                "public"
+            }
+        ),
+        Some("--check-accelerator") if cfg!(feature = "internal-tools") => {
+            println!("{}", live::accelerator_status()?)
+        }
+        Some("--check-loopback") if cfg!(feature = "internal-tools") => {
             let rounds = args
                 .get(1)
                 .map_or(Ok(1), |v| v.to_string_lossy().parse::<u32>())?;
@@ -156,7 +182,7 @@ fn main() -> Result<()> {
             sync::upload(&home()?.join("statistics"), path()?, |_| true)?
         ),
         Some("--scan") => println!("{}", scanner::png(path()?)?),
-        Some("--capture") => {
+        Some("--capture") if cfg!(feature = "internal-tools") => {
             let secs = args
                 .get(1)
                 .and_then(|x| x.to_str())

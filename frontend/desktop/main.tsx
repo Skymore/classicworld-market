@@ -70,11 +70,20 @@ function ResizeGrip() {
 function Logo() { return <img src={new URL('../../assets/app-icon.svg', import.meta.url).href} width="28" height="28" alt="" aria-hidden="true" />; }
 /** A downloaded release installs only when the player clicks; the game stays open. */
 function UpdateControl({ state, connected, busy, action }: { state: State; connected: boolean; busy: boolean; action(name: string): void }) {
+  const native = window.pywebview?.internalTools !== undefined;
+  if (native && state.updates === 'checking') return <span role="status">{tr('正在检查更新…', 'Checking for updates…')}</span>;
+  if (native && state.updates === 'queued') return <button className="text-link" disabled={busy} onClick={() => action('update')}
+    title={tr('点击取消等待', 'Click to cancel')}>{tr('任务结束后更新 · 取消', 'Update after task · Cancel')}</button>;
+  if (native && !['ready_to_update', 'restarting'].includes(state.updates)) {
+    const label = state.updates === 'checked' ? tr('已是最新版', 'Up to date') :
+      state.updates === 'retry_later' ? tr('重试更新', 'Retry update') : tr('检查更新', 'Check for updates');
+    return <button className="text-link" disabled={!connected || busy} title={tr('检查更新', 'Check for updates')} onClick={() => action('update')}>{label}</button>;
+  }
   if (state.updates === 'restarting') return <>{tr('正在更新…', 'Updating…')}</>;
   if (state.update_requested) return <>{state.desired ? tr('扫完当前摊位后更新', 'Updates after this shop') : tr('正在准备更新…', 'Preparing the update…')}</>;
   if (state.updates !== 'ready_to_update') return <>{updateLabel(state.updates)}</>;
   const tag = state.update_version ? 'v' + state.update_version.replace(/^v/, '') : tr('新版本', 'the new version');
-  return <button className="ui-btn primary footer-update" title={tr('客户端会短暂重启，游戏无需退出', 'The collector restarts briefly; the game stays open')} onClick={() => action('update')}
+  return <button className="ui-btn primary footer-update" title={native ? tr('任务结束后安装，客户端将重新启动', 'Install when idle and restart') : tr('客户端会短暂重启，游戏无需退出', 'The collector restarts briefly; the game stays open')} onClick={() => action('update')}
     disabled={!connected || busy || Boolean(state.remote_debug?.active)}>{tr(`更新到 ${tag}`, `Update to ${tag}`)}</button>;
 }
 
@@ -155,7 +164,7 @@ function App() {
         </div>
       </div>
     </header>
-    <RemoteDebugBanner state={state} update={setState} now={now} />
+    {window.pywebview?.internalTools !== false && <RemoteDebugBanner state={state} update={setState} now={now} />}
     <main className={'desktop-main ' + (tab === 'scan' ? 'scan-main' : tab === 'grind' ? 'grind-main' : isSite(tab) ? 'workspace-main site-main' : 'workspace-main')}>
       {tab === 'scan' ? <ScanPage state={state} connected={connected} busy={busy} error={error} now={now} selected={selected} select={setSelected}
           action={action} sweep={sweep} openSweep={() => setTab('sweep')} />
@@ -167,7 +176,7 @@ function App() {
     {connected && !state.maximized && <ResizeGrip />}
     <footer className="app-footer"><span><kbd>F9</kbd> {tr('停止扫描', 'stops scanning')} <b>·</b> {tr('扫描时保持游戏在前台', 'keep the game in front while scanning')}</span>
       <BugReport state={state} connected={connected} update={setState} />
-      <RemoteDebugTools state={state} connected={connected} update={setState} />
+      {window.pywebview?.internalTools !== false && <RemoteDebugTools state={state} connected={connected} update={setState} />}
       <span>{state.version ? `v${state.version}` : tr('正在连接', 'Connecting')} <b>·</b> <UpdateControl state={state} connected={connected} busy={busy} action={action} /></span></footer>
   </div>;
 }

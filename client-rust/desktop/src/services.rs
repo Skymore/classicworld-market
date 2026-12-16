@@ -345,7 +345,7 @@ fn execute(req: &Task, cache: &HistoryCache) -> Result<Value> {
         "compare" => compare(&cache.find(&req.input)?),
         "share" => share(&cache.find(&req.input["id"])?, &req.input),
         "report_bug" => report(&req.input),
-        "calibrate" => calibration(),
+        "calibrate" if cfg!(feature = "internal-tools") => calibration(),
         _ => Err("未知操作".into()),
     }
 }

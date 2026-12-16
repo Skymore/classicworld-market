@@ -26,13 +26,19 @@
   const api = {};
   for (const method of methods) api[method] = (name, value) =>
     typeof name === 'string' ? send(method, name, value) : send(method, '', name);
-  window.pywebview = {api};
-  const tools = () => send('tools');
-  document.addEventListener('contextmenu', e => {
-    if (!overlay && e.target.closest('.app-header,.app-footer')) { e.preventDefault(); tools(); }
-  });
+  const internalTools = document.currentScript.dataset.internal === '1';
+  window.pywebview = {api, internalTools};
+  if (internalTools) {
+    document.addEventListener('contextmenu', e => {
+      if (!overlay && e.target.closest('.app-header,.app-footer')) { e.preventDefault(); send('tools'); }
+    });
+  }
   document.addEventListener('keydown', e => {
-    if (e.key === 'F1' && !overlay) { e.preventDefault(); tools(); }
+    if (e.key !== 'F1' || overlay) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    if (internalTools) send('tools');
+    else api.command('check_updates');
   });
   document.addEventListener('mousedown', e => {
     if (e.button === 0 && !e.target.closest('button,input,select,[data-press]') &&
