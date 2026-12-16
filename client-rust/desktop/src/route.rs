@@ -80,7 +80,8 @@ pub fn next(room: u8, target: u8, (x, y): Point) -> Option<Step> {
             _ => PORTALS[target as usize - 1],
         }
     } else {
-        if room % 20 + 1 != target || room > 20 {
+        // Any supported room can be exited to the entrance when resuming a different room.
+        if room > 20 {
             return None;
         }
         let (px, py) = if matches!(room,7..=12|17..=20) {
@@ -126,6 +127,8 @@ fn jump(previous: Point, start: Point) -> bool {
 }
 #[derive(Default)]
 pub struct Track {
+    pub listening: bool,
+    pub connected: bool,
     session: Option<String>,
     pub place: Option<(u8, u8)>,
     pub pos: Option<(Point, Instant)>,
@@ -231,7 +234,8 @@ mod tests {
         }
         assert_eq!(next(0, 20, (415, 3)), Some(Step::Portal));
         assert_eq!(next(0, 1, (10, 200)), None);
-        assert_eq!(next(6, 8, (793, 33)), None);
+        assert_eq!(next(6, 8, (793, 33)), Some(Step::Portal));
+        assert_eq!(next(21, 8, (793, 33)), None);
         assert_eq!(next(20, 1, (50, 1421)), Some(Step::Portal));
         assert_eq!(next(12, 13, (-45, 1513)), Some(Step::Climb));
         assert_eq!(next(7, 8, (50, 1200)), Some(Step::Drop));

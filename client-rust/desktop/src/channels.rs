@@ -51,7 +51,7 @@ impl Tour {
             && self.later.iter().all(|c| (1..=40).contains(c))
             && (!self.returning || self.channel <= 6)
     }
-    pub fn load() -> Result<Self> {
+    pub fn load() -> Result<Option<Self>> {
         let path = Self::path()?;
         if crate::settings::current().scan_resume && path.try_exists()? {
             let t: Self = serde_json::from_value(crate::sync::read(&path)?)?;
@@ -59,10 +59,10 @@ impl Tour {
                 return Err("进度无效，请在设置中关闭续扫".into());
             }
             if !t.complete {
-                return Ok(t);
+                return Ok(Some(t));
             }
         }
-        Ok(Self::default())
+        Ok(None)
     }
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;

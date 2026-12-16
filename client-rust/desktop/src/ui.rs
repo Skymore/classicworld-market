@@ -225,7 +225,7 @@ fn work(
     path: Option<PathBuf>,
     member: Option<PathBuf>,
     bridge: Option<crate::bridge::Config>,
-    selected: Option<usize>,
+    selected: Option<crate::sweep::Target>,
     control: Receiver<&'static str>,
     send: impl FnMut(String) -> bool,
 ) -> Result<String> {
@@ -598,10 +598,15 @@ unsafe fn launch(
     if id != 6 {
         crate::desktop::begin(id);
     }
-    let selected = (id == 14).then(crate::desktop::selected_window).flatten();
     let (tx, rx) = sync_channel(4);
     let (sender, control) = sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
+    let selected = if id == 14 {
+        crate::desktop::selected_window()
+            .map(|hwnd| crate::sweep::Target::activate(hwnd, stop.clone()))
+    } else {
+        None
+    };
     JOB.with_borrow_mut(|j| {
         *j = Some(Job {
             id,

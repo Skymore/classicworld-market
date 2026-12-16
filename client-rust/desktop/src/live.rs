@@ -417,6 +417,11 @@ pub fn capture(
                 m.watch_connections(!pids.is_empty());
             }
             filter(monitor.as_ref(), &owners);
+            if let Some(feed) = route {
+                let mut tracker = feed.lock().unwrap();
+                tracker.listening = true;
+                tracker.connected = !owners.is_empty();
+            }
             v6flows = owners.iter().filter(|k| k.0.is_ipv6()).copied().collect();
             sessions.retain(|k, s| {
                 let keep = owners.contains(k);

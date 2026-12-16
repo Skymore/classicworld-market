@@ -19,6 +19,11 @@ use windows_sys::Win32::{
 mod checkout;
 #[path = "purchase.rs"]
 mod purchase;
+#[path = "scan_input.rs"]
+mod scan_input;
+pub use scan_input::Target;
+#[path = "startup.rs"]
+mod startup;
 type Point = (i32, i32);
 macro_rules! asset {
     ($name:literal) => {
@@ -88,7 +93,7 @@ impl Patch {
     }
     // Native sprites have sharper edges than the scaled reference. Compare
     // contrast, as in the original scanner, instead of requiring equal pixels.
-    fn native_coins(&self, f: &Rgba) -> Vec<Point> {
+    fn coins(&self, f: &Rgba) -> Vec<Point> {
         let mut hits = Vec::new();
         if f.width < self.w || f.height < self.h {
             return hits;
@@ -121,6 +126,11 @@ impl Patch {
         }
         let n = self.rgb.len() as i64;
         let energy = n * sum_sq - sum.iter().map(|v| v * v).sum::<i64>();
+        // Reject unrelated yellow scenery before computing full correlation.
+        let probes: [(usize, [u8; 3]); 32] = std::array::from_fn(|i| {
+            let p = (i * 2 + 1) * self.rgb.len() / 64;
+            ((p / self.w * f.width + p % self.w) * 4, self.rgb[p])
+        });
         for y in 0..=f.height - self.h {
             'candidate: for x in 0..=f.width - self.w {
                 let (r, g, b) = f.rgb(x + ax, y + ay);
@@ -143,6 +153,17 @@ impl Patch {
                             }
                         })
                     }) {
+                        continue 'candidate;
+                    }
+                }
+                let first = (y * f.width + x) * 4;
+                let mut error = 0;
+                for &(off, c) in &probes {
+                    let p = first + off;
+                    error += u32::from(f.data[p].abs_diff(c[0]))
+                        + u32::from(f.data[p + 1].abs_diff(c[1]))
+                        + u32::from(f.data[p + 2].abs_diff(c[2]));
+                    if error > 32 * 3 * 45 {
                         continue 'candidate;
                     }
                 }
@@ -262,12 +283,9 @@ impl Vision {
         };
         let mut signs = false;
         let mut targets = vec![];
+        let mut houses = vec![];
         for (i, pat) in self.coins.iter().enumerate() {
-            let hits = if self.native {
-                pat.native_coins(f)
-            } else {
-                pat.locate(f)
-            };
+            let hits = pat.coins(f);
             for (ax, ay) in hits {
                 let x = ax - pat.w as i32 / 2;
                 let y = ay - pat.h as i32 / 2;
@@ -275,7 +293,6 @@ impl Vision {
                     continue;
                 }
                 signs = true;
-                let mut red = 0;
                 let mut mask = [0u64; 32];
                 let left = dx(105);
                 for (dy, row) in mask.iter_mut().enumerate().take(pat.h - 1).skip(2) {
@@ -286,14 +303,11 @@ impl Vision {
                             && r.saturating_sub(g) > 35
                             && r.saturating_sub(b) > 15
                         {
-                            if self.native {
-                                *row |= 1 << (dx - left);
-                            }
-                            red += 1
+                            *row |= 1 << (dx - left);
                         }
                     }
                 }
-                if (self.native && preparing(mask)) || (!self.native && red >= 15) {
+                if preparing(mask, self.native) {
                     continue;
                 }
                 let p = if i == 0 {
@@ -302,12 +316,98 @@ impl Vision {
                     (ax + dx(65), ay - dy(28))
                 };
                 if !targets.iter().any(|t| close(*t, p)) {
-                    targets.push(p)
+                    targets.push(p);
+                    if i != 0 {
+                        houses.push((x, y, i));
+                    }
                 }
             }
         }
+        self.add_bases(f, houses, &mut targets, dx, dy);
         targets.sort_unstable();
         (targets, signs)
+    }
+    fn add_bases(
+        &self,
+        f: &Rgba,
+        houses: Vec<(i32, i32, usize)>,
+        targets: &mut Vec<Point>,
+        dx: impl Fn(i32) -> i32,
+        dy: impl Fn(i32) -> i32,
+    ) {
+        // Only learn the visible plinth from complete houses in this frame.
+        // Keep the click in its outer strip, clear of the owner's feet.
+        if (f.width, f.height) == (1366, 768) || (f.width, f.height) == (1920, 1080) {
+            let Ok(top) = Rgba::new(
+                &f.data[..f.width * dy(240) as usize * 4],
+                f.width,
+                dy(240) as usize,
+            ) else {
+                return;
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (x, y, i) in houses {
+                let (l, r, b) = match i {
+                    1 => (17, 184, 133),
+                    2 | 5 => (9, 206, 133),
+                    3 => (9, 188, 133),
+                    4 => (12, 210, 140),
+                    6 => (33, 168, 133),
+                    _ => continue,
+                };
+                let left = x - dx(l) + dx(40);
+                let bottom = y + dy(b);
+                let w = dx(r + l - 80) as usize;
+                let h = dy(24) as usize;
+                let sy = bottom - dy(25);
+                if left < 0
+                    || left as usize + w >= f.width
+                    || bottom >= f.height as i32 - 5
+                    || sy < 0
+                    || y < dy(110)
+                {
+                    continue;
+                }
+                let mut samples = Vec::with_capacity(w * h);
+                let mut dark = 0;
+                let mut sum = 0.;
+                let mut squares = 0.;
+                for py in sy as usize..sy as usize + h {
+                    for px in left as usize..left as usize + w {
+                        let (r, g, b) = f.rgb(px, py);
+                        let gray = (299. * r as f64 + 587. * g as f64 + 114. * b as f64) / 1000.;
+                        if gray < 75. {
+                            dark += 1;
+                        }
+                        sum += gray;
+                        squares += gray * gray;
+                        samples.push([r, g, b]);
+                    }
+                }
+                let n = (w * h) as f64;
+                if dark * 40 < w * h || squares / n - (sum / n).powi(2) < 24. * 24. {
+                    continue;
+                }
+                // Limit matching work for repeated signs with the same artwork.
+                if seen.len() >= 16
+                    || !seen.insert((w, samples[w / 3], samples[w * h / 2], samples[w * h - 1]))
+                {
+                    continue;
+                }
+                let base = Patch::from_pixels(w, h, samples);
+                for (mx, my) in base.locate(&top) {
+                    let px = mx - w as i32 / 2;
+                    let py = my - h as i32 / 2;
+                    if px < dx(210) || py - dy(b - 25) + self.coins[i].h as i32 / 2 >= dy(60) {
+                        continue;
+                    }
+                    let landing = (px + dx(9), my);
+                    if !targets.iter().any(|t| close(*t, landing)) {
+                        targets.push(landing);
+                    }
+                }
+            }
+        }
     }
     #[cfg(test)]
     fn stalls(&self, f: &Rgba) -> Vec<Point> {
@@ -316,7 +416,8 @@ impl Vision {
 }
 // The pink and gold sign borders also contain red pixels. Only reject a
 // compact status marker, not an entire border or a neighbouring roof.
-fn preparing(mut mask: [u64; 32]) -> bool {
+fn preparing(mut mask: [u64; 32], native: bool) -> bool {
+    let span = if native { 7..=15 } else { 10..=20 };
     for y in 0..mask.len() {
         while mask[y] != 0 {
             let x = mask[y].trailing_zeros() as usize;
@@ -338,8 +439,8 @@ fn preparing(mut mask: [u64; 32]) -> bool {
                 }
             }
             let (w, h) = (r + 1 - l, b + 1 - y);
-            if (7..=15).contains(&w)
-                && (7..=15).contains(&h)
+            if span.contains(&w)
+                && span.contains(&h)
                 && w * 10 >= 7 * h
                 && w * 10 <= 14 * h
                 && count * 100 >= 15 * w * h
@@ -585,6 +686,7 @@ struct Change {
     phase: Phase,
     at: Instant,
 }
+#[derive(Debug, PartialEq)]
 enum ChangeStep {
     Wait,
     Key(u16),
@@ -628,7 +730,7 @@ impl Change {
             {
                 return Ok(Accepted);
             }
-            if epoch > self.epoch && place.is_some() {
+            if epoch > self.epoch && place.is_some() && place != Some((self.target, room)) {
                 return Err("报文确认了非目标频道".into());
             }
             if self.at.elapsed() > Duration::from_secs(3)
@@ -645,8 +747,16 @@ impl Change {
         if epoch != self.epoch || place != Some((self.old, room)) {
             return Err("换线前连接变化".into());
         }
+        self.select(v)
+    }
+    fn select(&mut self, v: &View) -> Result<ChangeStep> {
+        use ChangeStep::*;
+        if self.phase == Phase::Menu && v.channel.is_some() && !v.menu {
+            self.phase = Phase::Select;
+        }
         if self.phase == Phase::Menu && v.menu && v.channel.is_none() {
             self.phase = Phase::Select;
+            self.at = Instant::now();
             return Ok(Key(VK_RETURN));
         }
         if !matches!(self.phase, Phase::Select | Phase::Confirm(..)) {
@@ -655,7 +765,7 @@ impl Change {
         let Some((current, picked, n)) = v.channel else {
             return Ok(Wait);
         };
-        if current != self.old || usize::from(self.target) > n {
+        if current != self.old || usize::from(self.target) > n || !(1..=40).contains(&current) {
             return Err("频道菜单和当前频道不一致".into());
         }
         let actual = picked.unwrap_or(current);
@@ -683,9 +793,17 @@ impl Change {
         Ok(Key(key))
     }
 }
+fn client_size(hwnd: HWND) -> Result<(i32, i32)> {
+    let mut rect = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        return Err("无法读取游戏窗口尺寸".into());
+    }
+    Ok((rect.right, rect.bottom))
+}
 struct Window {
     hwnd: HWND,
-    origin: POINT,
+    pid: u32,
+    target: Option<Target>,
     size: (i32, i32),
 }
 const NATIVE: (i32, i32) = (1366, 768);
@@ -702,42 +820,23 @@ fn check_size((w, h): (i32, i32), buying: bool) -> Result<()> {
     Err(format!("游戏窗口为 {w} × {h}，请调整为 {supported}").into())
 }
 impl Window {
-    fn current() -> Result<Self> {
+    fn current(target: Option<Target>) -> Result<Self> {
         let hwnd = foreground()?;
-        let mut origin = POINT { x: 0, y: 0 };
+        let mut pid = 0;
         unsafe {
-            if ClientToScreen(hwnd, &mut origin) == 0 {
-                return Err("窗口不可用".into());
-            }
+            GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        let mut rect = unsafe { std::mem::zeroed() };
-        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
-            return Err("无法读取游戏窗口尺寸".into());
+        if pid == 0 || target.as_ref().is_some_and(|t| !t.same(hwnd, pid)) {
+            return Err("前台不是选中的游戏窗口，请刷新后重试".into());
         }
+        let size = client_size(hwnd)?;
         Ok(Self {
             hwnd,
-            origin,
-            size: (rect.right, rect.bottom),
+            pid,
+            target,
+            size,
         })
     }
-    fn check(&self) -> Result<()> {
-        if unsafe { GetAsyncKeyState(VK_F12.into()) } < 0 {
-            return Err("已按 F12 停止扫描".into());
-        }
-        let w = Self::current()?;
-        if w.hwnd != self.hwnd {
-            return Err("游戏窗口已切换，扫描停止".into());
-        }
-        if w.size != self.size {
-            return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
-        }
-        if (w.origin.x, w.origin.y) != (self.origin.x, self.origin.y) {
-            return Err("游戏窗口已移动，请重新开始扫描".into());
-        }
-        Ok(())
-    }
-    // Post only to the explicitly armed game window. Do not move the system
-    // pointer or send input to whichever program happens to have focus later.
     fn motion(&self, step: crate::route::Step, keys: [u8; 5]) -> Result<()> {
         use crate::route::Step;
         self.check()?;
@@ -749,37 +848,7 @@ impl Window {
             Step::Drop => &[down, jump],
             Step::Scan => return Ok(()),
         };
-        let mut held = vec![];
-        let result = (|| -> Result<()> {
-            for &scan in sequence {
-                self.check()?;
-                let ext = matches!(scan,71..=73|75|77|79..=83);
-                let vk = unsafe {
-                    MapVirtualKeyW(
-                        u32::from(scan) | if ext { 0xe000 } else { 0 },
-                        MAPVK_VSC_TO_VK,
-                    )
-                };
-                let param = 1 | ((scan as isize) << 16) | if ext { 1 << 24 } else { 0 };
-                if vk == 0
-                    || unsafe { PostMessageW(self.hwnd, WM_KEYDOWN, vk as usize, param) } == 0
-                {
-                    return Err("移动键不可用".into());
-                }
-                held.push((vk, param));
-                sleep(Duration::from_millis(48));
-            }
-            if matches!(step, Step::Climb) {
-                sleep(Duration::from_millis(112))
-            }
-            Ok(())
-        })();
-        for (vk, param) in held.into_iter().rev() {
-            unsafe {
-                PostMessageW(self.hwnd, WM_KEYUP, vk as usize, param | 0xc0000000);
-            }
-        }
-        result
+        self.press(sequence, if step == Step::Climb { 160 } else { 48 })
     }
     fn act(&self, a: Action) -> Result<()> {
         self.check()?;
@@ -791,6 +860,12 @@ impl Window {
             }
         };
         match a {
+            Action::Key(v)
+                if matches!(v, VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_RETURN)
+                    && self.target.is_some() =>
+            {
+                self.menu_key(v)?;
+            }
             Action::Key(v) => {
                 let scan = unsafe { MapVirtualKeyW(v.into(), MAPVK_VK_TO_VSC) } as isize;
                 let param = 1
@@ -808,10 +883,10 @@ impl Window {
                 if !(1..self.size.0 - 1).contains(&x) || !(1..self.size.1 - 1).contains(&y) {
                     return Err("坐标越界".into());
                 }
-                let pt = POINT {
-                    x: x + self.origin.x,
-                    y: y + self.origin.y,
-                };
+                let pt = self.point(x, y)?;
+                if self.target.is_some() {
+                    return self.click_shop(a, x, y);
+                }
                 let pos = x as isize | ((y as isize) << 16);
                 if unsafe { WindowFromPoint(pt) } != self.hwnd {
                     return Err("目标被遮挡".into());
@@ -827,9 +902,7 @@ impl Window {
                     for i in 0..if matches!(a, Action::Open(_)) { 2 } else { 1 } {
                         sleep(Duration::from_millis(if i == 0 { 50 } else { 80 }));
                         self.check()?;
-                        if unsafe { WindowFromPoint(pt) } != self.hwnd {
-                            return Err("目标被遮挡".into());
-                        }
+                        self.point(x, y)?;
                         post(WM_LBUTTONDOWN, 1, pos)?;
                         sleep(Duration::from_millis(50));
                         post(WM_LBUTTONUP, 0, pos)?;
@@ -847,7 +920,7 @@ pub fn run(cycle: bool, mut send: impl FnMut(String) -> bool) -> Result<String> 
 pub fn tour(
     mut send: impl FnMut(String) -> bool,
     trade: Option<std::sync::Arc<crate::buyer::Trade>>,
-    selected: Option<usize>,
+    selected: Option<Target>,
 ) -> Result<String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tracking = crate::route::Feed::default();
@@ -882,34 +955,48 @@ fn scan(
     send: &mut impl FnMut(String) -> bool,
     route: Option<&crate::route::Feed>,
     trade: Option<&crate::buyer::Trade>,
-    selected: Option<usize>,
+    selected: Option<Target>,
 ) -> Result<String> {
     let mut buyer = trade.map(purchase::Purchaser::new).transpose()?;
     let mut plan = Plan::new(cycle);
     let dir = crate::home()?.join("pending");
     let mut reader = Session::default();
-    for n in (1..=5).rev() {
-        if !send(format!("请切换到游戏 · {n} 秒后开始")) {
-            return Ok("已取消".into());
+    if let Some(target) = &selected {
+        let start = Instant::now();
+        while !target.focused() {
+            if !send("正在切换至游戏窗口".into()) {
+                return Ok("已取消".into());
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("游戏窗口未能切到前台".into());
+            }
+            sleep(Duration::from_millis(100));
         }
-        sleep(Duration::from_secs(1))
+    } else {
+        for n in (1..=5).rev() {
+            if !send(format!("请切换到游戏 · {n} 秒后开始")) {
+                return Ok("已取消".into());
+            }
+            sleep(Duration::from_secs(1))
+        }
     }
-    let window = Window::current()?;
-    if selected.is_some_and(|id| id != window.hwnd as usize) {
-        return Err("前台不是选中的游戏窗口，请刷新后重试".into());
-    }
+    let window = Window::current(selected)?;
     check_size(window.size, trade.is_some())?;
     window.check()?;
     let vision = Vision::new(window.size == NATIVE)?;
     if !send("正在识别游戏画面".into()) {
         return Ok("已取消".into());
     }
-    let regular = if route.is_some() && !trade.is_some_and(|t| t.recent_only) {
+    let saved_tour = if route.is_some() && !trade.is_some_and(|t| t.recent_only) {
         crate::channels::Tour::load()?
     } else {
         Default::default()
     };
-    let mut tour = crate::priority::Navigation::new(regular, trade);
+    let mut use_current_room = saved_tour.is_none() && trade.is_none();
+    let mut tour = crate::priority::Navigation::new(saved_tour.unwrap_or_default(), trade);
+    let mut startup = route.map(|_| startup::Connect::default());
+    let mut binding_retry = false;
+    let mut waiting_bindings = None;
     let mut target = tour.current.room;
     let mut changing: Option<Change> = None;
     let mut any_sign = false;
@@ -934,7 +1021,14 @@ fn scan(
         if trade.is_some_and(|t| !t.valid()) {
             return Ok("本机扫货已停止".into());
         }
-        window.check()?;
+        let paused = window.wait_for_drag()?;
+        since += paused;
+        if let Some(change) = changing.as_mut() {
+            change.at += paused;
+        }
+        if let Some(connect) = startup.as_mut() {
+            connect.pause(paused);
+        }
         let (data, w, h) = pixels(window.hwnd)?;
         if (w as i32, h as i32) != window.size {
             return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
@@ -978,7 +1072,7 @@ fn scan(
         };
         if let Some(feed) = route {
             use crate::route::Step;
-            let (place, pos, shops, fault, epoch, last, keys, grounded) = {
+            let (place, pos, shops, fault, epoch, last, keys, grounded, listening, connected) = {
                 let track = feed.lock().unwrap();
                 (
                     track.place,
@@ -989,19 +1083,65 @@ fn scan(
                     track.last,
                     track.keys.motion(),
                     track.grounded,
+                    track.listening,
+                    track.connected,
                 )
             };
             if fault {
                 return Err("采集已退出".into());
             }
+            if let Some(connect) = &mut startup {
+                let action = connect.step(&view, listening, connected, place, epoch)?;
+                if !send(connect.status()) {
+                    return Ok("已停止".into());
+                }
+                match action {
+                    ChangeStep::Key(key) => window.menu_key(key)?,
+                    ChangeStep::Accepted => {
+                        let (ch, room) = place.ok_or("未收到市场地图")?;
+                        if use_current_room {
+                            tour.current.room = room.max(1);
+                            target = tour.current.room;
+                            use_current_room = false;
+                        }
+                        expected = Some(ch);
+                        startup = None;
+                        since = Instant::now();
+                        reset_until = since + Duration::from_millis(1100);
+                    }
+                    ChangeStep::Wait => (),
+                    ChangeStep::Refused => return Err("无法建立市场连接".into()),
+                }
+                sleep(Duration::from_millis(110));
+                continue;
+            }
+            // On a missed preset snapshot the old scanner obtains exactly one
+            // more handshake. Do not guess a movement key or skip this room.
+            if let Some((_, room)) = place
+                .filter(|(_, r)| *r != target && !reached && changing.is_none() && keys.is_none())
+            {
+                let started = waiting_bindings.get_or_insert_with(Instant::now);
+                if started.elapsed() > Duration::from_secs(4) {
+                    if binding_retry {
+                        return Err("未收到完整移动键位，请检查游戏键位设置".into());
+                    }
+                    binding_retry = true;
+                    waiting_bindings = None;
+                    startup = Some(startup::Connect::recover_bindings(epoch, room));
+                    since = Instant::now();
+                    continue;
+                }
+            } else {
+                waiting_bindings = None;
+            }
             let progress = if changing.is_some() {
                 "正在换线".to_string()
             } else if place.is_none() {
-                "等待游戏连接，请在自由市场切换一次频道".to_string()
+                "等待市场地图同步".to_string()
             } else if keys.is_none()
                 || (pos.is_none() && place.is_some_and(|(_, room)| room != target))
             {
-                "等待角色位置，请在市场入口走动一下".to_string()
+                "正在同步角色位置和键位".to_string()
             } else {
                 format!(
                     "第 {} 轮 · {} 线 · 目标 {target} 洞 · 已记录 {shops} 家",
@@ -1013,7 +1153,7 @@ fn scan(
             }
             if let Some(change) = &mut changing {
                 match change.step(&view, place, target, epoch, last)? {
-                    ChangeStep::Key(key) => window.act(Action::Key(key))?,
+                    ChangeStep::Key(key) => window.menu_key(key)?,
                     ChangeStep::Wait => (),
                     ChangeStep::Accepted | ChangeStep::Refused => {
                         if place != Some((tour.current.channel, target)) {
@@ -1150,7 +1290,7 @@ fn scan(
                 }
                 changing = Some(Change::new(ch, tour.current.channel, epoch));
                 since = Instant::now();
-                window.act(Action::Key(VK_ESCAPE))?;
+                window.menu_key(VK_ESCAPE)?;
                 sleep(Duration::from_millis(250));
                 continue;
             }
@@ -1243,6 +1383,30 @@ fn scan(
             }
             return Ok(format!("扫描结束    已记录 {count} 家"));
         }
+        if let Action::Open((x, y)) = a {
+            // Detection and motion can span multiple rendered frames. Never
+            // carry an old shop or a cropped base through a window drag.
+            window.check()?;
+            let (latest, w, h) = pixels(window.hwnd)?;
+            if (w as i32, h as i32) != window.size {
+                return Err("游戏窗口尺寸已改变".into());
+            }
+            let frame = Rgba::new(&latest, w, h)?;
+            let stable = !menu(&frame)
+                && find_channel_menu(&frame).is_err()
+                && vision.leave.locate(&frame).is_empty()
+                && vision
+                    .detect(&frame)
+                    .0
+                    .into_iter()
+                    .any(|(px, py)| x.abs_diff(px) <= 3 && y.abs_diff(py) <= 4);
+            if !stable {
+                plan.phase = Phase::Search;
+                plan.candidate = None;
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
         if a != Action::Wait {
             window.act(a)?
         }
@@ -1273,6 +1437,31 @@ mod tests {
         assert!(!menu(&img.view()));
     }
     #[test]
+    fn check_channel_samples() -> Result<()> {
+        let Some(list) = std::env::var_os("ONEBANANA_CHANNEL_SAMPLES") else {
+            return Ok(());
+        };
+        let mut checked = 0;
+        let list = std::path::Path::new(&list);
+        for row in std::fs::read_to_string(list)?.lines() {
+            let parts: Vec<_> = row.split_whitespace().collect();
+            assert_eq!(parts.len(), 6);
+            let data = std::fs::read(list.parent().unwrap().join(parts[0]))?;
+            let frame = Rgba::new(&data, parts[1].parse()?, parts[2].parse()?)?;
+            assert_eq!(menu(&frame), parts[3] == "1");
+            let actual = find_channel_menu(&frame)
+                .ok()
+                .map(|(c, _)| (c.channel, c.picked, c.buttons));
+            let expected: u8 = parts[4].parse()?;
+            let buttons: usize = parts[5].parse()?;
+            assert_eq!(actual, (expected != 0).then_some((expected, None, buttons)));
+            checked += 1;
+        }
+        assert!(checked > 0);
+        eprintln!("Validated {checked} local channel frames");
+        Ok(())
+    }
+    #[test]
     fn offline_scan_samples() -> Result<()> {
         let Some(list) = std::env::var_os("ONEBANANA_SCAN_SAMPLES") else {
             return Ok(());
@@ -1299,6 +1488,35 @@ mod tests {
         }
         eprintln!("checked={checked}, stalls={stalls}, leave={leaves}");
         assert!(checked > 0);
+        Ok(())
+    }
+    #[test]
+    fn plinth_is_learned_from_visible_house_only() -> Result<()> {
+        let v = Vision::new(false)?;
+        let mut f = market_core::reader::RgbaBuf::filled(1920, 1080, [0; 3]);
+        let base = |f: &mut market_core::reader::RgbaBuf, x: usize, y: usize| {
+            for j in 0..24 {
+                for i in 0..121 {
+                    let c = if j == 0 || j == 23 || i % 19 == 0 {
+                        0
+                    } else {
+                        ((i * 19 + j * 7) % 200 + 50) as u8
+                    };
+                    f.set(x + i, y + j, [c, c, c])
+                }
+            }
+        };
+        base(&mut f, 610, 44);
+        base(&mut f, 25, 44);
+        assert!(v.stalls(&f.view()).is_empty());
+        let template = &v.coins[1];
+        for (i, c) in template.rgb.iter().enumerate() {
+            f.set(400 + i % template.w, 300 + i / template.w, *c);
+        }
+        base(&mut f, 423, 408);
+        let hits = v.stalls(&f.view());
+        assert!(hits.contains(&(619, 56)));
+        assert!(!hits.contains(&(34, 56)));
         Ok(())
     }
     #[test]
@@ -1347,9 +1565,11 @@ mod tests {
             f.set(50 + i % p.w, 100 + i / p.w, *c)
         }
         assert_eq!(v.stalls(&f.view()), [(125, 74)]);
-        for x in 160..172 {
-            for y in 104..110 {
-                f.set(x, y, [255, 0, 0])
+        for x in 160..174 {
+            for y in 104..118 {
+                if !(163..171).contains(&x) || !(107..115).contains(&y) {
+                    f.set(x, y, [255, 0, 0])
+                }
             }
         }
         assert!(v.stalls(&f.view()).is_empty());
