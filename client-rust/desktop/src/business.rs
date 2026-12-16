@@ -578,8 +578,14 @@ impl State {
             s.rosters += 1;
             s.roster_members += r.character_ids.len() as u64;
             self.evidence = Some(crate::evidence::Evidence::Room(r));
-        } else if let Some(event) = self.market.observe(d, self.location, t) {
-            self.evidence = Some(event);
+        }
+        // Offline totals keep shop and roster counts but never upload live
+        // departures or render a market map. Do not retain every historical
+        // room's players, stall appearances and names across replay sessions.
+        if !s.totals_only {
+            if let Some(event) = self.market.observe(d, self.location, t) {
+                self.evidence = Some(event);
+            }
         }
         match short(d, 0) {
             0x1a6 | 0x1a9 => {

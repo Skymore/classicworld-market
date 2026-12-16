@@ -227,13 +227,22 @@ fn local_chart_and_totals_parity() -> Result<()> {
     };
     let files: Vec<std::path::PathBuf> = serde_json::from_reader(File::open(file)?)?;
     assert!(!files.is_empty());
-    let mut full = Stats::default();
+    let mut full = Stats::configured();
     let mut compact = Stats::totals();
     for stats in [&mut full, &mut compact] {
         run_files(&files, stats, &mut |_| true, None)?;
         assert!(stats.frames > 0 && stats.invalid_uploads == 0);
     }
     assert!(!full.runs.is_empty());
+    assert_eq!(full.rosters, compact.rosters);
+    assert_eq!(full.roster_members, compact.roster_members);
+    assert_eq!(full.shop_failures, compact.shop_failures);
+    assert_eq!(full.shops, compact.shops);
+    assert_eq!(full.owners, compact.owners);
+    assert_eq!(full.rows, compact.rows);
+    assert_eq!(full.price_sum, compact.price_sum);
+    assert_eq!(full.stock_sum, compact.stock_sum);
+    assert_eq!(full.bundle_sum, compact.bundle_sum);
     assert_eq!(full.runs.len(), compact.runs.len());
     assert_eq!(full.segments.len(), compact.segments.len());
     let book = crate::prices::Book::default();
