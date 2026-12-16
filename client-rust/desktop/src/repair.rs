@@ -25,12 +25,25 @@ pub struct Index {
     windows: Vec<Window>,
     latest_end: Vec<f64>,
     subtotals: HashMap<usize, Subtotal>,
+    connections: HashMap<usize, ConnectionCheck>,
     replay_windows: HashMap<u32, (f64, f64, usize)>,
     ends: Vec<(f64, usize, f64)>,
     evidence: HashMap<usize, Option<Facts>>,
 }
 // An old summary may end ten minutes after its last active segment.
 // These bounded windows provide independent evidence, never a new run.
+// Early live Tracker instances were keyed by connection, while history
+// only recorded a character. This independent view is not additive. A
+// connection can appear in several overlapping rows. Never serialize its ID.
+#[derive(Default)]
+struct ConnectionCheck {
+    session: Option<String>,
+    ambiguous: bool,
+    xp: u64,
+    gains: u64,
+    money: u64,
+    outside: u64,
+}
 struct Window {
     row: usize,
     start: f64,
@@ -99,6 +112,14 @@ impl Index {
                         })
                         .collect::<Option<Vec<_>>>();
                     if let Some(parts) = windows {
+                        // Early estimated-kill runs counted positive gains. Restrict
+                        // this diagnostic to one recorded segment, never a chain.
+                        if parts.len() == 1
+                            && r["kills_estimated"] == true
+                            && (parts[0].start - a).abs() <= 0.0005
+                        {
+                            ix.connections.insert(i, ConnectionCheck::default());
+                        }
                         ix.windows.extend(parts)
                     }
                 }
@@ -219,12 +240,8 @@ impl Index {
                 });
         }
     }
-    pub fn confirmed_gain(&mut self, st: &State, t: f64, old: u64) {
-        let (Some(actor), Some((_, map)), Some(total)) = (st.actor, st.location, st.experience)
-        else {
-            return;
-        };
-        let Some(delta) = total.checked_sub(old).filter(|n| *n > 0) else {
+    pub fn record_changes(&mut self, name: &str, st: &State, t: f64, delta: u64, money: u64) {
+        let (Some(actor), Some((_, map))) = (st.actor, st.location) else {
             return;
         };
         let lo = self.latest_end.partition_point(|end| *end <= t);
@@ -239,13 +256,41 @@ impl Index {
                         .get(&w.row)
                         .is_some_and(|f| f.as_ref().is_some_and(|f| f.actor == actor))
             })
-            .map(|w| w.row);
-        let Some(i) = candidates.next() else { return };
-        if let Some(other) = candidates.next() {
-            for row in [i, other].into_iter().chain(candidates) {
-                self.subtotals.entry(row).or_default().shared += 1;
+            .map(|w| (w.row, w.start));
+        let mut first = None;
+        let mut shared = false;
+        for (i, start) in &mut candidates {
+            if let Some(c) = self.connections.get_mut(&i) {
+                // Require a positive EXP change in the exact starting
+                // millisecond. Do not select a session by matching totals.
+                if delta > 0 && (t - start).abs() <= 0.0005 {
+                    if c.session.as_ref().is_some_and(|old| old != name) {
+                        c.ambiguous = true;
+                    }
+                    c.session.get_or_insert_with(|| name.to_owned());
+                }
+                if c.session.as_deref() == Some(name) {
+                    c.xp = c.xp.saturating_add(delta);
+                    c.money = c.money.saturating_add(money);
+                    c.gains += u64::from(delta > 0);
+                } else if c.session.is_some() {
+                    c.outside += 1;
+                }
             }
-        } else {
+            if delta == 0 {
+                continue;
+            }
+            if let Some(k) = first {
+                if !shared {
+                    self.subtotals.entry(k).or_default().shared += 1;
+                }
+                self.subtotals.entry(i).or_default().shared += 1;
+                shared = true;
+            } else {
+                first = Some(i);
+            }
+        }
+        if let Some(i) = first.filter(|_| !shared) {
             let item = self.subtotals.entry(i).or_default();
             item.gains += 1;
             item.xp = item.xp.saturating_add(delta);
@@ -517,6 +562,7 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                 "replay_delta",
                 "legacy_comparison",
                 "segment_check",
+                "connection_check",
                 "review_only",
             ] {
                 record.remove(key);
@@ -615,7 +661,7 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                     } else {
                         times.push((id, dt))
                     }
-                    if let Some(v) = book.maps.get(&id).and_then(|m| m["name"].as_str()) {
+                    if let Some(v) = book.map_name(id) {
                         p["map_name"] = v.into()
                     }
                 }
@@ -627,11 +673,7 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
                 r["map_name"] = Value::Null
             }
         }
-        if let Some(v) = r["map_id"]
-            .as_u64()
-            .and_then(|id| book.maps.get(&(id as u32)))
-            .and_then(|m| m["name"].as_str())
-        {
+        if let Some(v) = r["map_id"].as_u64().and_then(|id| book.map_name(id as u32)) {
             r["map_name"] = v.into()
         }
         reprice(r, book, report);
@@ -858,7 +900,32 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
             }
             json!({"xp":e.xp,"events":e.gains,"ambiguous":e.shared,"same_exp":same})
         });
+        // Overlap, dropped frames and elapsed/active-time discrepancies
+        // prevent these subtotals from being treated as a replay candidate.
+        let connection = index.connections.get(&i).filter(|c| {
+            !r.is_object()
+                && !duplicate[i]
+                && !c.ambiguous
+                && c.session.is_some()
+                && c.outside > 0
+                && !index.gaps.iter().any(|t| *t >= start && *t <= end)
+        });
+        let connection = connection.map(|c| {
+            let same = row["exp"] == c.xp && row["mesos"] == c.money && row["kills"] == c.gains;
+            flags.push(if same {
+                "仅按起点连接核对，分段经验、金币增量和估算击杀吻合，不作为独立场次"
+            } else {
+                "同角色出现多条连接，已另列起点连接的小计"
+            });
+            json!({
+                "xp": c.xp, "mesos": c.money, "estimated_kills": c.gains,
+                "other_events": c.outside, "same_totals": same
+            })
+        });
         let notes = json!(flags);
+        if let Some(view) = connection {
+            row["connection_check"] = view;
+        }
         if let Some(check) = check {
             row["segment_check"] = check;
         }
@@ -886,6 +953,7 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     };
     let paths = files(&base.join("frames"))?;
     let mut stats = Stats::totals();
+    stats.towns = book.towns();
     stats.saved_clock = true;
     crate::replay::run_files(&paths, &mut stats, &mut progress, Some(&mut index))?;
     let mut report = Report {
@@ -975,6 +1043,36 @@ mod tests {
         }
     }
     #[test]
+    fn unique_session_evidence_does_not_count_as_a_rebuilt_run() {
+        let sample = json!({"started_at":10.,"ended_at":700.,"segments":[{"started_at":10.,"active_seconds":50.,"map_id":9}],"kills_estimated":true,"exp":50,"kills":2,"mesos":12,"replay_status":"无独立场次"});
+        let mut ix = Index::new(std::slice::from_ref(&sample));
+        let mut st = State::default();
+        st.actor = Some(1);
+        st.location = Some((1, 9));
+        for session in ["source", "other"] {
+            ix.sessions.insert(session.into(), (1, "same".into(), 10));
+            ix.observe(session, &st, 10.);
+        }
+        ix.record_changes("source", &st, 10., 20, 0);
+        ix.record_changes("source", &st, 12., 30, 12);
+        ix.record_changes("other", &st, 13., 50, 12);
+        ix.record_changes("source", &st, 60., 20, 10);
+        let mut rows = vec![sample.clone()];
+        let mut report = Report::default();
+        align_and_explain(&mut rows, &ix, &Stats::default(), &mut report);
+        assert_eq!(rows[0]["connection_check"]["same_totals"], true);
+        assert_eq!(rows[0]["connection_check"]["other_events"], 1);
+        assert!(!rows[0]["connection_check"].to_string().contains("source"));
+        assert_eq!(rows[0]["review_only"], true);
+        assert!(rows[0]["rebuilt"].is_null());
+        assert_eq!((report.rebuilt, report.equal_totals), (0, 0));
+        // Same timestamp and actor on another session: do not guess.
+        ix.record_changes("other", &st, 10., 20, 0);
+        let mut rows = vec![sample];
+        align_and_explain(&mut rows, &ix, &Stats::default(), &mut report);
+        assert!(rows[0]["connection_check"].is_null());
+    }
+    #[test]
     fn segment_evidence_excludes_shared_events_and_wrong_maps() {
         let old = |t: f64| json!({"started_at":t,"ended_at":800.,"segments":[{"started_at":t,"active_seconds":30.,"map_id":5}]});
         let mut ix = Index::new(&[old(10.), old(30.)]);
@@ -985,11 +1083,11 @@ mod tests {
         st.experience = Some(50);
         for t in [10., 30.] {
             ix.observe("s", &st, t);
-            ix.confirmed_gain(&st, t, 30);
+            ix.record_changes("s", &st, t, 20, 0);
         }
-        ix.confirmed_gain(&st, 70., 0);
+        ix.record_changes("s", &st, 70., 50, 0);
         st.location = Some((1, 6));
-        ix.confirmed_gain(&st, 50., 20);
+        ix.record_changes("s", &st, 50., 30, 0);
         assert_eq!((ix.subtotals[&0].xp, ix.subtotals[&0].shared), (20, 1));
         assert_eq!((ix.subtotals[&1].xp, ix.subtotals[&1].shared), (0, 1));
     }

@@ -159,11 +159,104 @@ struct Side {
     syn: Option<u32>,
     buf: Vec<u8>,
     iv: Option<[u8; 4]>,
+    failed: bool,
+    // Some(0) awaits the first post-restart segment. Higher values are
+    // minimum buffer sizes for bounded two-header verification retries.
+    proof: Option<usize>,
 }
+// An update can only carry a decoder boundary, never game state. No
+// plaintext, partial frame, pending action or inventory is serialized.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    server: Boundary,
+    client: Option<Boundary>,
+    opcodes: Vec<u16>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    seq: u32,
+    iv: [u8; 4],
+}
+impl Side {
+    fn boundary(&self, client: bool) -> Option<Boundary> {
+        if self.failed || self.proof.is_some() {
+            return None;
+        }
+        let stream = self.stream.as_ref()?;
+        if stream.gap_since.is_some() {
+            return None;
+        }
+        let mut seq = stream.next;
+        let mut iv = self.iv?;
+        if !self.buf.is_empty() {
+            let remaining =
+                (protocol::header(&self.buf, &iv, client)? + 4).checked_sub(self.buf.len())?;
+            seq = seq.wrapping_add(remaining as u32);
+            iv = protocol::advance(&iv, &SHUFFLE);
+        }
+        Some(Boundary { seq, iv })
+    }
+    fn resume(b: Boundary) -> Self {
+        Self {
+            stream: Some(Stream::new(b.seq.into())),
+            iv: Some(b.iv),
+            proof: Some(0),
+            ..Default::default()
+        }
+    }
+}
+impl Connection {
+    pub fn checkpoint(&self) -> Option<Cursor> {
+        let server = self.sides[0].boundary(false)?;
+        let client = self.sides[1].boundary(true);
+        let mut opcodes = Vec::new();
+        if client.is_some() && self.map.len() <= 4096 {
+            opcodes.resize(self.map.len(), 0);
+            for (&op, &i) in &self.map {
+                *opcodes.get_mut(i as usize)? = op;
+            }
+        }
+        Some(Cursor {
+            server,
+            client,
+            opcodes,
+        })
+    }
+    pub fn resume(cursor: Cursor) -> Option<Self> {
+        if cursor.opcodes.len() > 4096 {
+            return None;
+        }
+        let mut map = HashMap::new();
+        for (i, op) in cursor.opcodes.into_iter().enumerate() {
+            if map.insert(op, i as u16).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            sides: [
+                Side::resume(cursor.server),
+                cursor.client.map_or_else(
+                    || Side {
+                        failed: true,
+                        ..Default::default()
+                    },
+                    Side::resume,
+                ),
+            ],
+            map,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Connection {
     sides: [Side; 2],
     map: HashMap<u16, u16>,
+    // (event offset, client direction), only allocated when a gap occurs.
+    discontinuity: Vec<(usize, bool)>,
 }
 pub enum Event {
     Server(Vec<u8>),
@@ -171,11 +264,62 @@ pub enum Event {
 }
 type Decode<T> = Result<T, &'static str>;
 impl Connection {
+    pub fn take_discontinuity(&mut self) -> Vec<(usize, bool)> {
+        std::mem::take(&mut self.discontinuity)
+    }
+    fn disable_client(&mut self, at: usize) {
+        self.sides[1] = Side {
+            failed: true,
+            syn: self.sides[1].syn,
+            ..Default::default()
+        };
+        self.discontinuity.push((at, true));
+    }
+    pub fn gap_due(&self, client: bool, t: f64) -> bool {
+        self.sides[usize::from(client)]
+            .stream
+            .as_ref()
+            .and_then(|s| s.gap_since)
+            .is_some_and(|since| t - since > 10.)
+    }
+    pub fn recover(&mut self, client: bool, t: f64) -> Decode<Vec<Event>> {
+        let index = usize::from(client);
+        let side = &mut self.sides[index];
+        let aligned = side.stream.as_mut().and_then(|stream| {
+            let mut iv = side.iv?;
+            // A partial frame with a complete header fixes the next boundary
+            // exactly if the missing bytes ended inside its body.
+            let remaining = if side.buf.len() >= 4 {
+                let owed =
+                    (protocol::header(&side.buf, &iv, client)? + 4).checked_sub(side.buf.len())?;
+                iv = protocol::advance(&iv, &SHUFFLE);
+                owed
+            } else {
+                0
+            };
+            stream.recover(t, |missing, run| {
+                let start = remaining.checked_sub(missing).filter(|n| *n > 0);
+                protocol::align(run, iv, &SHUFFLE, client, start, 64)
+            })
+        });
+        let Some(((skip, _, iv), run)) = aligned else {
+            if client {
+                self.disable_client(0);
+                return Ok(vec![]);
+            }
+            return Err("TCP gap");
+        };
+        side.iv = Some(iv);
+        side.proof = None;
+        side.buf.clear();
+        self.discontinuity.push((0, client));
+        self.decode(client, &run[skip..], t)
+    }
     // The OS already reordered this direction. Use exactly the same frame
     // decoder as the passive path without duplicating TCP reconstruction.
     pub fn ordered(&mut self, client: bool, part: &[u8], t: f64) -> Decode<Vec<Event>> {
         let side = &mut self.sides[usize::from(client)];
-        if client && side.iv.is_none() {
+        if client && (side.iv.is_none() || side.failed) {
             return Ok(vec![]);
         }
         self.decode(client, part, t)
@@ -188,6 +332,11 @@ impl Connection {
         data: &[u8],
         t: f64,
     ) -> Decode<Vec<Event>> {
+        if self.sides.iter().any(|s| s.proof.is_some())
+            && (flags & 2 != 0 || !client && data.starts_with(GREETING))
+        {
+            *self = Self::default();
+        }
         let side = &mut self.sides[usize::from(client)];
         if flags & 2 != 0 && side.syn != Some(seq) {
             *side = Side {
@@ -197,7 +346,7 @@ impl Connection {
                 ..Default::default()
             };
         }
-        if data.is_empty() {
+        if data.is_empty() || side.failed {
             return Ok(vec![]);
         }
         // A greeting can be the first owned packet of a fast loopback flow.
@@ -207,15 +356,41 @@ impl Connection {
         let Some(stream) = side.stream.as_mut() else {
             return Ok(vec![]);
         };
-        let part = stream.feed(seq.wrapping_add(u32::from(flags & 2 != 0)), data, t)?;
-        if stream.gap_since.is_some_and(|start| t - start > 5.) {
-            return Err("TCP gap");
+        if side.proof == Some(0) {
+            let delta = seq.wrapping_sub(stream.next) as i32;
+            if delta > 1024 * 1024 {
+                if client {
+                    self.disable_client(0);
+                    return Ok(vec![]);
+                }
+                return Err("resume distance");
+            }
+            // Ignore retransmissions entirely before the saved frame boundary.
+            if delta < 0 && delta.unsigned_abs() as usize >= data.len() {
+                return Ok(vec![]);
+            }
+            if delta > 0 {
+                *stream = Stream::new(seq.into());
+            }
+            side.proof = Some(10);
         }
+        let part = match stream.feed(seq.wrapping_add(u32::from(flags & 2 != 0)), data, t) {
+            Ok(bytes) => bytes,
+            Err(_) if client => {
+                self.disable_client(0);
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e),
+        };
         self.decode(client, &part, t)
     }
     fn decode(&mut self, client: bool, part: &[u8], t: f64) -> Decode<Vec<Event>> {
         let side = &mut self.sides[usize::from(client)];
         if side.buf.len() + part.len() > 1024 * 1024 {
+            if client {
+                self.disable_client(0);
+                return Ok(vec![]);
+            }
             return Err("frame limit");
         }
         side.buf.extend_from_slice(part);
@@ -235,6 +410,32 @@ impl Connection {
         let mut out = Vec::new();
         for (index, s) in self.sides.iter_mut().enumerate() {
             let Some(mut iv) = s.iv else { continue };
+            if let Some(min) = s.proof {
+                if min == 0 || s.buf.len() < min {
+                    break;
+                }
+                let Some((skip, _, key)) =
+                    protocol::align(&s.buf, iv, &SHUFFLE, index == 1, None, 64)
+                else {
+                    const CAP: usize = 128 * 1024;
+                    if s.buf.len() >= CAP {
+                        if index == 1 {
+                            self.disable_client(out.len());
+                            return Ok(out);
+                        }
+                        return Err("unverified checkpoint");
+                    }
+                    s.proof = Some(if s.buf.len() < 2048 {
+                        s.buf.len() + 1
+                    } else {
+                        (s.buf.len() * 2).min(CAP)
+                    });
+                    break;
+                };
+                s.buf.drain(..skip);
+                iv = key;
+                s.proof = None;
+            }
             let mut offset = 0;
             while s.buf.len() - offset >= 4 {
                 let tail = &s.buf[offset..];
@@ -242,9 +443,14 @@ impl Connection {
                     if let Some((skip, _, key)) =
                         protocol::align(tail, iv, &SHUFFLE, index == 1, None, 64)
                     {
+                        self.discontinuity.push((out.len(), index == 1));
                         offset += skip;
                         iv = key;
                         continue;
+                    }
+                    if index == 1 {
+                        self.disable_client(out.len());
+                        return Ok(out);
                     }
                     return Err("frame mismatch");
                 };
@@ -280,6 +486,143 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn frame(iv: [u8; 4], client: bool) -> Vec<u8> {
+        let h = u16::from_le_bytes([iv[2], iv[3]]) ^ if client { 223 } else { 65534 };
+        let mut bytes = h.to_le_bytes().to_vec();
+        bytes.extend((h ^ 4).to_le_bytes());
+        let mut data = [iv[0]; 4];
+        if client {
+            protocol::decode(&mut data, b"test", &iv, Some(&KEY));
+        }
+        bytes.extend(data);
+        bytes
+    }
+    fn ready() -> Connection {
+        let mut c = Connection::default();
+        for side in &mut c.sides {
+            side.iv = Some(*b"abcd");
+            side.stream = Some(Stream::new(123));
+        }
+        c
+    }
+    #[test]
+    fn resume_requires_fresh_paired_headers_and_rolls_past_partial_frames() {
+        for partial in [true, false] {
+            let mut old = ready();
+            let a = *b"abcd";
+            let b = protocol::advance(&a, &SHUFFLE);
+            let d = protocol::advance(&b, &SHUFFLE);
+            old.map.insert(u16::from_le_bytes(*b"te"), 0);
+            if partial {
+                old.feed(false, 123, 16, &frame(a, false)[..5], 1.).unwrap();
+            }
+            let encoded = serde_json::to_vec(&old.checkpoint().unwrap()).unwrap();
+            let mut c = Connection::resume(serde_json::from_slice(&encoded).unwrap()).unwrap();
+            assert!(c.checkpoint().is_none());
+            let mut up = frame(a, true);
+            up.extend(frame(b, true));
+            assert!(c.feed(true, 123, 16, &up, 1.5).unwrap().is_empty());
+            assert!(c
+                .feed(false, 131, 16, &frame(b, false), 2.)
+                .unwrap()
+                .is_empty());
+            assert!(c
+                .feed(false, 139, 16, &frame(d, false)[..3], 2.)
+                .unwrap()
+                .is_empty());
+            let events = c.feed(false, 142, 16, &frame(d, false)[3..], 2.).unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Event::Server(_),
+                    Event::Server(_),
+                    Event::Client(Some(_), _),
+                    Event::Client(Some(_), _)
+                ]
+            ));
+            assert!(c.checkpoint().is_some());
+        }
+    }
+    #[test]
+    fn checkpoint_does_not_override_fresh_syn() {
+        let mut c = Connection::resume(ready().checkpoint().unwrap()).unwrap();
+        c.feed(true, 22, 2, &[], 0.).unwrap();
+        assert!(c.sides[0].iv.is_none());
+        assert!(c.sides[1].iv.is_none());
+    }
+    #[test]
+    fn same_chunk_realign_keeps_boundary_between_valid_events() {
+        let mut c = ready();
+        let a = *b"abcd";
+        let b = protocol::advance(&a, &SHUFFLE);
+        let d = protocol::advance(&b, &SHUFFLE);
+        let mut chunk = frame(a, false);
+        chunk.extend([0; 6]);
+        chunk.extend(frame(b, false));
+        chunk.extend(frame(d, false));
+        assert_eq!(c.feed(false, 123, 16, &chunk, 1.).unwrap().len(), 3);
+        assert_eq!(c.take_discontinuity(), [(1, false)]);
+    }
+    #[test]
+    fn client_errors_keep_server_alive() {
+        for malformed in [true, false] {
+            let mut c = ready();
+            if malformed {
+                c.feed(true, 123, 16, &[0; 8], 1.).unwrap();
+            } else {
+                c.feed(true, 143, 16, &frame(*b"abcd", true), 1.).unwrap();
+                assert!(!c.gap_due(true, 11.));
+                assert!(c.gap_due(true, 11.1));
+                assert!(c.recover(true, 11.1).unwrap().is_empty());
+            }
+            assert_eq!(c.take_discontinuity(), [(0, true)]);
+            assert!(c.sides[1].failed);
+            assert!(matches!(
+                c.feed(false, 123, 16, &frame(*b"abcd", false), 12.)
+                    .unwrap()
+                    .as_slice(),
+                [Event::Server(_)]
+            ));
+            assert!(c.feed(true, 123, 16, &[1; 5], 13.).unwrap().is_empty());
+            assert!(c.take_discontinuity().is_empty());
+        }
+    }
+    #[test]
+    fn gap_requires_two_verified_headers_and_preserves_next_run() {
+        for client in [true, false] {
+            for partial in [true, false] {
+                let mut c = ready();
+                let a = *b"abcd";
+                let b = protocol::advance(&a, &SHUFFLE);
+                let d = protocol::advance(&b, &SHUFFLE);
+                if partial {
+                    c.feed(client, 123, 16, &frame(a, client)[..5], 0.).unwrap();
+                }
+                let mut tail = frame(a, client)[7..].to_vec();
+                tail.extend(frame(b, client));
+                c.feed(client, 130, 16, &tail, 1.).unwrap();
+                let i = usize::from(client);
+                if !client {
+                    // A failed proof cannot consume the pending TCP data.
+                    assert!(c.recover(client, 12.).is_err());
+                    assert_eq!(
+                        c.sides[i].stream.as_ref().unwrap().next,
+                        if partial { 128 } else { 123 }
+                    );
+                }
+                c.feed(client, 139, 16, &frame(d, client), 2.).unwrap();
+                c.feed(client, 153, 16, &[1, 2], 2.).unwrap();
+                assert!(c.gap_due(client, 12.));
+                let out = c.recover(client, 12.).unwrap();
+                assert_eq!(out.len(), 2);
+                assert_eq!(c.take_discontinuity(), [(0, client)]);
+                let stream = c.sides[i].stream.as_ref().unwrap();
+                assert_eq!(stream.next, 147);
+                assert_eq!(stream.gap_since, Some(12.));
+                assert_eq!(c.sides[i].iv, Some(protocol::advance(&d, &SHUFFLE)));
+            }
+        }
+    }
     #[test]
     fn bounded_informational_response() {
         for bad in [

@@ -22,6 +22,8 @@ mod purchase;
 #[path = "scan_input.rs"]
 mod scan_input;
 pub use scan_input::Target;
+#[path = "scan_recovery.rs"]
+mod recovery;
 #[path = "startup.rs"]
 mod startup;
 type Point = (i32, i32);
@@ -235,6 +237,8 @@ struct Vision {
     native: bool,
     coins: Vec<Patch>,
     leave: Patch,
+    profile: Patch,
+    owner: Patch,
 }
 fn close(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() < 25 && (a.1 - b.1).abs() < 26
@@ -250,15 +254,15 @@ impl Vision {
             asset!("coin_house_yellow_variant_1920"),
             asset!("coin_house_beige_visible_1920"),
         ];
+        let scaled = |bytes: &[u8]| -> Result<Patch> {
+            let p = Patch::new(bytes)?;
+            Ok(if native { p.native() } else { p })
+        };
         Ok(Self {
             native,
-            coins: images
-                .into_iter()
-                .map(|bytes| {
-                    let p = Patch::new(bytes)?;
-                    Ok(if native { p.native() } else { p })
-                })
-                .collect::<Result<_>>()?,
+            profile: scaled(asset!("character_actions_1920"))?,
+            owner: scaled(asset!("owner"))?,
+            coins: images.into_iter().map(scaled).collect::<Result<_>>()?,
             leave: if native {
                 Patch::new(asset!("leave_store_native"))?
             } else {
@@ -821,12 +825,21 @@ fn check_size((w, h): (i32, i32), buying: bool) -> Result<()> {
 }
 impl Window {
     fn current(target: Option<Target>) -> Result<Self> {
+        if let Some(selected) = target.as_ref() {
+            let (hwnd, pid) = selected.identity()?;
+            return Ok(Self {
+                hwnd,
+                pid,
+                target,
+                size: client_size(hwnd)?,
+            });
+        }
         let hwnd = foreground()?;
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        if pid == 0 || target.as_ref().is_some_and(|t| !t.same(hwnd, pid)) {
+        if pid == 0 {
             return Err("前台不是选中的游戏窗口，请刷新后重试".into());
         }
         let size = client_size(hwnd)?;
@@ -925,11 +938,11 @@ pub fn tour(
     use std::sync::atomic::{AtomicBool, Ordering};
     let tracking = crate::route::Feed::default();
     let finished = AtomicBool::new(false);
-    let queue = crate::home()?.join("pending");
+    let queue = crate::sync::outbox()?;
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let r = crate::live::capture(
-                86400,
+                u64::MAX,
                 &queue,
                 |_| !finished.load(Ordering::Acquire),
                 None,
@@ -938,13 +951,41 @@ pub fn tour(
             tracking.lock().unwrap().fault = true;
             r
         });
-        let result = scan(
-            false,
-            &mut send,
-            Some(&tracking),
-            trade.as_deref(),
-            selected,
-        );
+        let mut retries = 0;
+        let result = loop {
+            let started = Instant::now();
+            let outcome = scan(
+                false,
+                &mut send,
+                Some(&tracking),
+                trade.as_deref(),
+                selected.clone(),
+            );
+            if started.elapsed() >= Duration::from_secs(60) {
+                retries = 0
+            }
+            if trade.is_some()
+                || selected.is_none()
+                || retries >= 5
+                || !outcome
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::assignment::Lost>())
+            {
+                break outcome;
+            }
+            // Lease loss ends the old input scope. Re-read the window,
+            // acquire a new lease and match its round before continuing.
+            retries += 1;
+            for _ in 0..(1 << retries.min(4)) {
+                if !send("正在重新领取扫描房间".into()) {
+                    break;
+                }
+                sleep(Duration::from_millis(250));
+            }
+            if !send("重新确认扫描窗口".into()) {
+                break Ok("已停止".into());
+            }
+        };
         finished.store(true, Ordering::Release);
         worker.join().map_err(|_| "采集线程异常")??;
         result
@@ -961,18 +1002,8 @@ fn scan(
     let mut plan = Plan::new(cycle);
     let dir = crate::home()?.join("pending");
     let mut reader = Session::default();
-    if let Some(target) = &selected {
-        let start = Instant::now();
-        while !target.focused() {
-            if !send("正在切换至游戏窗口".into()) {
-                return Ok("已取消".into());
-            }
-            if start.elapsed() > Duration::from_secs(5) {
-                return Err("游戏窗口未能切到前台".into());
-            }
-            sleep(Duration::from_millis(100));
-        }
-    } else {
+    let recoverable = selected.is_some() && trade.is_none() && route.is_some();
+    if selected.is_none() {
         for n in (1..=5).rev() {
             if !send(format!("请切换到游戏 · {n} 秒后开始")) {
                 return Ok("已取消".into());
@@ -980,10 +1011,17 @@ fn scan(
             sleep(Duration::from_secs(1))
         }
     }
-    let window = Window::current(selected)?;
-    check_size(window.size, trade.is_some())?;
-    window.check()?;
-    let vision = Vision::new(window.size == NATIVE)?;
+    let mut window = Window::current(selected)?;
+    if recoverable {
+        window.ready(send)?;
+    } else {
+        check_size(window.size, trade.is_some())?;
+        window.check()?;
+    }
+    let mut vision = Vision::new(window.size == NATIVE)?;
+    let mut recovery = recovery::Recovery::default();
+    let mut interrupted = false;
+    let mut frame_failures = 0;
     if !send("正在识别游戏画面".into()) {
         return Ok("已取消".into());
     }
@@ -992,8 +1030,21 @@ fn scan(
     } else {
         Default::default()
     };
-    let mut use_current_room = saved_tour.is_none() && trade.is_none();
-    let mut tour = crate::priority::Navigation::new(saved_tour.unwrap_or_default(), trade);
+    // Priority and recent-only purchases navigate their own targets.
+    // A local checkpoint alone never authorizes a coordinated room scan.
+    let mut assignments = (route.is_some() && trade.is_none())
+        .then(crate::assignment::Session::open)
+        .transpose()?;
+    let initial = if let Some(service) = &mut assignments {
+        let assigned = service.claim(saved_tour, send)?;
+        assigned.save()?;
+        assigned
+    } else {
+        saved_tour
+            .filter(|t| t.round_id.is_none())
+            .unwrap_or_default()
+    };
+    let mut tour = crate::priority::Navigation::new(initial, trade);
     let mut startup = route.map(|_| startup::Connect::default());
     let mut binding_retry = false;
     let mut waiting_bindings = None;
@@ -1007,6 +1058,7 @@ fn scan(
     let mut portal_at = Instant::now();
     let cycles = crate::settings::current().scan_cycles;
     let mut last_pulse = None;
+    let mut position_epoch = None;
     let mut last_shop = 0;
     let mut reached = false;
     let mut portal_wait = None;
@@ -1014,25 +1066,70 @@ fn scan(
     let mut since = Instant::now();
     let mut saved = None;
     let mut count = 0;
-    for _ in 0..if route.is_some() { 864000 } else { 2400 } {
+    for _ in 0..if route.is_some() { usize::MAX } else { 2400 } {
+        if let Some(service) = &assignments {
+            crate::assignment::check()?;
+            service.channel(tour.current.channel);
+        }
         if tour.recent_done {
             return Ok("近期目标房间已核对完毕".into());
         }
         if trade.is_some_and(|t| !t.valid()) {
             return Ok("本机扫货已停止".into());
         }
-        let paused = window.wait_for_drag()?;
-        since += paused;
-        if let Some(change) = changing.as_mut() {
-            change.at += paused;
+        // Only the selected, non-purchasing scanner may recover an interrupted
+        // action. Trading must never implicitly repeat an uncertain input.
+        macro_rules! observed {
+            ($operation:expr) => {
+                match $operation {
+                    Ok(output) => output,
+                    Err(err) if recoverable && err.is::<scan_input::Interrupted>() => {
+                        interrupted = true;
+                        sleep(Duration::from_millis(160));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
         }
-        if let Some(connect) = startup.as_mut() {
-            connect.pause(paused);
+        if recoverable && (window.ready(send)? || interrupted) {
+            interrupted = false;
+            if vision.native != (window.size == NATIVE) {
+                vision = Vision::new(window.size == NATIVE)?;
+            }
+            plan = Plan::new(false);
+            reader = Session::default();
+            recovery = recovery::Recovery::default();
+            saved = None;
+            reached = false;
+            changing = None;
+            waiting_bindings = None;
+            portal_wait = None;
+            last_pulse = None;
+            startup = Some(startup::Connect::default());
+            since = Instant::now();
+            sleep(Duration::from_millis(200));
+            continue;
         }
-        let (data, w, h) = pixels(window.hwnd)?;
-        if (w as i32, h as i32) != window.size {
-            return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
-        }
+        let (data, w, h) = match window.capture() {
+            Ok(frame) => {
+                frame_failures = 0;
+                frame
+            }
+            Err(err)
+                if recoverable
+                    && (err.is::<scan_input::Interrupted>()
+                        || (err.is::<std::io::Error>() && frame_failures < 3)) =>
+            {
+                if !err.is::<scan_input::Interrupted>() {
+                    frame_failures += 1;
+                }
+                interrupted = true;
+                sleep(Duration::from_millis(180));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let f = Rgba::new(&data, w, h)?;
         let now = crate::now();
         let step = reader.push(&f, now * 1000.);
@@ -1090,20 +1187,70 @@ fn scan(
             if fault {
                 return Err("采集已退出".into());
             }
+            if position_epoch.replace(epoch) != Some(epoch) {
+                last_pulse = None;
+                portal_wait = None;
+                portal_retries = 0;
+            }
+            if recoverable {
+                let unexpected = plan.phase == Phase::Search && (view.shop || !leave.is_empty());
+                let check_overlay = matches!(plan.phase, Phase::Opening(_))
+                    && since.elapsed() > Duration::from_millis(550)
+                    && !view.shop
+                    && shops == last_shop;
+                let examine = unexpected
+                    || check_overlay
+                    || recovery.active()
+                    || (startup.is_some()
+                        && (view.menu || view.channel.is_some())
+                        && startup
+                            .as_ref()
+                            .is_some_and(|s| s.needs_reset(epoch, place, &view)));
+                if examine {
+                    let overlay = recovery::detect(
+                        &vision,
+                        &f,
+                        &view,
+                        leave.len(),
+                        check_overlay || recovery.active(),
+                    )?;
+                    match recovery.step(overlay)? {
+                        recovery::Step::Observe => (),
+                        recovery::Step::Dismiss => {
+                            observed!(window.menu_key(VK_ESCAPE));
+                            sleep(Duration::from_millis(130));
+                            continue;
+                        }
+                        recovery::Step::Wait => {
+                            sleep(Duration::from_millis(120));
+                            continue;
+                        }
+                        recovery::Step::Clear => {
+                            if matches!(plan.phase, Phase::Opening(_)) {
+                                opening_retries += 1;
+                                if opening_retries > 2 {
+                                    return Err("多次未能进入同一店铺，已保留进度".into());
+                                }
+                                plan.phase = Phase::Search;
+                            }
+                            plan.candidate = None;
+                            plan.quiet = 0;
+                            reader = Session::default();
+                            since = Instant::now();
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(connect) = &mut startup {
                 let action = connect.step(&view, listening, connected, place, epoch)?;
                 if !send(connect.status()) {
                     return Ok("已停止".into());
                 }
                 match action {
-                    ChangeStep::Key(key) => window.menu_key(key)?,
+                    ChangeStep::Key(key) => observed!(window.menu_key(key)),
                     ChangeStep::Accepted => {
-                        let (ch, room) = place.ok_or("未收到市场地图")?;
-                        if use_current_room {
-                            tour.current.room = room.max(1);
-                            target = tour.current.room;
-                            use_current_room = false;
-                        }
+                        let (ch, _) = place.ok_or("未收到市场地图")?;
                         expected = Some(ch);
                         startup = None;
                         since = Instant::now();
@@ -1153,7 +1300,7 @@ fn scan(
             }
             if let Some(change) = &mut changing {
                 match change.step(&view, place, target, epoch, last)? {
-                    ChangeStep::Key(key) => window.menu_key(key)?,
+                    ChangeStep::Key(key) => observed!(window.menu_key(key)),
                     ChangeStep::Wait => (),
                     ChangeStep::Accepted | ChangeStep::Refused => {
                         if place != Some((tour.current.channel, target)) {
@@ -1210,7 +1357,7 @@ fn scan(
                         drop(guard);
                         if ready {
                             refreshed = Some(epoch);
-                            window.motion(Step::Right, keys)?;
+                            observed!(window.motion(Step::Right, keys));
                         }
                     }
                     sleep(Duration::from_millis(120));
@@ -1233,9 +1380,14 @@ fn scan(
                     }
                     portal_wait = None;
                 }
-                if stamp.elapsed() > Duration::from_millis(1800)
-                    || last_pulse.is_some_and(|t| stamp <= t)
-                {
+                // The initial idle coordinate can predate menu/room settling.
+                // After input always require a newer movement observation.
+                let max_age = if recoverable && last_pulse.is_none() {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_millis(1800)
+                };
+                if stamp.elapsed() > max_age || last_pulse.is_some_and(|t| stamp <= t) {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
@@ -1264,7 +1416,11 @@ fn scan(
                 }
                 drop(guard);
                 last_pulse = Some(stamp);
-                window.motion(next, keys)?;
+                if recoverable {
+                    observed!(window.walk(feed, target, epoch, next, keys, (coord, stamp)));
+                } else {
+                    observed!(window.motion(next, keys));
+                }
                 sleep(Duration::from_millis(match next {
                     Step::Portal => 900,
                     Step::Drop => 450,
@@ -1290,12 +1446,18 @@ fn scan(
                 }
                 changing = Some(Change::new(ch, tour.current.channel, epoch));
                 since = Instant::now();
-                window.menu_key(VK_ESCAPE)?;
+                observed!(window.menu_key(VK_ESCAPE));
                 sleep(Duration::from_millis(250));
                 continue;
             }
             if tour.current.returning {
-                tour.current.depart(cycles);
+                if let Some(service) = &mut assignments {
+                    observed!(window.check());
+                    service.finish(true)?;
+                    tour.current = service.claim(None, send)?;
+                } else {
+                    tour.current.depart(cycles);
+                }
                 target = tour.current.room;
                 if !tour.current.complete {
                     tour.save()?
@@ -1311,6 +1473,10 @@ fn scan(
                 opening_retries = 0;
                 tour.save()?;
                 plan = Plan::new(false);
+                if recoverable || trade.is_some() {
+                    plan.seen
+                        .extend_from_slice(tour.current.visited(window.size));
+                }
                 reader = Session::default();
                 since = Instant::now();
                 reset_until = since + Duration::from_secs(2);
@@ -1323,6 +1489,33 @@ fn scan(
                 return Err("画面和地图房间不一致".into());
             }
             view.room = Some(room);
+            if let Some(purchaser) = &mut buyer {
+                if purchaser.after_purchase(&mut plan, &view)? {
+                    if plan.phase == Phase::Search {
+                        reader = Session::default();
+                        opening_retries = 0;
+                        since = Instant::now();
+                    }
+                    sleep(Duration::from_millis(150));
+                    continue;
+                }
+                if let Some(t) = trade.filter(|_| {
+                    plan.phase == Phase::Search
+                        && !purchaser.pending()
+                        && !view.shop
+                        && leave.is_empty()
+                        && !view.menu
+                        && view.channel.is_none()
+                }) {
+                    if tour.checkpoint(t, window.size, &plan.seen)? {
+                        target = tour.current.room;
+                        plan = Plan::new(false);
+                        reached = false;
+                        since = Instant::now();
+                        continue;
+                    }
+                }
+            }
             if plan.phase == Phase::Search {
                 last_shop = shops;
             } else if shops > last_shop + 1 {
@@ -1330,8 +1523,16 @@ fn scan(
             } else if shops > last_shop && view.shop {
                 saved = step.frame.title_hash;
                 count = shops;
-                if let Some(buyer) = &mut buyer {
-                    if buyer.visit(&window, feed, shops, epoch, &f)? {
+                if let (Some(buyer), Phase::Opening(p) | Phase::Reading(p)) =
+                    (&mut buyer, plan.phase)
+                {
+                    if !view.menu
+                        && view.channel.is_none()
+                        && leave.len() == 1
+                        && saved.is_some()
+                        && buyer.visit(&window, feed, shops, epoch, &f, p)?
+                    {
+                        plan.phase = Phase::Reading(p);
                         since = Instant::now();
                         continue;
                     }
@@ -1339,7 +1540,14 @@ fn scan(
             }
         }
         if plan.phase == Phase::Search {
-            let (stalls, signs) = vision.detect(&f);
+            let (mut stalls, signs) = vision.detect(&f);
+            if buyer
+                .as_mut()
+                .is_some_and(|b| b.restrict_search(&mut plan, &mut stalls))
+            {
+                sleep(Duration::from_millis(180));
+                continue;
+            }
             view.stalls = stalls;
             any_sign |= signs;
             saved = None;
@@ -1366,6 +1574,15 @@ fn scan(
         }
         let phase = plan.phase;
         let a = plan.decide(view)?;
+        if matches!(phase, Phase::Closing(_)) && plan.phase == Phase::Search {
+            if let Some(b) = &mut buyer {
+                b.closed_without_purchase();
+            }
+        }
+        if recoverable && matches!(phase, Phase::Closing(_)) && plan.phase == Phase::Search {
+            tour.current.checkpoint(window.size, &plan.seen)?;
+            tour.save()?;
+        }
         if phase != plan.phase {
             if plan.phase == Phase::Search {
                 opening_retries = 0
@@ -1386,11 +1603,7 @@ fn scan(
         if let Action::Open((x, y)) = a {
             // Detection and motion can span multiple rendered frames. Never
             // carry an old shop or a cropped base through a window drag.
-            window.check()?;
-            let (latest, w, h) = pixels(window.hwnd)?;
-            if (w as i32, h as i32) != window.size {
-                return Err("游戏窗口尺寸已改变".into());
-            }
+            let (latest, w, h) = observed!(window.capture());
             let frame = Rgba::new(&latest, w, h)?;
             let stable = !menu(&frame)
                 && find_channel_menu(&frame).is_err()
@@ -1408,7 +1621,7 @@ fn scan(
             }
         }
         if a != Action::Wait {
-            window.act(a)?
+            observed!(window.act(a))
         }
         sleep(Duration::from_millis(320))
     }
@@ -1573,6 +1786,37 @@ mod tests {
             }
         }
         assert!(v.stalls(&f.view()).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn checkpoint_does_not_mark_an_interrupted_open_as_visited() -> Result<()> {
+        let mut t = crate::channels::Tour::default();
+        let mut plan = Plan::new(false);
+        let field = || View {
+            room: Some(1),
+            stalls: vec![(240, 200), (460, 260)],
+            ..Default::default()
+        };
+        plan.decide(field())?;
+        assert_eq!(plan.decide(field())?, Action::Open((240, 200)));
+        assert!(plan.seen.is_empty());
+        let shop = || View {
+            room: Some(1),
+            shop: true,
+            saved: true,
+            leave: Some((680, 330)),
+            ..Default::default()
+        };
+        plan.decide(shop())?;
+        assert_eq!(plan.decide(shop())?, Action::Leave((680, 330)));
+        assert!(plan.seen.is_empty());
+        plan.decide(field())?;
+        t.checkpoint(FULL, &plan.seen)?;
+        let t: crate::channels::Tour = serde_json::from_value(serde_json::to_value(t)?)?;
+        let mut resumed = Plan::new(false);
+        resumed.seen.extend_from_slice(t.visited(FULL));
+        resumed.decide(field())?;
+        assert_eq!(resumed.decide(field())?, Action::Open((460, 260)));
         Ok(())
     }
     #[test]

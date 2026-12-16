@@ -31,6 +31,7 @@ struct Public {
     rx: Receiver<(u64, Value)>,
 }
 thread_local! {
+ static EVENTS:RefCell<Option<Pending>>=const{RefCell::new(None)};
  static REQUESTS:RefCell<HashMap<u64,Pending>>=RefCell::new(HashMap::new());
  static NEXT:Cell<u64>=const{Cell::new(1<<62)};
  static PUBLIC:RefCell<Option<Public>>=const{RefCell::new(None)};
@@ -216,7 +217,16 @@ pub unsafe fn handle(
         );
     }
     if get && path == "/api/v1/account/events" {
-        return json_reply(204, " ");
+        if EVENTS.with_borrow(Option::is_some) {
+            return json_reply(429, "{}");
+        }
+        EVENTS.set(Some(Pending {
+            env: env.clone(),
+            args: args.clone(),
+            at: Instant::now(),
+            deferral: args.GetDeferral()?,
+        }));
+        return Ok(());
     }
     if get && path == "/api/v1/collector/status" {
         let ready = crate::home().is_ok_and(|p| p.join("member.json").is_file());
@@ -275,6 +285,30 @@ pub fn complete(id: u64, data: &Value) {
     }
 }
 pub fn drain() {
+    // Bounded EventSource responses use WebView2 deferrals. No COM object
+    // or session data leaves the UI thread.
+    if EVENTS.with_borrow(Option::is_some) {
+        let mut topics = crate::account_events::take();
+        if EVENTS.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(|p| p.at.elapsed() >= Duration::from_secs(29))
+        }) {
+            topics |= 7;
+        }
+        if topics != 0 {
+            if let Some(p) = EVENTS.take() {
+                unsafe {
+                    let _ = reply(
+                        &p.env,
+                        &p.args,
+                        200,
+                        "text/event-stream",
+                        &crate::account_events::sse(topics),
+                    );
+                }
+            }
+        }
+    }
     PUBLIC.with_borrow(|p| {
         if let Some(worker) = p {
             for (id, value) in worker.rx.try_iter() {
@@ -292,6 +326,7 @@ pub fn drain() {
     }
 }
 pub fn close() {
+    drop(EVENTS.take());
     drop(REQUESTS.take());
     drop(PUBLIC.take())
 }

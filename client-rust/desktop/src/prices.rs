@@ -9,6 +9,8 @@ use std::{
 const NPC: &[(u32, u64)] = include!(concat!(env!("OUT_DIR"), "/npc.rs"));
 #[derive(Default, Serialize, Deserialize)]
 struct Quote {
+    #[serde(default)]
+    at: f64,
     name: Option<String>,
     key_stats: Option<Vec<String>>,
     upgrades: Option<u8>,
@@ -32,6 +34,27 @@ pub fn basic_drop(id: u32) -> bool {
     matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004)
 }
 impl Book {
+    // Only a positive server fact disqualifies a map. Unknown maps still arm.
+    pub fn towns(&self) -> BTreeSet<u32> {
+        self.maps
+            .iter()
+            .filter_map(|(&id, row)| (row["is_town"] == true).then_some(id))
+            .collect()
+    }
+
+    pub fn map_name(&self, id: u32) -> Option<&str> {
+        const NAMES: &[(u32, &str)] = include!(concat!(env!("OUT_DIR"), "/map_names.rs"));
+        self.maps
+            .get(&id)
+            .and_then(|m| m["name"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                NAMES
+                    .binary_search_by_key(&id, |v| v.0)
+                    .ok()
+                    .map(|i| NAMES[i].1)
+            })
+    }
     pub fn name(&self, id: u32) -> String {
         self.items
             .get(&id)
@@ -232,7 +255,6 @@ impl Book {
         )
     }
     pub fn refresh(stats: &Stats, member: &Path) -> Result<String> {
-        let token = crate::identity::load(member)?;
         let ids = stats
             .loot
             .keys()
@@ -241,7 +263,7 @@ impl Book {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let mut book = Book::load();
+
         let maps = stats
             .segments
             .iter()
@@ -258,6 +280,14 @@ impl Book {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        Ok(Self::fetch(ids, maps, mobs, member)?.summary(stats))
+    }
+    fn fetch(ids: Vec<u32>, maps: Vec<u32>, mobs: Vec<u32>, member: &Path) -> Result<Book> {
+        // Serialize cache updates without holding any capture or window lock.
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _write = WRITER.lock().map_err(|_| "估价缓存写入失败")?;
+        let token = crate::identity::load(member)?;
+        let mut book = Book::load();
         let chunk =
             |list: &Vec<u32>, i: usize| list.iter().skip(i).take(100).copied().collect::<Vec<_>>();
         let ids_csv = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -287,13 +317,21 @@ impl Book {
                 for key in keys {
                     if let Some(row) = values[kind].get(key.to_string()).filter(|r| r.is_object()) {
                         dest.insert(*key, row.clone());
+                    } else {
+                        // An unknown catalog ID is not a transport failure. Do not
+                        // request the same missing entry every five seconds.
+                        dest.entry(*key).or_insert_with(|| serde_json::json!({}));
                     }
                 }
             }
             for id in &group {
-                if let Some(v) = rows.get(&id.to_string()) {
-                    book.items.insert(*id, serde_json::from_value(v.clone())?);
-                }
+                let mut row: Quote = if let Some(v) = rows.get(&id.to_string()) {
+                    serde_json::from_value(v.clone())?
+                } else {
+                    book.items.remove(id).unwrap_or_default()
+                };
+                row.at = crate::now();
+                book.items.insert(*id, row);
             }
         }
         let dir = crate::home()?;
@@ -304,11 +342,18 @@ impl Book {
             crate::now()
         ));
         let mut f = fs::File::create_new(&tmp)?;
-        serde_json::to_writer(&mut f, &book)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(tmp, dir.join("prices.json"))?;
-        Ok(book.summary(stats))
+        let result = (|| -> Result<()> {
+            serde_json::to_writer(&mut f, &book)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, dir.join("prices.json"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+        Ok(book)
     }
 }
 #[test]
@@ -508,4 +553,105 @@ fn basis_and_manual_prices() {
     std::sync::Arc::make_mut(&mut b.rules).price_basis = "none".into();
     assert_eq!(b.price(p.id, false), Some(0.));
     assert_eq!(b.price(2000001, true), Some(17.));
+}
+
+// The display reads a single immutable cache while a background task updates
+// the next one. Never access the network from replay or the packet callback.
+#[derive(Default)]
+pub struct Refresh {
+    next: f64,
+    loader: Option<std::thread::JoinHandle<Result<Book>>>,
+}
+fn wanted(s: &Stats, book: &Book, t: f64) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let valid = |id: &u32| (1..1_000_000_000).contains(id);
+    let ids = s
+        .loot
+        .keys()
+        .chain(s.consumption.keys())
+        .copied()
+        .filter(valid)
+        .filter(|id| {
+            book.items
+                .get(id)
+                .is_none_or(|row| !(0.0..=1800.).contains(&(t - row.at)))
+        })
+        .take(100)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let maps = s
+        .map
+        .into_iter()
+        .chain(s.segments.iter().rev().filter_map(|v| v.map))
+        .filter(valid)
+        .filter(|id| !book.maps.contains_key(id))
+        .take(100)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mobs = s
+        .segments
+        .iter()
+        .rev()
+        .flat_map(|v| v.mobs.keys().copied())
+        .filter(valid)
+        .filter(|id| !book.mobs.contains_key(id))
+        .take(100)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    (ids, maps, mobs)
+}
+impl Refresh {
+    pub fn poll(&mut self, s: &mut Stats, book: &mut Book, t: f64) {
+        if self.loader.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        if let Some(worker) = self.loader.take() {
+            match worker.join() {
+                Ok(Ok(mut next)) => {
+                    s.towns = next.towns();
+                    next.rules = s.rules.clone();
+                    *book = next;
+                }
+                _ => self.next = t + 60.,
+            }
+        }
+        if cfg!(test) || !s.rules.enabled || !s.rules.upload || t < self.next {
+            return;
+        }
+        self.next = t + 5.;
+        let (ids, maps, mobs) = wanted(s, book, t);
+        if ids.is_empty() && maps.is_empty() && mobs.is_empty() {
+            return;
+        }
+        self.loader = std::thread::Builder::new()
+            .name("grind-prices".into())
+            .spawn(move || Book::fetch(ids, maps, mobs, &crate::home()?.join("member.json")))
+            .ok();
+    }
+}
+#[test]
+fn cached_prices_expire_and_map_names_fall_back() {
+    let mut book = Book::default();
+    assert_eq!(book.map_name(1), Some("蘑菇镇 - 西入口"));
+    let mut s = Stats {
+        map: Some(1),
+        ..Default::default()
+    };
+    s.loot.insert(2000001, 1);
+    s.consumption.insert(2000001, 1);
+    assert_eq!(wanted(&s, &book, 3000.), (vec![2000001], vec![1], vec![]));
+    book.maps
+        .insert(1, serde_json::json!({"name":"更新后","is_town":true}));
+    book.items.insert(
+        2000001,
+        Quote {
+            at: 1200.,
+            ..Default::default()
+        },
+    );
+    assert_eq!(book.map_name(1), Some("更新后"));
+    assert_eq!(wanted(&s, &book, 3000.), (vec![], vec![], vec![]));
+    assert_eq!(wanted(&s, &book, 3001.).0, vec![2000001]);
 }

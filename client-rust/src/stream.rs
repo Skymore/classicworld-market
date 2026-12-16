@@ -62,6 +62,41 @@ impl Stream {
 }
 
 impl Stream {
+    /// Inspect only the contiguous run after the first gap. Advance TCP
+    /// state only once the consumer has verified a framing boundary.
+    pub fn recover<T>(
+        &mut self,
+        now: f64,
+        verify: impl FnOnce(usize, &[u8]) -> Option<T>,
+    ) -> Option<(T, Vec<u8>)> {
+        let missing = self.segments.first()?.0;
+        if missing == 0 {
+            return None;
+        }
+        let mut run = Vec::new();
+        let mut count = 0;
+        let mut bytes = 0;
+        for (pos, chunk) in &self.segments {
+            let end = missing + run.len();
+            if *pos > end {
+                break;
+            }
+            let skip = (end - *pos).min(chunk.len());
+            run.extend_from_slice(&chunk[skip..]);
+            bytes += chunk.len();
+            count += 1;
+        }
+        let proof = verify(missing, &run)?;
+        let end = missing + run.len();
+        self.next = self.next.wrapping_add(end as u32);
+        self.queued -= bytes;
+        self.segments.drain(..count);
+        for (offset, _) in &mut self.segments {
+            *offset -= end;
+        }
+        self.gap_since = (!self.segments.is_empty()).then_some(now);
+        Some((proof, run))
+    }
     pub(crate) fn insert(&mut self, at: usize, data: &[u8]) -> Result<(), &'static str> {
         if at > LIMIT {
             return Err("TCP gap exceeds limit");

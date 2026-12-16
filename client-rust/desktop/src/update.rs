@@ -340,6 +340,46 @@ fn quarantine(dir: &Path, c: &Candidate) -> Result<()> {
     }
     Ok(())
 }
+// A desktop shortcut may still point at the previous launcher. Persist only
+// an acknowledgement of the verified build which ran to a clean shutdown.
+// This receipt contains no executable path and never authorizes a download.
+fn receipt(dir: &Path, c: &Candidate) -> PathBuf {
+    dir.join(format!("installed-{}-{}", c.archive, c.hash))
+}
+fn remember(dir: &Path, c: &Candidate) -> Result<()> {
+    let p = receipt(dir, c);
+    let bytes =
+        crate::identity::protect_bytes(c.version.as_bytes(), true, b"OneBanana installed v1")?;
+    let tmp = dir.join(format!("installed-{}.part", crate::account::random()?));
+    let mut file = File::create_new(&tmp)?;
+    let result = (|| -> Result<()> {
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn previously_installed(dir: &Path, c: &Candidate) -> bool {
+    if c.hash.len() != 64
+        || c.archive.len() != 64
+        || dir.join(format!("blocked-{}", c.archive)).exists()
+        || dir.join(format!("failed-{}", c.hash)).exists()
+    {
+        return false;
+    }
+    let mut data = Vec::new();
+    let Ok(file) = File::open(receipt(dir, c)) else {
+        return false;
+    };
+    file.take(4097).read_to_end(&mut data).is_ok()
+        && crate::identity::protect_bytes(&data, false, b"OneBanana installed v1")
+            .is_ok_and(|v| v == c.version.as_bytes())
+}
 fn supervise(dir: &Path, c: &Candidate, child: &mut std::process::Child) -> Result<()> {
     if child.wait()?.success() {
         return Ok(());
@@ -492,8 +532,18 @@ impl Checker {
         self.state = match rx.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Ok(Ok(Some(c))) => {
+                // Restore only an already installed build, re-verified against
+                // the current official manifest. A new release still needs a click.
+                self.queued = c
+                    .path
+                    .parent()
+                    .is_some_and(|dir| previously_installed(dir, &c));
                 self.ready = Some(c);
-                "ready_to_update"
+                if self.queued {
+                    "queued"
+                } else {
+                    "ready_to_update"
+                }
             }
             Ok(Ok(None)) => "checked",
             _ => "retry_later",
@@ -556,6 +606,7 @@ pub fn upgrade(
     // Only the specific child handle is monitored; no PID-based restarts.
     progress(SUPERVISING.into());
     supervise(dir, &candidate, &mut child)?;
+    remember(dir, &candidate)?;
     Ok(SWITCHED.into())
 }
 #[cfg(test)]
@@ -662,7 +713,15 @@ mod tests {
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();
+        assert!(!previously_installed(&root, &candidate));
+        remember(&root, &candidate)?;
+        assert!(previously_installed(&root, &candidate));
+        fs::write(receipt(&root, &candidate), b"v9.9.99")?;
+        assert!(!previously_installed(&root, &candidate));
+        remember(&root, &candidate)?;
         quarantine(&root, &candidate)?;
+        assert!(!previously_installed(&root, &candidate));
+        fs::remove_file(receipt(&root, &candidate))?;
         assert!(stage(&root, &info, |_| panic!("failed archive fetched again")).is_err());
         fs::remove_file(root.join(format!("blocked-{}", candidate.archive)))?;
         fs::remove_file(root.join(format!("failed-{}", candidate.hash)))?;

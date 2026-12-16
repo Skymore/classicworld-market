@@ -24,13 +24,11 @@ impl Connect {
             ..Self::default()
         }
     }
-    pub(super) fn pause(&mut self, elapsed: Duration) {
-        if let Some(t) = self.opened.as_mut() {
-            *t += elapsed;
-        }
-        if let Some(c) = self.selecting.as_mut() {
-            c.at += elapsed;
-        }
+    pub(super) fn needs_reset(&self, epoch: u64, place: Option<(u8, u8)>, v: &View) -> bool {
+        self.selecting.is_none()
+            && self.opened.is_none()
+            && ((epoch > self.last_epoch && place.is_some())
+                || v.channel.is_some_and(|(_, picked, _)| picked.is_some()))
     }
     pub(super) fn status(&self) -> String {
         if let Some(c) = &self.selecting {
@@ -46,6 +44,7 @@ impl Connect {
             return Err("无法识别换线菜单，请确认已进入自由市场".into());
         }
         self.opened = None;
+        self.selecting = None;
         self.waiting_selector = false;
         self.retry_at = Some(Instant::now() + Duration::from_millis(300 * u64::from(self.reads)));
         Ok(if close {
@@ -89,8 +88,13 @@ impl Connect {
                     }
                 }
                 if c.at.elapsed() > Duration::from_secs(6) {
-                    if v.menu || v.channel.is_some() || epoch != c.epoch || !connected {
+                    if epoch != c.epoch {
                         return Err("未确认换线结果，已保留扫描进度".into());
+                    }
+                    // During channel handoff the old socket can disappear well
+                    // before the new one exists. No input until reconnected.
+                    if !connected {
+                        return Ok(Wait);
                     }
                     if self.attempt >= 3 {
                         return Err("尝试了 3 个频道，未收到新地图".into());
@@ -100,14 +104,22 @@ impl Connect {
                     self.waiting_selector = false;
                     self.reads = 0;
                     self.retry_at = Some(Instant::now() + Duration::from_millis(300));
+                    if v.menu || v.channel.is_some() {
+                        return Ok(Key(VK_ESCAPE));
+                    }
                 }
                 return Ok(Wait);
             }
-            if epoch != c.epoch || !connected {
+            if epoch != c.epoch {
                 return Err("选择频道时连接已变化".into());
             }
+            if !connected {
+                return Ok(Wait);
+            }
             if c.at.elapsed() > Duration::from_secs(3) {
-                return Err("频道选择未响应".into());
+                // No Return was sent, so this does not consume a channel.
+                self.attempt = self.attempt.saturating_sub(1);
+                return self.retry(v.menu || v.channel.is_some());
             }
             return c.select(v);
         }
@@ -169,9 +181,6 @@ impl Connect {
             .opened
             .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
         {
-            if self.waiting_selector && !v.menu {
-                return Err("未识别到频道面板，已停止".into());
-            }
             return self.retry(v.menu);
         }
         Ok(Wait)
@@ -191,6 +200,31 @@ mod tests {
             channel: Some((ch, pick, 40)),
             ..Default::default()
         }
+    }
+    #[test]
+    fn missing_panel_stale_selection_and_disconnected_handoff_retry() -> Result<()> {
+        let mut c = Connect::default();
+        let field = View::default();
+        let menu = View {
+            menu: true,
+            ..Default::default()
+        };
+        assert!(c.needs_reset(0, None, &selector(1, Some(7))));
+        assert_eq!(read(&mut c, &menu)?, Key(VK_RETURN));
+        c.opened = Some(Instant::now() - Duration::from_secs(3));
+        assert_eq!(read(&mut c, &field)?, Wait);
+        assert_eq!(read(&mut c, &field)?, Wait);
+        c.retry_at = None;
+        assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_RIGHT));
+        c.selecting.as_mut().unwrap().at -= Duration::from_secs(4);
+        assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_ESCAPE));
+        c.retry_at = None;
+        assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_RIGHT));
+        assert_eq!(read(&mut c, &selector(1, Some(2)))?, Key(VK_RETURN));
+        c.selecting.as_mut().unwrap().at -= Duration::from_secs(8);
+        assert_eq!(c.step(&field, true, false, None, 0)?, Wait);
+        assert_eq!(c.step(&field, true, true, Some((2, 7)), 1)?, Accepted);
+        Ok(())
     }
     #[test]
     fn automatic_connection_all_channels_requires_verified_map() -> Result<()> {

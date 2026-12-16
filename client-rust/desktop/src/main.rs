@@ -2,6 +2,8 @@
 mod alerts;
 
 mod account;
+mod account_events;
+mod assignment;
 mod assist;
 mod bindings;
 mod bridge;
@@ -13,6 +15,7 @@ mod combat;
 mod details;
 #[cfg(feature = "internal-tools")]
 mod diagnostics;
+mod grind_cloud;
 #[cfg(not(feature = "internal-tools"))]
 mod diagnostics {
     use windows_sys::Win32::Foundation::HWND;
@@ -36,6 +39,7 @@ mod ledger;
 mod legacy;
 mod live;
 mod memory;
+mod overlay_input;
 mod party;
 mod pets;
 mod prices;
@@ -52,7 +56,7 @@ mod sync;
 mod timeline;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r30-2026-12-15";
+const REPLAY_VERSION: &str = "r31-2026-12-16";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

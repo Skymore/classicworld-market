@@ -75,6 +75,7 @@ pub fn tier(id: u32, price: Option<f64>, tiers: bool) -> u8 {
 }
 pub struct Display {
     pub(crate) book: Book,
+    prices: crate::prices::Refresh,
     voice: Option<SyncSender<String>>,
     buffs: Vec<i32>,
     recent: String,
@@ -84,6 +85,7 @@ impl Display {
     pub fn new() -> Self {
         Self {
             book: Book::load(),
+            prices: Default::default(),
             voice: None,
             buffs: vec![],
             recent: String::new(),
@@ -94,6 +96,7 @@ impl Display {
         let _ = self.voice.get_or_insert_with(speaker).try_send(msg);
     }
     pub fn render(&mut self, s: &mut Stats, t: f64, buffs: &[i32], out: &mut String) {
+        self.prices.poll(s, &mut self.book, t);
         let rules = &s.rules;
         let field = |key: &str| rules.overlay.fields.iter().any(|f| f == key);
         let has_overlay = overlay_speaking(*LAST_OVERLAY.lock().unwrap(), Instant::now());

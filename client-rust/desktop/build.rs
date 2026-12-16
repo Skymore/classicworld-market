@@ -95,6 +95,22 @@ fn main() {
         format!("&{entries:?}"),
     )
     .unwrap();
+    let path = "../../grind_map_names.py";
+    println!("cargo:rerun-if-changed={path}");
+    let source = fs::read_to_string(path).unwrap();
+    let mut names = Vec::new();
+    for line in source
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        let (id, raw) = line.split_once(": ").unwrap();
+        let value = raw.trim_end_matches(',').trim_matches(char::from(39));
+        names.push((id.parse::<u32>().unwrap(), value));
+    }
+    names.sort_unstable();
+    assert!(names.len() > 300 && names.windows(2).all(|p| p[0].0 != p[1].0));
+    fs::write(out.join("map_names.rs"), format!("&{names:?}")).unwrap();
     let path = "../../grind_npc_prices.py";
     println!("cargo:rerun-if-changed={path}");
     let file = fs::read_to_string(path).unwrap();
@@ -288,12 +304,6 @@ fn host_copy(text: &mut String) -> bool {
         ("The screenshot is sent with the diagnostic logs and kept for 7 days.","Sends the selected image and capture counts. Kept for 7 days."),
         ("스크린샷은 진단 로그와 함께 보내지며 7일간 보관됩니다.","선택한 이미지와 수집 건수는 7일간 보관됩니다."),
         ("自动更新已开启","自动检查更新"),("Automatic updates on","Automatic update checks"),("자동 업데이트 켜짐","자동 업데이트 확인"),
-        ("报价会自动采集并上传。","报价保存在本机，可点击待传数量上传。"),
-        ("Prices are collected and uploaded automatically.","Click the pending count to upload saved prices."),
-        ("매물은 자동으로 수집해 업로드합니다.","대기 중인 건수를 눌러 업로드하세요."),
-        ("自动领取洞号 · 扫完接着扫","按本机进度依次扫描各洞"),
-        ("Rooms are assigned automatically · keeps going","Scan rooms from your last stop"),
-        ("방 번호 자동 배정 · 끝나면 이어서 스캔","마지막 방부터 순서대로 스캔"),
     ] {
         if text.contains(old) {
             *text = text.replace(old, new);

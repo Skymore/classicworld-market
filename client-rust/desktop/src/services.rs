@@ -47,7 +47,7 @@ fn rows(
     }
     Some(Value::Array(out))
 }
-fn summary(run: &Value, name: bool, profit: bool) -> Value {
+pub(crate) fn summary(run: &Value, name: bool, profit: bool) -> Value {
     let mut clean = json!({});
     for key in [
         "id",

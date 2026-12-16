@@ -12,6 +12,10 @@
     window.chrome.webview.postMessage({ id, method, name, value });
   });
   window.chrome.webview.addEventListener('message', ({ data }) => {
+    if (overlay && ['pause','end','buff_sound','update'].includes(data.press)) {
+      window.__overlayPress?.(data.press);
+      return;
+    }
     if (data.state) {
       window.dispatchEvent(new CustomEvent('scanner-state', {detail: data.state}));
       return;

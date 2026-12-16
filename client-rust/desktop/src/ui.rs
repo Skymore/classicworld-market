@@ -233,13 +233,7 @@ fn work(
         crate::desktop::refresh_pending()
     }
     match id {
-        1 => crate::live::capture(
-            24 * 3600,
-            &crate::home()?.join("pending"),
-            send,
-            Some(control),
-            None,
-        ),
+        1 => crate::live::capture(u64::MAX, &crate::sync::outbox()?, send, Some(control), None),
         2 | 16 => {
             let file = path.ok_or("缺少录像或摘要")?;
             let (stats, history) = if file.extension().is_some_and(|e| e == "json") {
@@ -289,7 +283,10 @@ fn work(
             let t = crate::buyer::current()
                 .filter(|t| t.valid())
                 .ok_or("本机授权失效")?;
-            let out = crate::sweep::tour(send, Some(t.clone()), None);
+            let out = match selected {
+                Some(target) => crate::sweep::tour(send, Some(t.clone()), Some(target)),
+                None => Err("请打开唯一的游戏窗口再启动扫货".into()),
+            };
             t.stop();
             out
         }
@@ -601,7 +598,10 @@ unsafe fn launch(
     let (tx, rx) = sync_channel(4);
     let (sender, control) = sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
-    let selected = if id == 14 {
+    let selected = if matches!(id, 14 | 20) {
+        if id == 20 {
+            crate::desktop::games();
+        }
         crate::desktop::selected_window()
             .map(|hwnd| crate::sweep::Target::activate(hwnd, stop.clone()))
     } else {
@@ -824,6 +824,9 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_TIMER => {
             crate::services::drain(h);
             crate::cloud::drain(h);
+            if crate::grind_cloud::apply_pending() {
+                apply_overlay(h);
+            }
             crate::watch::drain();
             if crate::diagnostics::tick(h) {
                 crate::desktop::progress(h, false, "")
@@ -938,9 +941,18 @@ pub fn run(test: bool) -> Result<()> {
         if win.is_null() {
             return Err(io::Error::last_os_error().into());
         }
+        let overlay_cls = wide("OneBananaOverlayPanel");
+        let overlay_wc = WNDCLASSW {
+            lpfnWndProc: Some(crate::overlay_input::handler),
+            lpszClassName: overlay_cls.as_ptr(),
+            ..wc
+        };
+        if RegisterClassW(&overlay_wc) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
         let panel = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-            wide("STATIC").as_ptr(),
+            overlay_cls.as_ptr(),
             wide("OneBanana   ·   等待统计").as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN,
             scale(18),
@@ -982,6 +994,7 @@ pub fn run(test: bool) -> Result<()> {
         }
         SetTimer(win, 1, 150, None);
         if !test {
+            crate::sync::start();
             SetTimer(win, 8, 5000, None);
             SetTimer(win, 2, 3600000, None);
         }

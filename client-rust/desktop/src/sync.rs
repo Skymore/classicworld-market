@@ -1,7 +1,7 @@
 //! Persist only schema-clean observations. Network is opt-in and bound to the
 //! official host. A durable success marker prevents resends after a restart.
 use crate::{
-    evidence::{Evidence, GRIND, ROSTER},
+    evidence::{Evidence, DEPARTURE, GRIND, ROSTER},
     wide, Result,
 };
 use market_core::protocol::validate;
@@ -15,6 +15,13 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::Networking::WinHttp::*;
+#[path = "outbox.rs"]
+mod background;
+pub use background::{outbox, sending, start};
+pub fn retry_pending() -> Result<()> {
+    background::notify(&outbox()?);
+    Ok(())
+}
 struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -98,7 +105,7 @@ pub fn request(
         if host != "mxd.ruit.me"
             || !(body.is_empty() && crate::watch::collector_path(path)
                 || crate::cloud::route(path, !body.is_empty())
-                || matches!(path, MARKET | BATCH | GRIND | ROSTER) && !body.is_empty()
+                || matches!(path, MARKET | BATCH | GRIND | ROSTER | DEPARTURE) && !body.is_empty()
                 || body.is_empty() && price_path(path))
             || !(30..=512).contains(&t.len())
             || !t.bytes().all(|b| b.is_ascii_graphic())
@@ -118,6 +125,18 @@ pub fn request(
         Ok(true)
     })?;
     Ok(data)
+}
+pub(crate) fn account_stream(
+    token: &str,
+    on_chunk: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
+    if !token
+        .strip_prefix("cwd_")
+        .is_some_and(|v| v.len() == 43 && crate::account::identifier(v))
+    {
+        return Err("设备授权无效".into());
+    }
+    receive("mxd.ruit.me","/api/v1/account/events",&format!("Accept: text/event-stream\r\nAuthorization: Bearer {token}\r\nCache-Control: no-cache\r\n"),&[],true,on_chunk)
 }
 pub(crate) fn release_stream(on_chunk: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
     receive(
@@ -150,6 +169,8 @@ fn receive(
         ))?;
         if stream {
             check(WinHttpSetTimeouts(s.0, 5000, 8000, 12000, 45000))?;
+        } else if path.starts_with("/api/v1/scanner/") {
+            check(WinHttpSetTimeouts(s.0, 1500, 2000, 2000, 3000))?;
         } else if crate::cloud::route(path, !body.is_empty()) {
             check(WinHttpSetTimeouts(s.0, 3000, 4000, 4000, 6000))?;
         } else {
@@ -262,17 +283,21 @@ pub fn enqueue(dir: &Path, v: &Value, now: f64) -> Result<()> {
     }
     if store(dir, id, &serde_json::to_vec(&clean)?)? && dir.ends_with("pending") {
         crate::desktop::queued(clean["items"].as_array().map_or(0, Vec::len), now);
+        background::notify(dir);
     }
     Ok(())
 }
 pub fn enqueue_extra(dir: &Path, event: &Evidence, t: f64) -> Result<()> {
     event.clean(t)?;
-    store(dir, &event.filename(), &serde_json::to_vec(event)?).map(|_| ())
+    if store(dir, &event.filename(), &serde_json::to_vec(event)?)? {
+        background::notify(dir);
+    }
+    Ok(())
 }
 fn store(dir: &Path, id: &str, data: &[u8]) -> Result<bool> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.json"));
-    if path.exists() || path.with_extension("sent").exists() {
+    if path.exists() || receipt(&path).exists() {
         return Ok(false);
     }
     let tmp = path.with_extension(format!("{}.part", std::process::id()));
@@ -291,10 +316,31 @@ fn store(dir: &Path, id: &str, data: &[u8]) -> Result<bool> {
 }
 const MARKET: &str = "/api/v1/observations";
 const BATCH: &str = "/api/v1/observations/batch";
-fn mark(path: &Path) -> Result<()> {
+// Keep durable dedupe markers out of the hot directory. The old manual
+// queue layout remains readable without a migration.
+fn receipt(path: &Path) -> std::path::PathBuf {
     let marker = path.with_extension("sent");
+    let Some(parent) = path.parent() else {
+        return marker;
+    };
+    if !parent.ends_with("outbox/pending") && !parent.ends_with("outbox/statistics") {
+        return marker;
+    }
+    parent.join("receipts").join(marker.file_name().unwrap())
+}
+fn mark(path: &Path) -> Result<()> {
+    let marker = receipt(path);
+    if marker.parent() != path.parent() {
+        fs::create_dir_all(marker.parent().unwrap())?;
+    }
     fs::rename(path, &marker)?;
     let _ = File::options().write(true).truncate(true).open(marker);
+    if path
+        .parent()
+        .is_some_and(|dir| dir.ends_with("outbox/pending"))
+    {
+        crate::desktop::uploaded(1);
+    }
     Ok(())
 }
 #[derive(Default)]
@@ -418,11 +464,15 @@ fn drain(
     }
     Ok(total + batch.flush(&mut send)?)
 }
-pub fn upload(
+pub fn upload(dir: &Path, member: &Path, progress: impl FnMut(String) -> bool) -> Result<String> {
+    let n = send_queue(dir, member, progress)?;
+    Ok(format!("官网确认了 {n} 条记录"))
+}
+fn send_queue(
     dir: &Path,
     member: &Path,
     mut progress: impl FnMut(String) -> bool,
-) -> Result<String> {
+) -> Result<usize> {
     let t = crate::identity::load(member)?;
     let mut sent = 0;
     let n = drain(dir, crate::now(), |route, body| {
@@ -448,15 +498,28 @@ pub fn upload(
             1024 * 1024,
         )?)?)
     })?;
-    if dir.ends_with("pending") {
-        crate::desktop::uploaded(n);
-    }
-    Ok(format!("官网确认了 {n} 条记录"))
+    Ok(n)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn receipt_keeps_hot_queue_bounded() -> Result<()> {
+        let root = std::env::temp_dir().join(crate::account::random()?);
+        let dir = root.join("outbox/statistics");
+        for i in 0..40 {
+            let id = i.to_string();
+            assert!(store(&dir, &id, b"{}")?);
+            let path = dir.join(format!("{id}.json"));
+            mark(&path)?;
+            assert!(!store(&dir, &id, b"{}")?);
+            assert_eq!(receipt(&path).metadata()?.len(), 0);
+        }
+        assert_eq!(dir.read_dir()?.count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn extra_upload_retry_and_strict_schema() -> Result<()> {
         use crate::evidence::ROSTER;
@@ -471,7 +534,10 @@ mod tests {
             "segments":[{"map_id":42,"level":31,"job":210,"active_seconds":300,"exp":500,
                 "kills":1,"kills_estimated":false,"mesos":50,"item_value":99,"consume_cost":8,
                 "drops":[],"mobs":[]}] }});
-        for body in [room, run] {
+        let departure = json!({"kind":"Departure","record":{"event_id":"c".repeat(32),"version":1,
+            "world":"ClassicWorld","parser":"cw_player_departure_v1","character_id":1,"name":"Store_1",
+            "location":{"channel":3,"room":5},"seen_at":301,"observed_at":302}});
+        for body in [room, run, departure] {
             let event: Evidence = serde_json::from_value(body.clone())?;
             enqueue_extra(&dir, &event, 303.)?;
             let p = dir.join(format!("{}.json", event.filename()));
@@ -489,6 +555,8 @@ mod tests {
                         route,
                         if body["kind"] == "Room" {
                             ROSTER
+                        } else if body["kind"] == "Departure" {
+                            DEPARTURE
                         } else {
                             GRIND
                         }

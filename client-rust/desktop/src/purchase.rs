@@ -2,7 +2,7 @@
 //! Do not infer a receipt from a click, dialog disappearance, or stock change.
 use super::{
     checkout::{Dialog, Reader},
-    pixels, Action, Window,
+    pixels, Action, Point, Window,
 };
 use crate::{
     buyer::{self, Order, Trade},
@@ -77,7 +77,8 @@ impl Visit<'_> {
         if r.fault
             || r.epoch != self.epoch
             || r.shops != self.shops
-            || r.listing["observation_id"] != self.packet["observation_id"]
+            || r.listing != self.packet
+            || !at_place(&self.packet, r.place)
             || r.last?.elapsed() > Duration::from_secs(5)
         {
             return None;
@@ -163,6 +164,59 @@ fn step(
         _ => Reject,
     }
 }
+const MAX_VISIT_PURCHASES: u8 = 8;
+fn at_place(packet: &Value, place: Option<(u8, u8)>) -> bool {
+    place.is_some_and(|(ch, room)| {
+        (1..=40).contains(&ch)
+            && (1..=20).contains(&room)
+            && packet["location"]["room"] == room
+            && packet["location"]["channel"] == ch
+    })
+}
+
+// Only a settled, verified purchase may create this handoff. A fresh local
+// observation authorizes *consideration* of the untouched rows, never payment.
+struct Revisit {
+    previous: Value,
+    epoch: u64,
+    shops: u64,
+    point: Point,
+    remaining: HashSet<String>,
+    bought: u8,
+    clear: u8,
+    misses: u8,
+}
+impl Revisit {
+    fn permits(&self, packet: &Value, epoch: u64, shops: u64, point: Point) -> bool {
+        self.clear >= 2
+            && self.bought < MAX_VISIT_PURCHASES
+            && self.epoch == epoch
+            && self.shops.checked_add(1) == Some(shops)
+            && self.near(point)
+            && packet["observation_id"] != self.previous["observation_id"]
+            && packet["observed_at"]
+                .as_f64()
+                .zip(self.previous["observed_at"].as_f64())
+                .is_some_and(|(new, old)| new > old)
+            && ["shop_id", "owner", "location", "title"]
+                .iter()
+                .all(|k| packet[*k] == self.previous[*k])
+    }
+    fn near(&self, point: Point) -> bool {
+        self.point.0.abs_diff(point.0) <= 3 && self.point.1.abs_diff(point.1) <= 4
+    }
+    fn narrow(&mut self, stalls: &mut Vec<Point>) -> bool {
+        stalls.retain(|&p| self.near(p));
+        if stalls.len() == 1 {
+            self.misses = 0;
+            return true;
+        }
+        stalls.clear();
+        self.misses += 1;
+        false
+    }
+}
+
 pub(super) struct Purchaser<'a> {
     trade: &'a Trade,
     reader: Reader,
@@ -171,6 +225,7 @@ pub(super) struct Purchaser<'a> {
     spent: u64,
     checked: u64,
     pages: HashSet<usize>,
+    revisit: Option<Revisit>,
 }
 impl<'a> Purchaser<'a> {
     pub(super) fn new(trade: &'a Trade) -> Result<Self> {
@@ -182,7 +237,70 @@ impl<'a> Purchaser<'a> {
             spent: 0,
             checked: 0,
             pages: HashSet::new(),
+            revisit: None,
         })
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.revisit.is_some()
+    }
+    /// A completed order may close the visitor window automatically.
+    /// Wait for two clear frames; never repeat an input for the old listing.
+    pub(super) fn after_purchase(
+        &mut self,
+        plan: &mut super::Plan,
+        v: &super::View,
+    ) -> Result<bool> {
+        let Some(ticket) = &mut self.revisit else {
+            return Ok(false);
+        };
+        if ticket.clear >= 2 {
+            return Ok(false);
+        }
+        if v.menu || v.channel.is_some() {
+            return Err("购买后界面发生变化，已停止扫货".into());
+        }
+        if v.shop || v.leave.is_some() {
+            ticket.clear = 0;
+            return Ok(!v.shop);
+        }
+        ticket.clear += 1;
+        if ticket.clear == 2 {
+            plan.phase = super::Phase::Search;
+            plan.candidate = None;
+            plan.quiet = 0;
+            if ticket.remaining.is_empty()
+                || ticket.bought >= MAX_VISIT_PURCHASES
+                || !self.trade.valid()
+            {
+                plan.seen.push(ticket.point);
+                self.revisit = None;
+            }
+        }
+        Ok(true)
+    }
+    /// Only re-open the original target through the ordinary two-pass
+    /// detection and pre-click verification. Never redirect to a neighbour.
+    pub(super) fn restrict_search(
+        &mut self,
+        plan: &mut super::Plan,
+        stalls: &mut Vec<Point>,
+    ) -> bool {
+        let Some(ticket) = &mut self.revisit else {
+            return false;
+        };
+        if ticket.narrow(stalls) {
+            return false;
+        }
+        plan.candidate = None;
+        plan.quiet = 0;
+        if ticket.misses >= 3 {
+            plan.seen.push(ticket.point);
+            self.revisit = None;
+        }
+        true
+    }
+    pub(super) fn closed_without_purchase(&mut self) {
+        self.revisit = None;
     }
     pub(super) fn visit(
         &mut self,
@@ -191,13 +309,35 @@ impl<'a> Purchaser<'a> {
         shops: u64,
         epoch: u64,
         f: &Rgba,
+        point: Point,
     ) -> Result<bool> {
+        if !self.trade.valid() || self.revisit.as_ref().is_some_and(|r| r.clear < 2) {
+            return Ok(false);
+        }
         if self.checked != shops {
             self.trade.checked.fetch_add(1, Ordering::Release);
             self.checked = shops;
             self.pages.clear();
         }
-        let packet = feed.lock().unwrap().listing.clone();
+        let packet = {
+            let r = feed.lock().unwrap();
+            if r.fault || r.epoch != epoch || r.shops != shops || !at_place(&r.listing, r.place) {
+                return Ok(false);
+            }
+            r.listing.clone()
+        };
+        if packet["complete"] != true
+            || packet["shop_id"].as_u64().is_none()
+            || packet["observation_id"].as_str().is_none_or(str::is_empty)
+            || packet["owner"]["character_id"].as_u64().is_none()
+            || packet["owner"]["name"].as_str().is_none_or(str::is_empty)
+            || self
+                .revisit
+                .as_ref()
+                .is_some_and(|r| !r.permits(&packet, epoch, shops, point))
+        {
+            return Ok(false);
+        }
         let fresh = packet["observed_at"]
             .as_f64()
             .is_some_and(|t| (0.0..=60.).contains(&(crate::now() - t)));
@@ -232,7 +372,12 @@ impl<'a> Purchaser<'a> {
                     self.units.get(&id).copied().unwrap_or_default(),
                 )?;
                 let key = buyer::key(&packet, row);
-                (!self.seen.contains(&key)).then_some((i, key, n, id))
+                (!self.seen.contains(&key)
+                    && self
+                        .revisit
+                        .as_ref()
+                        .is_none_or(|r| r.remaining.contains(&key)))
+                .then_some((i, key, n, id))
             })
             .collect::<Vec<_>>();
         if candidates.is_empty() {
@@ -245,11 +390,15 @@ impl<'a> Purchaser<'a> {
         let later = candidates
             .iter()
             .any(|(i, _, _, _)| *i >= page.offset + page.rows.len());
-        let Some((index, key, qty, item)) = candidates.into_iter().find(|(i, _, _, _)| {
-            i.checked_sub(page.offset)
-                .and_then(|j| page.rows.get(j))
-                .is_some_and(|r| r.0)
-        }) else {
+        let Some((index, key, qty, item)) = candidates
+            .iter()
+            .find(|(i, _, _, _)| {
+                i.checked_sub(page.offset)
+                    .and_then(|j| page.rows.get(j))
+                    .is_some_and(|r| r.0)
+            })
+            .cloned()
+        else {
             if later
                 && self.pages.len() < 12
                 && self.pages.insert(page.offset)
@@ -289,7 +438,9 @@ impl<'a> Purchaser<'a> {
         }
         self.seen.insert(key.clone());
         let Some(o) = self.trade.reserve(&v.packet, &row, &key, qty)? else {
-            return Ok(false);
+            // No grant and no input. Keep this slot in seen and scan a new
+            // frame for other eligible rows; never resubmit this listing.
+            return Ok(candidates.iter().any(|(_, k, _, _)| !self.seen.contains(k)));
         };
         let pending = self.trade.prepare(&o)?;
         let mut submitted = false;
@@ -319,8 +470,24 @@ impl<'a> Purchaser<'a> {
         }
         self.trade.settle(pending, status, reason)?;
         result?;
-        // Shop contents have changed. Require a new packet before considering another purchase.
-        feed.lock().unwrap().listing = Value::Null;
+        // Never overwrite a concurrently received listing. Re-evaluate the
+        // remaining rows against the new packet, limits and budget on re-entry.
+        let bought = self.revisit.as_ref().map_or(1, |r| r.bought + 1);
+        let remaining = candidates
+            .into_iter()
+            .filter(|(i, k, _, _)| *i > index && !self.seen.contains(k))
+            .map(|(_, k, _, _)| k)
+            .collect();
+        self.revisit = Some(Revisit {
+            previous: v.packet,
+            epoch,
+            shops,
+            point,
+            remaining,
+            bought,
+            clear: 0,
+            misses: 0,
+        });
         Ok(true)
     }
     fn attempt(
@@ -413,6 +580,115 @@ impl<'a> Purchaser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ticket() -> Revisit {
+        let p = json!({"shop_id":12,"owner":{"name":"A","character_id":123},"title":"Store",
+            "location":{"channel":3,"room":4},"observation_id":"first","observed_at":1.,
+            "items":[{"category":2,"slot":3,"item_id":2000001,"stock":5,"bundle":1,"price":10}]});
+        Revisit {
+            remaining: HashSet::from([buyer::key(&p, &p["items"][0])]),
+            previous: p,
+            point: (500, 200),
+            shops: 7,
+            epoch: 8,
+            bought: 1,
+            clear: 0,
+            misses: 0,
+        }
+    }
+    #[test]
+    fn reentry_requires_same_stall_new_receipt_and_unattempted_rows() {
+        let mut r = ticket();
+        let mut p = r.previous.clone();
+        let point = r.point;
+        p["observation_id"] = "second".into();
+        p["observed_at"] = 2.into();
+        assert!(!r.permits(&p, 8, 8, point));
+        r.clear = 2;
+        assert!(r.permits(&p, 8, 8, point));
+        assert!(at_place(&p, Some((3, 4))));
+        assert!(!at_place(&p, Some((3, 5))));
+        assert!(!r.permits(&r.previous, 8, 8, point));
+        assert!(!r.permits(&p, 9, 8, point));
+        assert!(!r.permits(&p, 8, 9, point));
+        assert!(!r.permits(&p, 8, 8, (520, 200)));
+        for field in ["shop_id", "owner", "location", "title"] {
+            let mut other = p.clone();
+            other[field] = Value::Null;
+            assert!(!r.permits(&other, 8, 8, point));
+        }
+        let plan =
+            json!({"watches":[{"item_id":2000001,"limit":4,"groups":[{"buy":true,"cap":10}]}]});
+        let remaining = |v: &Value, spent: u64| {
+            let row = &v["items"][0];
+            if !r.remaining.contains(&buyer::key(v, row)) {
+                return None;
+            }
+            buyer::in_shop(&plan, v["items"].as_array().unwrap(), row, 100, spent)
+        };
+        assert_eq!(remaining(&p, 1), Some(3));
+        p["items"][0]["stock"] = 1.into();
+        assert_eq!(remaining(&p, 1), Some(1));
+        assert_eq!(remaining(&p, 4), None);
+        p["items"][0]["stock"] = 0.into();
+        assert_eq!(remaining(&p, 1), None);
+        p["items"][0]["stock"] = 10.into();
+        p["items"][0]["price"] = 9.into();
+        assert_eq!(remaining(&p, 1), None);
+        r.bought = 8;
+        assert!(!r.permits(&p, 8, 8, point));
+    }
+    #[test]
+    fn only_a_single_nearby_reopen_candidate_is_allowed() {
+        let mut t = ticket();
+        let mut matches = vec![(400, 220), (503, 201), (700, 320)];
+        assert!(t.narrow(&mut matches));
+        assert_eq!(matches, vec![(503, 201)]);
+        assert!(!t.narrow(&mut vec![(400, 220)]));
+        assert!(!t.narrow(&mut vec![(500, 200), (501, 200)]));
+        assert!(!t.narrow(&mut vec![]));
+        assert_eq!(t.misses, 3);
+    }
+    #[test]
+    fn settled_purchase_waits_for_two_clear_frames_and_stops_at_the_cap() -> Result<()> {
+        use super::super::{Phase, Plan, View};
+        let account = crate::account::Record::parse(json!({
+            "token":format!("cwd_{}","x".repeat(43)), "device":{"id":"local","name":"test"},
+            "account":{"id":"abc","nickname":"test"}
+        }))?;
+        let plan = json!({"scan":{"mode":"priority"},"watches":[{"item_id":2000001,
+            "limit":15,"groups":[{"id":"one","buy":true,"cap":50,"reminder":{"minStock":2}}]}]});
+        let run = json!({"plan":plan,"plan_version":1,"plan_stale":false,"id":"run1",
+            "participant":{"state":"invited"},"status":"running","started_by":"local",
+            "budget":300,"remaining":300,"ends_at":"2030-01-01T00:00:00Z"});
+        let t = Trade::join(&run, &account, 300, |_, _, _| {
+            Ok(json!({"lease":"a".repeat(43),"expires_in":30}))
+        })?;
+        let mut purchaser = Purchaser::new(&t)?;
+        for bought in [1, MAX_VISIT_PURCHASES] {
+            let mut plan = Plan::new(false);
+            let mut item = ticket();
+            item.bought = bought;
+            plan.phase = Phase::Reading(item.point);
+            purchaser.revisit = Some(item);
+            let clear = View::default();
+            assert!(purchaser.after_purchase(&mut plan, &clear)?);
+            assert!(plan.seen.is_empty());
+            assert!(!purchaser.after_purchase(
+                &mut plan,
+                &View {
+                    shop: true,
+                    ..Default::default()
+                }
+            )?);
+            assert!(purchaser.after_purchase(&mut plan, &clear)?);
+            assert!(matches!(plan.phase, Phase::Reading(_)));
+            assert!(purchaser.after_purchase(&mut plan, &clear)?);
+            assert_eq!(plan.phase, Phase::Search);
+            assert_eq!(purchaser.pending(), bought < MAX_VISIT_PURCHASES);
+            assert_eq!(plan.seen.is_empty(), bought < MAX_VISIT_PURCHASES);
+        }
+        Ok(())
+    }
     fn order() -> Order {
         Order {
             id: "test".into(),

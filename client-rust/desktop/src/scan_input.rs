@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+#[derive(Clone)]
 pub struct Target {
     hwnd: usize,
     pid: u32,
@@ -34,9 +35,65 @@ impl Target {
     pub(super) fn same(&self, hwnd: HWND, pid: u32) -> bool {
         pid != 0 && self.pid == pid && self.hwnd == hwnd as usize
     }
-    pub(super) fn focused(&self) -> bool {
-        unsafe { GetForegroundWindow() as usize == self.hwnd && IsIconic(self.hwnd as HWND) == 0 }
+    pub(super) fn identity(&self) -> Result<(HWND, u32)> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("扫描已停止".into());
+        }
+        let mut pid = 0;
+        let hwnd = self.hwnd as HWND;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 || !self.same(hwnd, pid) {
+            return Err("选中的游戏窗口已关闭，请重新选择".into());
+        }
+        Ok((hwnd, pid))
     }
+}
+
+// Transient failures force the outer loop to discard its last input decision.
+// Never wait for focus inside a key sequence, or replay an old click on resume.
+#[derive(Debug)]
+pub(super) struct Interrupted;
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("游戏画面已改变")
+    }
+}
+impl std::error::Error for Interrupted {}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Screen {
+    Hidden,
+    Moving,
+    Resize,
+    Ready,
+}
+fn state(focused: bool, moving: bool, size: Point) -> Screen {
+    if !focused {
+        Screen::Hidden
+    } else if moving {
+        Screen::Moving
+    } else if size != FULL && size != NATIVE {
+        Screen::Resize
+    } else {
+        Screen::Ready
+    }
+}
+fn dragging(id: u32) -> bool {
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<GUITHREADINFO>() as u32;
+    unsafe { GetGUIThreadInfo(id, &mut info) != 0 && info.flags & GUI_INMOVESIZE != 0 }
+}
+
+// Use the same route calculation for braking as for selecting the next key.
+// A long hold is allowed only if the action is still identical 60 px ahead.
+fn long_step(room: u8, target: u8, (x, y): Point, step: crate::route::Step) -> bool {
+    use crate::route::Step;
+    let ahead = match step {
+        Step::Left => (x - 60, y),
+        Step::Right => (x + 60, y),
+        _ => return false,
+    };
+    crate::route::next(room, target, (x, y)) == Some(step)
+        && crate::route::next(room, target, ahead) == Some(step)
 }
 fn point_on_screen(hwnd: HWND, x: i32, y: i32) -> Result<POINT> {
     let mut pt = POINT { x, y };
@@ -95,7 +152,8 @@ impl Drop for Held {
     }
 }
 impl Window {
-    fn guard(&self) -> Result<u32> {
+    fn identity(&self) -> Result<u32> {
+        crate::assignment::check()?;
         if self
             .target
             .as_ref()
@@ -105,49 +163,80 @@ impl Window {
         }
         let mut pid = 0;
         let thread = unsafe { GetWindowThreadProcessId(self.hwnd, &mut pid) };
-        if thread == 0
-            || pid != self.pid
-            || unsafe { GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd) != 0 }
-        {
-            return Err("已切出游戏，扫描停止".into());
+        if thread == 0 || pid != self.pid {
+            return Err("选中的游戏窗口已关闭，请重新选择".into());
         }
         if unsafe { GetAsyncKeyState(VK_F12.into()) < 0 || GetAsyncKeyState(VK_F9.into()) < 0 } {
             return Err("已按停止键结束扫描".into());
         }
-        if client_size(self.hwnd)? != self.size {
-            return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
+        Ok(thread)
+    }
+    fn guard(&self) -> Result<u32> {
+        let thread = self.identity()?;
+        if unsafe { GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd) != 0 }
+            || client_size(self.hwnd)? != self.size
+            || dragging(thread)
+        {
+            return Err(Interrupted.into());
         }
         Ok(thread)
     }
-    pub(super) fn wait_for_drag(&self) -> Result<Duration> {
-        let start = Instant::now();
-        let mut moved = false;
+    /// Called only outside input sequences. The same process and window must
+    /// remain selected. Report waiting once per state, not once per poll.
+    pub(super) fn ready(&mut self, send: &mut impl FnMut(String) -> bool) -> Result<bool> {
+        let mut last = None;
+        let mut stable = None;
         loop {
-            let id = self.guard()?;
-            let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
-            info.cbSize = size_of::<GUITHREADINFO>() as u32;
-            let moving =
-                unsafe { GetGUIThreadInfo(id, &mut info) != 0 && info.flags & GUI_INMOVESIZE != 0 };
-            if !moving {
-                if moved {
-                    sleep(Duration::from_millis(90));
-                    self.guard()?;
-                    return Ok(start.elapsed());
+            let thread = self.identity()?;
+            let focused = unsafe { GetForegroundWindow() == self.hwnd && IsIconic(self.hwnd) == 0 };
+            let size = client_size(self.hwnd)?;
+            let current = state(focused, dragging(thread), size);
+            if current == Screen::Ready {
+                if last.is_none() && size == self.size {
+                    return Ok(false);
                 }
-                return Ok(Duration::ZERO);
+                if stable == Some(size) {
+                    self.size = size;
+                    return Ok(true);
+                }
+                stable = Some(size);
+            } else {
+                stable = None;
+                if last != Some(current)
+                    && !send(match current {
+                        Screen::Hidden => "已暂停，切回选中的游戏窗口后继续".into(),
+                        Screen::Moving => "等待游戏窗口停稳".into(),
+                        _ => format!(
+                            "游戏窗口为 {} × {}，恢复至 1366 × 768 或 1920 × 1080 后继续",
+                            size.0, size.1
+                        ),
+                    })
+                {
+                    return Err("扫描已停止".into());
+                }
             }
-            moved = true;
-            sleep(Duration::from_millis(30))
+            last = Some(current);
+            sleep(Duration::from_millis(100));
         }
     }
     pub(super) fn check(&self) -> Result<()> {
-        self.wait_for_drag().map(|_| ())
+        self.guard().map(|_| ())
+    }
+    pub(super) fn capture(&self) -> Result<(Vec<u8>, usize, usize)> {
+        self.check()?;
+        let capture = pixels(self.hwnd);
+        self.check()?;
+        let (data, width, height) = capture?;
+        if (width as i32, height as i32) != self.size {
+            return Err(Interrupted.into());
+        }
+        Ok((data, width, height))
     }
     pub(super) fn point(&self, x: i32, y: i32) -> Result<POINT> {
         self.check()?;
         let pt = point_on_screen(self.hwnd, x, y)?;
         if unsafe { WindowFromPoint(pt) } != self.hwnd {
-            return Err("目标被遮挡".into());
+            return Err(Interrupted.into());
         }
         Ok(pt)
     }
@@ -169,6 +258,7 @@ impl Window {
         Ok(())
     }
     pub(super) fn menu_key(&self, v: u16) -> Result<()> {
+        self.check()?;
         let scan = match v {
             VK_ESCAPE => 1,
             VK_RETURN => 28,
@@ -213,13 +303,13 @@ impl Window {
                 let mut cursor = POINT { x: 0, y: 0 };
                 if unsafe { GetCursorPos(&mut cursor) } == 0 || (cursor.x, cursor.y) != (pt.x, pt.y)
                 {
-                    return Err("鼠标位置已改变，已停止点击".into());
+                    return Err(Interrupted.into());
                 }
                 stable = true;
                 break;
             }
             if !stable {
-                return Err("游戏窗口尚未稳定".into());
+                return Err(Interrupted.into());
             }
             self.guard()?;
             if matches!(a, Action::Scroll(_)) {
@@ -233,10 +323,98 @@ impl Window {
         }
         Ok(())
     }
+
+    /// Release on a lease/foreground change, discontinuity, stale feed, or
+    /// approach to the portal. Short corrections still use bounded taps.
+    pub(super) fn walk(
+        &self,
+        feed: &crate::route::Feed,
+        target: u8,
+        epoch: u64,
+        step: crate::route::Step,
+        keys: [u8; 5],
+        origin: (Point, Instant),
+    ) -> Result<()> {
+        use crate::route::Step;
+        let valid = |track: &crate::route::Track| {
+            !track.fault && track.epoch == epoch && track.keys.motion() == Some(keys)
+        };
+        let room = {
+            let track = feed.lock().unwrap();
+            if !valid(&track) || track.pos != Some(origin) {
+                return Ok(());
+            }
+            track.place.ok_or("未确认移动地图")?.1
+        };
+        if !long_step(room, target, origin.0, step) {
+            return self.motion(step, keys);
+        }
+        let scan = keys[if step == Step::Left { 1 } else { 2 }];
+        if scan == 0 {
+            return Err("未识别方向键".into());
+        }
+        self.check()?;
+        let start = Instant::now();
+        let mut previous = origin;
+        let mut last_feedback = start;
+        let mut last_gain = start;
+        emit(keyboard(scan, false))?;
+        let _held = Held(vec![keyboard(scan, true)]);
+        let gap = Duration::from_millis(650);
+        while start.elapsed() < Duration::from_secs(12) && last_feedback.elapsed() < gap {
+            sleep(Duration::from_millis(15));
+            self.check()?;
+            let current = {
+                let track = feed.lock().unwrap();
+                if !valid(&track) || !track.grounded || track.place.map(|p| p.1) != Some(room) {
+                    break;
+                }
+                let Some(value) = track.pos else { break };
+                value
+            };
+            if current.1 <= previous.1 {
+                continue;
+            }
+            if current.1.elapsed() > gap || !long_step(room, target, current.0, step) {
+                break;
+            }
+            let delta = (current.0).0 - (previous.0).0;
+            let gain = if step == Step::Left { -delta } else { delta };
+            if gain < -1 {
+                break;
+            }
+            if gain > 1 {
+                last_gain = Instant::now();
+            } else if last_gain.elapsed() >= Duration::from_millis(1200) {
+                return Err("移动受阻，已保留进度".into());
+            }
+            last_feedback = Instant::now();
+            previous = current;
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hold_never_crosses_a_portal_or_changes_floor() {
+        use crate::route::Step::*;
+        assert!(long_step(0, 1, (280, 3), Right));
+        assert!(long_step(0, 1, (790, 3), Left));
+        assert!(!long_step(0, 1, (495, 3), Right));
+        assert!(!long_step(0, 1, (552, 3), Left));
+        assert!(!long_step(0, 1, (524, 3), Portal));
+        assert!(!long_step(0, 1, (250, -135), Right));
+    }
+    #[test]
+    fn recovery_never_arms_a_hidden_moving_or_unsupported_window() {
+        assert_eq!(state(false, false, FULL), Screen::Hidden);
+        assert_eq!(state(true, true, NATIVE), Screen::Moving);
+        assert_eq!(state(true, false, (1280, 720)), Screen::Resize);
+        assert_eq!(state(true, false, NATIVE), Screen::Ready);
+        assert_eq!(state(true, false, FULL), Screen::Ready);
+    }
     #[test]
     fn scan_codes_and_release() {
         for (scan, flags) in [(1, 8), (28, 8), (77, 9), (75, 9)] {

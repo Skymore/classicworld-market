@@ -53,6 +53,8 @@ pub fn normalize(mut code: u16, t: f64, mut marked: usize, client: bool) -> u16 
 #[derive(Clone, Default, Serialize, serde::Deserialize, Debug)]
 #[serde(default)]
 pub struct Stats {
+    #[serde(skip)]
+    pub towns: std::collections::BTreeSet<u32>,
     // Totals-only consumers never render charts or individual party rates.
     #[serde(skip)]
     pub totals_only: bool,
@@ -133,6 +135,7 @@ pub struct State {
     pub(crate) observed: f64,
     pub(crate) revision: u64,
     roster: crate::evidence::Observer,
+    market: crate::evidence::Market,
     pub evidence: Option<crate::evidence::Evidence>,
     pub(crate) battle: crate::combat::Battle,
     pub(crate) hp: Option<[u32; 2]>,
@@ -192,6 +195,7 @@ fn shop(
     session: &str,
     t: f64,
     loc: Option<(u8, u32)>,
+    market: &crate::evidence::Market,
 ) -> Result<Value, &'static str> {
     if open.len() < 20 || open[2] != 2 || d.len() < 8 || d[2..6] != [0; 4] {
         return Err("header");
@@ -232,12 +236,30 @@ fn shop(
         .filter(|x| (80002000..=80002022).contains(&x.1))
         .map(|(channel, map)| json!({"channel":channel,"room":map-80002000}));
     let observation = hex::encode(Sha256::digest(json!([session, t, id]).to_string()));
-    Ok(
-        json!({"version":1,"complete":true,"world":"ClassicWorld","observation_id":observation,"observed_at":t,"shop_id":id,
-        "title":title.replace("\r\n"," ").replace(['\n','\r']," "),"owner":owner,"items":items,"location":location}),
-    )
+    let mut payload = json!({"version":1,"complete":true,"world":"ClassicWorld","observation_id":observation,"observed_at":t,"shop_id":id,
+        "title":title.replace("\r\n"," ").replace(['\n','\r']," "),"owner":owner,"items":items,"location":location});
+    if let Some(stall) = payload["owner"]["character_id"]
+        .as_u64()
+        .and_then(|who| market.stall(who as u32, title))
+    {
+        payload["stall"] = stall;
+    }
+    Ok(payload)
 }
 impl State {
+    pub fn server_gap(&mut self) {
+        // Never pair a partial shop, roster, departure or inventory update
+        // across missing frames. The long-running grind ledger survives.
+        self.roster = Default::default();
+        self.market = Default::default();
+        self.evidence = None;
+        self.opened = None;
+        self.bag = None;
+        self.gear_in.clear();
+        self.gear_pick.clear();
+        self.pending.clear();
+        self.changes.clear();
+    }
     fn death(&mut self, t: f64, id: u32, party: bool) {
         if self.deaths.len() >= 256 {
             self.deaths.pop_front();
@@ -550,11 +572,14 @@ impl State {
             return None;
         }
         if matches!(short(d, 0), 0x1a6 | 0x1a9) {
+            self.market = Default::default();
             self.roster.begin(d, 0, 0, t);
         } else if let Some(r) = self.roster.observe(d, t) {
             s.rosters += 1;
             s.roster_members += r.character_ids.len() as u64;
             self.evidence = Some(crate::evidence::Evidence::Room(r));
+        } else if let Some(event) = self.market.observe(d, self.location, t) {
+            self.evidence = Some(event);
         }
         match short(d, 0) {
             0x1a6 | 0x1a9 => {
@@ -867,7 +892,7 @@ impl State {
             0x577 | 0x57a => self.opened = (d.len() >= 20 && d[2] == 2).then(|| d.to_vec()),
             0x578 | 0x57b => {
                 let opened = self.opened.take()?;
-                let v = match shop(&opened, d, session, t, self.location) {
+                let v = match shop(&opened, d, session, t, self.location, &self.market) {
                     Ok(v) => v,
                     Err(reason) => {
                         *s.shop_failures.entry(reason.to_owned()).or_default() += 1;
@@ -904,6 +929,7 @@ impl Stats {
     }
     pub fn configured() -> Self {
         Self {
+            towns: crate::prices::Book::load().towns(),
             rules: crate::settings::current(),
             ..Self::default()
         }

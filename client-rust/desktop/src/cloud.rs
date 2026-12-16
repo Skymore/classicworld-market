@@ -17,6 +17,7 @@ use std::{
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 const DATA: &str = "/api/v1/device/data";
+const MIGRATE: &str = "/api/v1/device/migrate";
 const TOKEN: &str = "/api/v1/device/token";
 const ACCOUNT: &str = "/api/v1/device/account";
 const LOGOUT: &str = "/api/v1/device/logout";
@@ -37,6 +38,7 @@ pub fn route(path: &str, post: bool) -> bool {
         matches!(
             path,
             DATA | TOKEN
+                | MIGRATE
                 | LOGOUT
                 | RENAME
                 | STATE
@@ -52,6 +54,13 @@ pub fn route(path: &str, post: bool) -> bool {
                 | crate::services::REPORT
                 | crate::services::SHARE
                 | crate::services::COMPARE
+                | crate::grind_cloud::SETTINGS
+                | crate::grind_cloud::RUN
+                | crate::grind_cloud::LIVE
+                | crate::assignment::CLAIM
+                | crate::assignment::BEAT
+                | crate::assignment::DONE
+                | crate::assignment::RELEASE
         )
     } else {
         matches!(
@@ -216,6 +225,22 @@ impl Client {
             first_hints: true,
             recent: Default::default(),
         })
+    }
+    fn inherit(&mut self, old: &std::path::Path) -> Result<()> {
+        if self.record.is_some() || !crate::identity::inherit(&self.home, old)? {
+            return Ok(());
+        }
+        let record = if let Some(r) = Record::read(old)? {
+            r
+        } else {
+            let member = crate::identity::load(&self.home.join("member.json"))?;
+            Record::parse((self.send)(MIGRATE, Some(&member), Some(json!({})))?)?
+        };
+        if Record::read(&self.home)?.is_none() {
+            record.save(&self.home)?;
+            self.record = Some(record);
+        }
+        Ok(())
     }
     fn linked(&self) -> Result<&Record> {
         self.record.as_ref().ok_or_else(|| "请先登录账号".into())
@@ -683,7 +708,13 @@ impl Bridge {
         std::thread::Builder::new()
             .name("device".into())
             .spawn(move || {
+                let old = home.with_file_name("ClassicWorldMarket");
                 let mut client = Client::new(home, api);
+                if let Ok(c) = &mut client {
+                    let _ = c.inherit(&old);
+                }
+                let mut grind = crate::grind_cloud::Worker::default();
+                let mut events = crate::account_events::Events::default();
                 loop {
                     let delay = if matches!(&client,Ok(c) if c.login.is_some()) {
                         100
@@ -692,6 +723,9 @@ impl Bridge {
                     };
                     match inbox.recv_timeout(Duration::from_millis(delay)) {
                         Ok(req) => {
+                            if req.name == "logout" {
+                                grind.tick(None);
+                            }
                             let result = match &mut client {
                                 Ok(c) => c.command(&req.name, &req.input),
                                 Err(_) => Err("无法读取本机设备登录信息".into()),
@@ -718,12 +752,17 @@ impl Bridge {
                         if let Some(invite) = &mut c.invitation {
                             invite.notify(&reply)
                         }
+                        if events.poll(c.record.as_ref().map(|r| r.token.as_str())) {
+                            c.refresh = Instant::now();
+                            c.plan = c.refresh;
+                        }
                         if let Err(e) = c.poll() {
                             c.message = "云端状态暂未同步".into();
                             if c.record.is_none() {
                                 let _ = reply.try_send(json!({"notice":e.to_string()}));
                             }
                         }
+                        grind.tick(c.record.as_ref().map(|r| r.account.id.as_str()));
                     }
                 }
             })?;
@@ -906,6 +945,33 @@ mod tests {
             LOGOUT => json!({"ok":true}),
             _ => panic!("unexpected route"),
         })
+    }
+    #[test]
+    fn migrate_pre_device_account_only_once() -> Result<()> {
+        let root = std::env::temp_dir().join(account::random()?);
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old)?;
+        let p = old.join("member.json");
+        let config = json!({"endpoint":"https://mxd.ruit.me","token":"x".repeat(43),"member_id":"e".repeat(24)});
+        std::fs::write(&p, serde_json::to_vec(&config)?)?;
+        let mut c = Client::new(new.clone(), |path, member, b| {
+            assert_eq!(path, MIGRATE);
+            assert_eq!(member, Some("x".repeat(43).as_str()));
+            assert_eq!(b, Some(json!({})));
+            fake(TOKEN, None, Some(json!({})))
+        })?;
+        c.inherit(&old)?;
+        assert_eq!(c.linked()?.account.id, "account");
+        assert_eq!(crate::sync::read(&p)?, config);
+        assert!(crate::sync::read(&new.join("member.json"))?
+            .get("token")
+            .is_none());
+        c.forget()?;
+        c.inherit(&old)?;
+        assert!(c.record.is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
     #[test]
     fn isolated_account_and_sweep() -> Result<()> {

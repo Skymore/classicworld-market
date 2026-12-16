@@ -374,7 +374,7 @@ pub fn run_files(
                 d[..2].copy_from_slice(&op.to_le_bytes());
                 if let Some(ix) = &mut index {
                     if op == 0x7e {
-                        prior = st.experience.map(|exp| (st.level, exp));
+                        prior = Some((st.level, st.experience, st.balance));
                     }
                     if matches!(op, 0x1a6 | 0x1a9) && d.len() >= 512 {
                         ix.snapshot(name, &d);
@@ -393,8 +393,17 @@ pub fn run_files(
             }
             if let Some(ix) = &mut index {
                 ix.observe(name, st, r.t);
-                if let Some((_, old)) = prior.filter(|(level, _)| *level == st.level) {
-                    ix.confirmed_gain(st, r.t, old);
+                if let Some((level, old, balance)) = prior {
+                    let gain = old
+                        .filter(|_| level == st.level)
+                        .and_then(|x| st.experience?.checked_sub(x))
+                        .unwrap_or_default();
+                    let money = balance
+                        .and_then(|x| st.balance?.checked_sub(x))
+                        .unwrap_or_default();
+                    if gain > 0 || money > 0 {
+                        ix.record_changes(name, st, r.t, gain, money);
+                    }
                 }
             }
         }

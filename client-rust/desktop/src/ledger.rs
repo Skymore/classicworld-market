@@ -565,6 +565,11 @@ impl Stats {
         if matches!(event, Event::Loss(_)) || matches!(event,Event::Action(_,m) if m.hp_lost>0) {
             return;
         }
+        // Match Tracker.gain: a town reward must not arm or resume a run.
+        // The active-run path above still accounts gains already in progress.
+        if matches!(event, Event::Gain(_)) && l.map.is_some_and(|id| self.towns.contains(&id)) {
+            return;
+        }
         // Legacy replay checked inactivity on five-second ticks. Record the
         // ambiguous boundary separately, without reviving an idle session.
         if let Event::Money(v) = event {
@@ -701,6 +706,25 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::{Event::*, Stats};
+    #[test]
+    fn town_rewards_never_arm_but_unknown_maps_still_do() {
+        let book: crate::prices::Book = serde_json::from_value(serde_json::json!({
+            "items": {}, "maps": {"5":{"is_town":true},"7":{"is_town":false}}
+        }))
+        .unwrap();
+        let mut s = Stats {
+            towns: book.towns(),
+            ..Default::default()
+        };
+        for (map, t) in [(5, 1.), (6, 5.), (5, 10.)] {
+            s.account(Some(1), t, Map(map, false));
+            for n in 1..=3 {
+                s.account(Some(1), t + f64::from(n), Gain(map as u64));
+            }
+        }
+        s.control("end", 14.);
+        assert_eq!((s.runs.len(), s.exp, s.runs[0].map), (1, 18, Some(6)));
+    }
     #[test]
     fn same_map_new_session_requires_rearming() {
         let mut s = Stats::default();

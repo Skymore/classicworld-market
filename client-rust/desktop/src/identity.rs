@@ -98,6 +98,19 @@ pub fn register() -> Result<String> {
         dir.join("member.json").display()
     ))
 }
+// A one-time upgrade never overwrites a new anonymous identity. Re-encrypt
+// the previous collector token before making it available to the Rust client.
+pub(crate) fn inherit(home: &Path, old: &Path) -> Result<bool> {
+    let source = old.join("member.json");
+    if home.join("member.json").try_exists()? || !source.try_exists()? {
+        return Ok(false);
+    }
+    let mut config = sync::read(&source)?;
+    let token = load(&source)?;
+    config["token"] = token.clone().into();
+    create(home, || Ok(config))?;
+    Ok(load(&home.join("member.json"))? == token)
+}
 fn create(dir: &Path, register: impl FnOnce() -> Result<Value>) -> Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join("member.json");

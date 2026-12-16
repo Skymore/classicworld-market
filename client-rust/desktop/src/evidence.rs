@@ -1,5 +1,5 @@
-//! Typed site payloads. No raw frame, persistent player name, party, local
-//! paths, or freeform URL can be supplied by a queue file.
+//! Typed site payloads. Only paired departures carry a validated market name.
+//! No raw frames, party, local paths or freeform URLs are allowed.
 use crate::{
     business::{short, word, Stats},
     ledger::Segment,
@@ -8,6 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+pub const DEPARTURE: &str = "/api/v1/collector/player-departure";
 pub const GRIND: &str = "/api/v1/collector/grind-session";
 pub const ROSTER: &str = "/api/v1/collector/room-roster";
 fn id(v: impl Serialize) -> String {
@@ -43,16 +44,209 @@ pub struct Observer {
 fn valid_name(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(|x| x.is_ascii_alphanumeric() || *x == b'_')
 }
-fn player(d: &[u8]) -> Option<u32> {
+fn identity(d: &[u8]) -> Option<(u32, &str)> {
     let p = if d.get(6..10)? == [0; 4] { 10 } else { 6 };
     d.get(p + 17)?;
     let who = word(d, p);
-    if who == 0 || (word(d, p + 4) != 0 && (short(d, p + 6) != 0 || word(d, p + 8) == 0)) {
+    if who == 0
+        || (word(d, p + 4) != 0
+            && (short(d, 0) != 0x22d || short(d, p + 6) != 0 || word(d, p + 8) == 0))
+    {
         return None;
     }
     let n = short(d, p + 12) as usize;
-    (n <= 24 && valid_name(d.get(p + 14..p + 14 + n)?)).then_some(who)
+    let name = d.get(p + 14..p + 14 + n)?;
+    if n > 24 || !valid_name(name) {
+        return None;
+    }
+    Some((who, std::str::from_utf8(name).ok()?))
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Departure {
+    version: u8,
+    world: String,
+    parser: String,
+    event_id: String,
+    location: Place,
+    character_id: u32,
+    name: String,
+    seen_at: f64,
+    observed_at: f64,
+}
+
+struct Stall {
+    x: i16,
+    y: i16,
+    permit: u32,
+    title: String,
+    look: Option<serde_json::Value>,
+}
+struct Player {
+    name: String,
+    seen_at: f64,
+    stall: Option<Stall>,
+}
+#[derive(Default)]
+pub struct Market {
+    players: BTreeMap<u32, Player>,
+}
+
+// market_stall.py: use the last verified balloon, and the first standing
+// position before it. Pets following the owner can have their own position.
+fn balloon(d: &[u8], mut p: usize) -> Option<(usize, &str, u32)> {
+    let mut found = None;
+    while p + 14 <= d.len() {
+        if word(d, p) != 3 || word(d, p + 8) != 2 {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        p += 14;
+        let n = short(d, p - 2) as usize;
+        if !(1..=120).contains(&n) || p + n + 4 > d.len() {
+            continue;
+        }
+        let permit = word(d, p + n);
+        if (5140000..=5149999).contains(&permit) {
+            if let Ok(title) = std::str::from_utf8(&d[p..p + n]) {
+                found = Some((start, title, permit));
+            }
+        }
+    }
+    found
+}
+fn outfits(d: &[u8], p: &mut usize) -> Option<BTreeMap<u8, u32>> {
+    let mut items = BTreeMap::new();
+    loop {
+        let slot = *d.get(*p)?;
+        *p += 1;
+        if slot == 255 {
+            return Some(items);
+        }
+        if !(1..=60).contains(&slot) || items.len() >= 40 || *p + 4 > d.len() {
+            return None;
+        }
+        let item = word(d, *p);
+        if !(1000000..=1999999).contains(&item) {
+            return None;
+        }
+        items.insert(slot, item);
+        *p += 4;
+    }
+}
+fn look(d: &[u8]) -> Option<serde_json::Value> {
+    for i in 14..d.len().saturating_sub(20) {
+        if d[i] > 1 || d[i + 1] > 20 {
+            continue;
+        }
+        let (face, job, hair) = (word(d, i + 2), word(d, i + 6), word(d, i + 11));
+        if !(20000..=29999).contains(&face) || job > 3000 || !(30000..=69999).contains(&hair) {
+            continue;
+        }
+        let mut p = i + 15;
+        let Some(equips) = outfits(d, &mut p) else {
+            continue;
+        };
+        if outfits(d, &mut p).is_none() || p + 4 > d.len() {
+            continue;
+        }
+        let cash = word(d, p);
+        let cash_weapon = if (1700000..=1799999).contains(&cash) {
+            cash
+        } else {
+            0
+        };
+        return Some(
+            serde_json::json!({"gender":d[i],"skin":d[i+1],"face":face,"hair":hair,"equips":equips,"cash_weapon":cash_weapon}),
+        );
+    }
+    None
+}
+fn stall(d: &[u8]) -> Option<Stall> {
+    let (end, title, permit) = balloon(d, 0)?;
+    let pos = d[..end]
+        .windows(17)
+        .position(|w| w[..10] == [255, 255, 0, 0, 0, 0, 0, 0, 0, 0] && matches!(w[14], 4 | 5))?;
+    let x = short(d, pos + 10) as i16;
+    let y = short(d, pos + 12) as i16;
+    if !(-4000..=4000).contains(&x) || !(-4000..=4000).contains(&y) {
+        return None;
+    }
+    Some(Stall {
+        x,
+        y,
+        permit,
+        title: title.into(),
+        look: look(&d[..pos]),
+    })
+}
+impl Market {
+    pub fn stall(&self, who: u32, title: &str) -> Option<serde_json::Value> {
+        let s = self.players.get(&who)?.stall.as_ref()?;
+        if s.title != title {
+            return None;
+        }
+        let mut v = serde_json::json!({"x":s.x,"y":s.y,"permit":s.permit,"parser":market_core::protocol::STALL_PARSER});
+        if let Some(look) = &s.look {
+            v["look"] = look.clone();
+        }
+        Some(v)
+    }
+    pub fn observe(&mut self, d: &[u8], loc: Option<(u8, u32)>, t: f64) -> Option<Evidence> {
+        let (channel, map) = loc?;
+        if channel == 0 || !(80002000..=80002022).contains(&map) || d.len() < 2 {
+            return None;
+        }
+        match short(d, 0) {
+            0x22a | 0x22d => {
+                let (who, name) = identity(d)?;
+                if self.players.len() < 500 || self.players.contains_key(&who) {
+                    self.players.insert(
+                        who,
+                        Player {
+                            name: name.into(),
+                            seen_at: t,
+                            stall: stall(d),
+                        },
+                    );
+                }
+            }
+            0x23a | 0x23d if d.len() >= 24 => {
+                let p = self.players.get_mut(&word(d, 2))?;
+                if d[6..].iter().all(|&x| x == 0) {
+                    p.stall = None;
+                } else if let (Some(s), Some((6, title, permit))) = (&mut p.stall, balloon(d, 6)) {
+                    s.title = title.into();
+                    s.permit = permit;
+                }
+            }
+            0x22b | 0x22e if d.len() == 6 => {
+                let character_id = word(d, 2);
+                let p = self.players.remove(&character_id)?;
+                let room = (map - 80002000) as u8;
+                if room == 0 {
+                    return None;
+                }
+                let location = Place { channel, room };
+                return Some(Evidence::Departure(Departure {
+                    event_id: id((&location, character_id, p.seen_at, t)),
+                    version: 1,
+                    world: "ClassicWorld".into(),
+                    parser: "cw_player_departure_v1".into(),
+                    location,
+                    character_id,
+                    name: p.name,
+                    seen_at: p.seen_at,
+                    observed_at: t,
+                }));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 impl Observer {
     pub fn begin(&mut self, d: &[u8], ch: u8, map: u32, t: f64) {
         self.place = None;
@@ -93,7 +287,7 @@ impl Observer {
                 return None;
             }
             // Some channel entries repeat the observer. Keep the unique set.
-            self.ids.insert(player(d)?);
+            self.ids.insert(identity(d)?.0);
         } else {
             let (expected, n) =
                 [(0x209, 12), (0xae, 4), (0x82, 2), (0x20f, 7), (0x211, 6)][self.phase - 1];
@@ -166,11 +360,13 @@ pub struct Grind {
 #[serde(tag = "kind", content = "record", deny_unknown_fields)]
 pub enum Evidence {
     Room(Roster),
+    Departure(Departure),
     Run(Grind),
 }
 impl Evidence {
     pub fn filename(&self) -> String {
         match self {
+            Self::Departure(d) => format!("presence_{}", d.event_id),
             Self::Room(r) => format!("roster_{}", r.event_id),
             Self::Run(r) => format!("grind_{}", r.event_id),
         }
@@ -184,6 +380,21 @@ impl Evidence {
                 && start <= end
         };
         match self {
+            Self::Departure(d)
+                if d.version == 1
+                    && d.world == "ClassicWorld"
+                    && d.parser == "cw_player_departure_v1"
+                    && d.location.channel > 0
+                    && (1..=22).contains(&d.location.room)
+                    && d.character_id > 0
+                    && d.name.len() <= 24
+                    && valid_name(d.name.as_bytes())
+                    && valid(&d.event_id, d.observed_at, d.observed_at)
+                    && d.seen_at <= d.observed_at
+                    && d.seen_at >= d.observed_at - 7. * 86400. =>
+            {
+                Ok((DEPARTURE, serde_json::to_vec(d)?))
+            }
             Self::Room(r)
                 if r.version == 1
                     && r.complete
@@ -300,6 +511,111 @@ pub fn uploads(stats: &Stats, prices: &crate::prices::Book) -> Vec<Evidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn seller() -> Vec<u8> {
+        // Same synthetic record as test_market_stall.py. No captured data.
+        let mut d = vec![0x2d, 2, 0, 0, 0, 0, 7, 0, 0, 0];
+        d.extend([0; 8]);
+        d.extend(b"\x06\0Seller");
+        d.extend([0; 40]);
+        d.extend([1, 2]);
+        d.extend(21001u32.to_le_bytes());
+        d.extend(200u32.to_le_bytes());
+        d.push(0);
+        d.extend(31235u32.to_le_bytes());
+        for (slot, item) in [(1, 1007136u32), (11, 1372002)] {
+            d.push(slot);
+            d.extend(item.to_le_bytes());
+        }
+        d.extend([255, 1]);
+        d.extend(1002019u32.to_le_bytes());
+        d.push(255);
+        d.extend(1702028u32.to_le_bytes());
+        d.extend([0; 20]);
+        d.extend([255, 255]);
+        d.extend([0; 8]);
+        d.extend(52i16.to_le_bytes());
+        d.extend((-206i16).to_le_bytes());
+        d.extend([4, 10, 0, 1, 1, 0]);
+        d.extend([0; 16]);
+        d.extend([3, 0, 0, 0, 0xb2, 0x14, 0, 0, 2, 0, 0, 0, 2, 0, b'N', b'X']);
+        d.extend(5140002u32.to_le_bytes());
+        d.extend([0; 20]);
+        d
+    }
+    #[test]
+    fn validated_appearance_sign_and_paired_departure() {
+        let mut market = Market::default();
+        let loc = Some((2, 80002007));
+        let player = seller();
+        let leave = [0x2e, 2, 7, 0, 0, 0];
+        assert!(market.observe(&leave, loc, 0.).is_none());
+        market.observe(&player, loc, 1.);
+        assert!(market.stall(7, "different").is_none());
+        let v = market.stall(7, "NX").unwrap();
+        assert_eq!(v["x"], 52);
+        assert_eq!(v["y"], -206);
+        assert_eq!(v["look"]["equips"]["1"], 1007136);
+        assert_eq!(v["look"]["cash_weapon"], 1702028);
+        let mut change = vec![
+            0x3a, 2, 7, 0, 0, 0, 3, 0, 0, 0, 0xb2, 0x14, 0, 0, 2, 0, 0, 0, 2, 0, b'N', b'X',
+        ];
+        change.extend(5140003u32.to_le_bytes());
+        market.observe(&change, loc, 2.);
+        assert_eq!(market.stall(7, "NX").unwrap()["permit"], 5140003);
+        let mut close = vec![0x3d, 2, 7, 0, 0, 0];
+        close.extend([0; 18]);
+        market.observe(&close, loc, 3.);
+        market.observe(&change, loc, 4.);
+        assert!(market.stall(7, "NX").is_none());
+        assert!(market.observe(&leave[..5], loc, 5.).is_none());
+        let departure = market.observe(&leave, loc, 6.).unwrap();
+        let (endpoint, data) = departure.clean(7.).unwrap();
+        assert_eq!(endpoint, DEPARTURE);
+        let record: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(record["seen_at"], 1.);
+        assert_eq!(record["name"], "Seller");
+        assert_eq!(record["location"]["room"], 7);
+        assert!(market.observe(&leave, loc, 8.).is_none());
+    }
+    #[test]
+    fn paired_shop_and_departure_never_cross_gaps_or_map_entries() {
+        let mut s = crate::business::State::default();
+        let mut stats = Stats::default();
+        let mut open = vec![0x77, 5, 2, 0, 0, 0];
+        open.extend([0; 8]);
+        open.extend([19, 0, 0, 0, 2, 0, b'N', b'X', 1, 0, 0, 0]);
+        for _ in 0..2 {
+            open.extend([7, 0, 0, 0, 0, 0, 0, 0, 6, 0]);
+            open.extend(b"Seller");
+        }
+        open.extend([0, 0]);
+        let rows = [0x78, 5, 0, 0, 0, 0, 0, 0];
+        for mode in 0..3 {
+            s.location = Some((2, 80002007));
+            s.server(&mut stats, "test", 0., &seller());
+            s.server(&mut stats, "test", 1., &open);
+            match mode {
+                1 => s.server_gap(),
+                2 => {
+                    s.server(&mut stats, "test", 1.1, &[0xa6, 1]);
+                }
+                _ => {}
+            }
+            let payload = s.server(&mut stats, "test", 2., &rows);
+            if mode == 0 {
+                let payload = payload.unwrap();
+                let upload = market_core::protocol::validate(&payload, 3.)
+                    .unwrap()
+                    .clean_json();
+                assert_eq!(upload["stall"]["x"], 52);
+                assert_eq!(upload["owner"]["character_id"], 7);
+            } else {
+                assert!(payload.is_none());
+            }
+            s.server(&mut stats, "test", 3., &[0x2e, 2, 7, 0, 0, 0]);
+            assert_eq!(s.evidence.take().is_some(), mode == 0);
+        }
+    }
     #[test]
     fn exact_roster_suffix_only() {
         let mut b = Observer::default();

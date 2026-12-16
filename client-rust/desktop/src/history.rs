@@ -20,6 +20,8 @@ pub fn save(dir: &Path, stats: &Stats) -> Result<PathBuf> {
         std::process::id()
     ));
     persist(&file, stats)?;
+    // Only a final, successfully saved capture can enter account history.
+    crate::grind_cloud::finished(stats);
     Ok(file)
 }
 // Both capture paths keep at most one pending snapshot. If disk stalls,
@@ -221,6 +223,9 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
                     "旧分段核对    同级经验增加 {}    计入 {} 次    重叠未计 {} 次（仅供参考）\r\n",
                     v["xp"], v["events"], v["ambiguous"]
                 );
+            }
+            if let Some(v) = row.get("connection_check") {
+                let _=write!(text,"起点连接核对    同级经验 {}    金币增加 {}    估算击杀 {}    排除其他连接 {} 次（不可累加）\r\n",v["xp"],v["mesos"],v["estimated_kills"],v["other_events"]);
             }
             if let Some(parts) = row["rebuilt_parts"].as_array() {
                 for (i, p) in parts.iter().enumerate() {

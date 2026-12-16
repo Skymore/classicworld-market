@@ -17,6 +17,20 @@ pub struct Tour {
     retry: bool,
     pub returning: bool,
     pub complete: bool,
+    #[serde(default)]
+    pub round_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visits: Option<Visits>,
+}
+
+// Commit only a confirmed listing followed by a confirmed shop exit. Never
+// reuse screen coordinates after changing room, channel, cycle or viewport.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Visits {
+    key: (u32, u8, u8),
+    size: (i32, i32),
+    points: Vec<(i32, i32)>,
 }
 impl Default for Tour {
     fn default() -> Self {
@@ -32,10 +46,32 @@ impl Default for Tour {
             retry: false,
             returning: false,
             complete: false,
+            round_id: None,
+            visits: None,
         }
     }
 }
 impl Tour {
+    fn key(&self) -> (u32, u8, u8) {
+        (self.cycle, self.room, self.channel)
+    }
+    pub fn visited(&self, size: (i32, i32)) -> &[(i32, i32)] {
+        self.visits
+            .as_ref()
+            .filter(|v| v.key == self.key() && v.size == size && !self.returning && !self.complete)
+            .map_or(&[], |v| v.points.as_slice())
+    }
+    pub fn checkpoint(&mut self, size: (i32, i32), points: &[(i32, i32)]) -> Result<()> {
+        if points.len() > 1024 {
+            return Err("当前频道的摊位数量超出限制".into());
+        }
+        self.visits = (!points.is_empty()).then(|| Visits {
+            key: self.key(),
+            size,
+            points: points.to_vec(),
+        });
+        Ok(())
+    }
     fn path() -> Result<std::path::PathBuf> {
         Ok(crate::home()?.join("tour.json"))
     }
@@ -49,6 +85,15 @@ impl Tour {
             && self.cycle < u32::MAX
             && self.later.len() <= 40
             && self.later.iter().all(|c| (1..=40).contains(c))
+            && self.visits.as_ref().is_none_or(|v| {
+                v.key == self.key()
+                    && v.points.len() <= 1024
+                    && (1024..=8192).contains(&v.size.0)
+                    && (600..=4320).contains(&v.size.1)
+                    && v.points
+                        .iter()
+                        .all(|&(x, y)| (0..1920).contains(&x) && (0..1080).contains(&y))
+            })
             && (!self.returning || self.channel <= 6)
     }
     pub fn load() -> Result<Option<Self>> {
@@ -82,6 +127,7 @@ impl Tour {
         result
     }
     pub fn advance(&mut self, empty: bool, unavailable: bool) -> Result<()> {
+        self.visits = None;
         if self.returning {
             if !unavailable || self.channel >= 6 {
                 return Err("无法确认返程频道".into());
@@ -144,6 +190,27 @@ impl Tour {
             ..Default::default()
         };
     }
+}
+#[test]
+fn visits_are_scoped_and_old_checkpoints_still_load() -> Result<()> {
+    let mut old = serde_json::to_value(Tour::default())?;
+    old.as_object_mut().unwrap().remove("round_id");
+    let mut t: Tour = serde_json::from_value(old)?;
+    assert!(t.valid() && t.round_id.is_none());
+    let size = (1920, 1080);
+    let points = [(300, 220), (400, 320)];
+    t.checkpoint(size, &points)?;
+    let mut restored: Tour = serde_json::from_value(serde_json::to_value(t)?)?;
+    assert!(restored.valid());
+    assert_eq!(restored.visited(size), points);
+    assert!(restored.visited((1366, 768)).is_empty());
+    restored.room = 2;
+    assert!(restored.visited(size).is_empty());
+    restored.room = 1;
+    restored.advance(false, false)?;
+    assert!(restored.visited(size).is_empty());
+    assert!(restored.valid());
+    Ok(())
 }
 #[test]
 fn complete_and_empty_cycles() {

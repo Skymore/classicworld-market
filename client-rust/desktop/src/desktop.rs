@@ -34,8 +34,11 @@ static COUNTS: Mutex<Scans> = Mutex::new(Scans {
     items: 0,
     last: None,
 });
+pub fn grind_live() -> Option<std::sync::Arc<Value>> {
+    LIVE.lock().unwrap().clone()
+}
 pub fn refresh_pending() {
-    let Ok(dir) = crate::home().map(|h| h.join("pending")) else {
+    let Ok(dir) = crate::sync::outbox() else {
         return;
     };
     let n = dir
@@ -196,7 +199,12 @@ pub fn history() -> Result<Value> {
     Ok(Value::Array(runs))
 }
 pub fn selected_window() -> Option<usize> {
-    SHELL.with_borrow(|s| s.windows.first()?.get("id")?.as_u64().map(|h| h as usize))
+    SHELL.with_borrow(|s| {
+        if s.windows.len() != 1 {
+            return None;
+        }
+        s.windows.first()?.get("id")?.as_u64().map(|h| h as usize)
+    })
 }
 pub fn scan_status(text: &str) {
     SHELL.with_borrow_mut(|s| s.scan_status = text.lines().next().unwrap_or_default().into());
@@ -284,7 +292,7 @@ fn state(h: HWND) -> Value {
             "run_started_at":s.started.filter(|_|recording),
             "capture":if connected{"capturing"}else if recording{"waiting"}else if !s.windows.is_empty(){"window_found"}else{"no_game"},
             "scan_status":s.scan_status,
-            "upload":if running==Some(5){"uploading"}else{"ready"},
+            "upload":if running==Some(5)||crate::sync::sending(){"uploading"}else{"ready"},
             "updates":updates,"update_version":version,"can_stop":matches!(running,Some(1|3|18)),
             "windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),
             "theme":cfg.theme,"language":cfg.language,
@@ -496,7 +504,8 @@ unsafe fn save(h: HWND, v: Value) -> Result<Value> {
     }
     Ok(next)
 }
-unsafe fn games() {
+pub unsafe fn games() {
+    SHELL.with_borrow_mut(|s| s.windows.clear());
     let Ok(pids) = crate::live::game_pids() else {
         return;
     };
@@ -712,7 +721,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
                 save(h, json!({"overlay":{"scale":v}}))?;
                 Ok(v.clone())
             }
-            "regions" => Ok(json!(true)),
+            "regions" => crate::overlay_input::regions(v),
             "update" => {
                 ui::action(h, 6);
                 Ok(json!(true))
@@ -777,7 +786,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             Some("screen") => ui::action(h, 3),
             Some("proxy") => ui::action(h, 18),
             Some("prices") => ui::action(h, 16),
-            Some("market") => ui::action(h, 5),
+            Some("market") => crate::sync::retry_pending()?,
             Some("statistics") => ui::action(h, 8),
             _ => return Err("未知操作".into()),
         },

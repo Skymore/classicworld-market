@@ -268,9 +268,15 @@ impl Trade {
             return Err("租约已结束".into());
         }
         let price = row["price"].as_u64().filter(|p| *p > 0).ok_or("缺少价格")?;
-        let qty = qty.min(self.remaining.load(Ordering::Acquire) / price);
+        let stock = row["stock"].as_u64().ok_or("缺少库存")?;
+        let qty = qty
+            .min(stock)
+            .min(self.remaining.load(Ordering::Acquire) / price);
         if qty == 0 {
             return Ok(None);
+        }
+        if self::key(packet, row) != key {
+            return Err("商品价格或标识已变化".into());
         }
         let body = json!({"run":self.run,"lease":self.lease,"plan_version":self.version,"listing":key,"item_id":row["item_id"],"price":row["price"],"bundle":row["bundle"],"stock":row["stock"],"quantity":qty,
      "location":{"room":packet["location"]["room"],"channel":packet["location"]["channel"],"shop_id":packet["shop_id"],"owner":packet["owner"]["name"],"category":row["category"],"slot":row["slot"]}});
@@ -483,6 +489,14 @@ pub fn amount(plan: &Value, row: &Value, funds: u64, units: u64) -> Option<u64> 
 // Only minimum-stock filters see the combined quantity. A reservation and
 // the readback must stay within the selected slot's own stock.
 pub fn in_shop(plan: &Value, items: &[Value], row: &Value, funds: u64, units: u64) -> Option<u64> {
+    let slot = row["slot"].as_u64()?;
+    let category = row["category"].as_u64()?;
+    let mut matches = items
+        .iter()
+        .filter(|r| r["category"] == category && r["slot"] == slot);
+    if matches.next()? != row || matches.next().is_some() {
+        return None;
+    }
     let stock = items
         .iter()
         .filter(|r| {
@@ -590,6 +604,8 @@ mod tests {
         let mut a = row();
         a["stock"] = 1.into();
         let mut b = a.clone();
+        assert!(in_shop(&plan(), &[a.clone(), b.clone()], &a, 1000, 0).is_none());
+        assert!(in_shop(&plan(), &[row()], &a, 1000, 0).is_none());
         b["slot"] = 7.into();
         assert_eq!(amount(&plan(), &a, 1000, 0), None);
         assert_eq!(
@@ -677,6 +693,11 @@ mod tests {
         assert!(t.reserve(&packet(), &row(), "test", 2)?.is_none());
         t.beat()?;
         let k = key(&packet(), &row());
+        let mut changed = row();
+        changed["price"] = 99.into();
+        assert!(t.reserve(&packet(), &changed, &k, 3).is_err());
+        changed["stock"] = 0.into();
+        assert!(t.reserve(&packet(), &changed, &k, 3)?.is_none());
         let o = t.reserve(&packet(), &row(), &k, 3)?.unwrap();
         assert_eq!((o.qty, o.total, o.units), (2, 200, 4));
         let home =

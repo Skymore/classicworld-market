@@ -89,6 +89,9 @@ impl Targets {
         self.sources[usize::from(live)] = hints;
     }
     fn next(&mut self, now: f64) -> Option<Place> {
+        self.take_hint(now, false)
+    }
+    fn take_hint(&mut self, now: f64, live_only: bool) -> Option<Place> {
         while let Some(&k) = self.order.front() {
             if self.done[&k] >= now - AGE {
                 break;
@@ -98,7 +101,12 @@ impl Targets {
         }
         let eligible =
             |h: &&Hint| h.observed <= now && now <= h.expires && !self.done.contains_key(&h.key);
-        let place = self.sources.iter().rev().flatten().find(eligible)?.place;
+        let place = self.sources[usize::from(live_only)..]
+            .iter()
+            .rev()
+            .flatten()
+            .find(eligible)?
+            .place;
         for h in self.sources.iter().flatten().filter(|h| h.place == place) {
             if self.done.contains_key(&h.key) {
                 continue;
@@ -112,7 +120,7 @@ impl Targets {
         Some(place)
     }
 }
-/// Handoffs are permitted only before navigation or after a whole channel.
+/// A live handoff is also allowed at a verified, closed-shop checkpoint.
 /// A temporary destination never replaces the regular on-disk checkpoint.
 pub struct Navigation {
     pub current: Tour,
@@ -146,15 +154,46 @@ impl Navigation {
             }
             return;
         }
-        if let Some((ch, room)) = hint {
-            if (ch, room) == (self.current.channel, self.current.room) {
-                return;
-            }
-            let mut temp = Tour::default();
-            temp.channel = ch;
-            temp.room = room;
-            self.resume = Some(std::mem::replace(&mut self.current, temp))
+        if let Some(p) = hint {
+            self.divert(p);
         }
+    }
+    fn divert(&mut self, (ch, room): Place) -> bool {
+        if self.recent_only
+            || self.resume.is_some()
+            || self.current.complete
+            || self.current.returning
+            || (ch, room) == (self.current.channel, self.current.room)
+        {
+            return false;
+        }
+        let mut temp = Tour::default();
+        temp.channel = ch;
+        temp.room = room;
+        self.resume = Some(std::mem::replace(&mut self.current, temp));
+        true
+    }
+    pub fn checkpoint(
+        &mut self,
+        trade: &buyer::Trade,
+        size: (i32, i32),
+        visited: &[(i32, i32)],
+    ) -> Result<bool> {
+        if self.recent_only
+            || self.resume.is_some()
+            || self.current.complete
+            || self.current.returning
+            || trade.plan["scan"]["mode"] != "priority"
+            || !trade.valid()
+        {
+            return Ok(false);
+        }
+        let hint = trade.targets.lock().unwrap().take_hint(crate::now(), true);
+        let Some(p) = hint else {
+            return Ok(false);
+        };
+        self.current.checkpoint(size, visited)?;
+        Ok(self.divert(p))
     }
     pub fn save(&self) -> Result<()> {
         if !self.recent_only && self.resume.is_none() {
@@ -183,6 +222,19 @@ impl Navigation {
         }
         Ok(())
     }
+}
+#[test]
+fn live_handoff_is_non_nested_and_restores_regular_visits() -> Result<()> {
+    let mut n = Navigation::new(Tour::default(), None);
+    let size = (1920, 1080);
+    n.current.checkpoint(size, &[(300, 445)])?;
+    assert!(n.divert((7, 8)));
+    assert!(!n.divert((1, 3)));
+    assert!(n.current.visited(size).is_empty());
+    n.advance(false, false, None)?;
+    assert_eq!((n.current.channel, n.current.room), (1, 1));
+    assert_eq!(n.current.visited(size), &[(300, 445)]);
+    Ok(())
 }
 #[test]
 fn recent_targets_never_expand_to_neighbours_or_full_tour() -> Result<()> {
@@ -220,7 +272,8 @@ fn hints_are_fresh_scoped_and_deduplicated() {
         10.,
     );
     t.refresh(true, &json!({"listings":[row(8,10)]}), &plan, 11.);
-    assert_eq!(t.next(12.), Some((2, 8)));
+    assert_eq!(t.take_hint(12., true), Some((2, 8)));
+    assert_eq!(t.take_hint(12., true), None);
     assert_eq!(t.next(12.), Some((2, 4)));
     t.refresh(true, &json!({"listings":[row(8,10)]}), &plan, 13.);
     assert_eq!(t.next(14.), None);
