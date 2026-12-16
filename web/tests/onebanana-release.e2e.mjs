@@ -31,6 +31,11 @@ try {
         updates:'',theme:'light',language:'zh',upload:'ready',windows:[],activities:[] };
       let receive;
       window.sent = [];
+      window.scanStatus = () => {
+        Object.assign(state, {phase:'scanning',mode:'scan',capture:'waiting',can_stop:false,
+          windows:[{id:7,title:'MapleStory',pid:77}],selected:7,scan_status:'请切换到游戏 · 3 秒后开始'});
+        window.pushState('queued');
+      };
       window.pushState = updates => {
         state.updates=updates;
         state.update_version='v0.8.45';
@@ -65,6 +70,10 @@ try {
       await footer.getByText('任务结束后更新 · 取消').waitFor();
       assert(!(await sent()).includes('stop'));
       assert.deepEqual((await sent()).filter(x=>x.includes('update')),['check_updates','update','update']);
+      await page.evaluate(()=>window.scanStatus());
+      await page.getByText('扫描采集',{exact:true}).first().click();
+      await page.locator('.scan-note').filter({hasText:'3 秒后开始'}).waitFor();
+      assert.equal(await page.getByText(/秒后开始/).count(),1);
       assert.deepEqual(errors,[]);
     }
     console.log(internal ? 'PASS internal menu and diagnostics' : 'PASS public footer, F1, hidden tools, update while capturing');

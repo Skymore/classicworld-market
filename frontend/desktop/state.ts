@@ -8,6 +8,7 @@ export interface State {
   version: string; phase: string; mode: string; message: string; room: number | null;
   channel: number | null; visited: number; uploaded: number; started_at: number | null; stopped_at: number | null;
   run_shops: number; run_items: number; run_started_at: number | null;
+  scan_status?: string;
   capture: string; upload: string; last_shop_at: number | null; updates: string;
   selected: number | null; windows: { id: number; title: string; pid: number }[];
   theme: Theme; activities: Activity[]; maximized?: boolean;
@@ -40,6 +41,7 @@ const PHASE_TEXT: Record<string, [string, string]> = {
 const HEALTH_TEXT: Record<string, [string, string]> = {
   connecting: ['正在连接', 'Connecting'], connected: ['游戏已连接', 'Game connected'], capturing: ['正在采集', 'Collecting'],
   waiting: ['等待游戏连接', 'Waiting for the game'], handshake: ['请切一次频道', 'Change channel once'],
+  window_found: ['已找到游戏', 'Game found'],
   no_game: ['等待打开游戏', 'Waiting for the game to open'], no_inbound: ['等待游戏数据', 'Waiting for game data'],
   offline: ['尚未连接', 'Not connected'], parse_error: ['连接需要刷新', 'Connection needs a refresh'],
 };

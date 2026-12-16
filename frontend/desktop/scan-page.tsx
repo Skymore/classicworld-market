@@ -56,7 +56,7 @@ export default function ScanPage({ state, connected, busy, error, now, selected,
       <span className={`connection ${live ? 'live' : ''}`}><i />{healthLabel(state)}</span>
       {state.capture_warning && <span className="capture-warning" data-capture-warning title={state.capture_warning}>{state.capture_warning}</span>}</div>
       {active ? <div className="scan-body scan-running" data-scan-running>
-        <span className="scan-window"><Monitor size={17} />{windowTitle}</span><span className="scan-note">{runningNote}</span>
+        <span className="scan-window"><Monitor size={17} />{windowTitle}</span><span className="scan-note" role="status">{state.scan_status || runningNote}</span>
         <button className="ui-btn primary" disabled={busy || !['scanning', 'paused'].includes(state.phase)} onClick={() => action(paused ? 'resume' : 'pause')}>
           {paused ? <Play size={15} /> : <Pause size={15} />}{paused ? tr('继续', 'Resume') : tr('暂停', 'Pause')}</button>
         <button className="ui-btn" disabled={busy || state.phase === 'stopping'} onClick={() => action('stop')}><Square size={13} />{tr('停止', 'Stop')}</button>

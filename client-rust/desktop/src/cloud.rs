@@ -765,7 +765,7 @@ pub unsafe fn dispatch(h: HWND, id: u64, req: &Value) -> bool {
                 return true;
             }
             op = "confirmed_start";
-            format!("将按当前关注规则启动 {n} 台设备自动购买，共享预算 {budget} 金币，时长 {mins} 分钟。\n本机会自动移动、切换频道和购买。仅离线验证，需 1920 × 1080 原生界面与新连接。请在启动后 5 秒内切至游戏。F9 终止本机，扫货页可停止整轮。确认允许消耗游戏金币？")
+            format!("将按当前关注规则启动 {n} 台设备自动购买，共享预算 {budget} 金币，时长 {mins} 分钟。\n本机会自动移动、切换频道和购买。需 1920 × 1080 原生界面与新连接。请在启动后 5 秒内切至游戏。F9 终止本机，扫货页可停止整轮。确认允许消耗游戏金币？")
         } else {
             format!(
                 "允许 {n} 台所选设备按关注规则自动购买？共享预算 {budget} 金币，时长 {mins} 分钟。"
@@ -825,7 +825,7 @@ pub unsafe fn drain(h: HWND) {
             let available = || {
                 buyer::available() && crate::ui::job().is_none() && !crate::diagnostics::active()
             };
-            let text=format!("同一账号的{source}邀请本机加入扫货，共 {} 种商品，共享预算 {} 金币。\n本机会自动移动、切换频道并按关注条件购买。仅离线验证，需 1920 × 1080 原生界面与新连接。请在同意后 5 秒内切到游戏，F9 终止本机。\n仅本轮有效，允许消耗游戏金币吗？",msg["count"],msg["budget"]);
+            let text=format!("同一账号的{source}邀请本机加入扫货，共 {} 种商品，共享预算 {} 金币。\n本机会自动移动、切换频道并按关注条件购买。需 1920 × 1080 原生界面与新连接。请在同意后 5 秒内切到游戏，F9 终止本机。\n仅本轮有效，允许消耗游戏金币吗？",msg["count"],msg["budget"]);
             let accept = available()
                 && MessageBoxW(
                     h,

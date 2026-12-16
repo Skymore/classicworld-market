@@ -51,6 +51,9 @@ impl Patch {
             .chunks_exact(channels)
             .map(|b| [b[0], b[1], b[2]])
             .collect();
+        Ok(Self::from_pixels(w, h, rgb))
+    }
+    fn from_pixels(w: usize, h: usize, rgb: Vec<[u8; 3]>) -> Self {
         let brightness = |i: usize| rgb[i].iter().map(|x| *x as i32).sum::<i32>();
         let anchors = [
             (0..w * h).min_by_key(|i| brightness(*i)).unwrap(),
@@ -58,7 +61,118 @@ impl Patch {
             w * h / 2 + w / 2,
             w * h / 3,
         ];
-        Ok(Self { w, h, rgb, anchors })
+        Self { w, h, rgb, anchors }
+    }
+    // Scale the small reference patches once. Keep OCR and all actions in
+    // actual client pixels, so a resized screenshot cannot shift a click.
+    fn native(&self) -> Self {
+        let w = (self.w * 1366 + 960) / 1920;
+        let h = (self.h * 768 + 540) / 1080;
+        let mut rgb = Vec::with_capacity(w * h);
+        for j in 0..h {
+            let y = (j as f64 + 0.5) * self.h as f64 / h as f64 - 0.5;
+            for i in 0..w {
+                let x = (i as f64 + 0.5) * self.w as f64 / w as f64 - 0.5;
+                let pos = y as usize * self.w + x as usize;
+                let row = |p: usize, k: usize| {
+                    f64::from(self.rgb[p][k]) * (1. - x.fract())
+                        + f64::from(self.rgb[p + 1][k]) * x.fract()
+                };
+                rgb.push(std::array::from_fn(|k| {
+                    (row(pos, k) * (1. - y.fract()) + row(pos + self.w, k) * y.fract()).round()
+                        as u8
+                }));
+            }
+        }
+        Self::from_pixels(w, h, rgb)
+    }
+    // Native sprites have sharper edges than the scaled reference. Compare
+    // contrast, as in the original scanner, instead of requiring equal pixels.
+    fn native_coins(&self, f: &Rgba) -> Vec<Point> {
+        let mut hits = Vec::new();
+        if f.width < self.w || f.height < self.h {
+            return hits;
+        }
+        let anchor = (0..self.rgb.len())
+            .filter(|i| {
+                let (x, y) = (i % self.w, i / self.w);
+                x > 0 && x + 1 < self.w && y > 0 && y + 1 < self.h
+            })
+            .max_by_key(|i| {
+                [i - self.w, *i, i + self.w]
+                    .into_iter()
+                    .flat_map(|p| p - 1..=p + 1)
+                    .map(|p| {
+                        let [r, g, b] = self.rgb[p];
+                        i32::from(r) + i32::from(g) - i32::from(b)
+                    })
+                    .sum::<i32>()
+            })
+            .unwrap();
+        let ax = anchor % self.w;
+        let ay = anchor / self.w;
+        let mut sum = [0i64; 3];
+        let mut sum_sq = 0i64;
+        for pixel in &self.rgb {
+            for (k, &c) in pixel.iter().enumerate() {
+                sum[k] += i64::from(c);
+                sum_sq += i64::from(c) * i64::from(c);
+            }
+        }
+        let n = self.rgb.len() as i64;
+        let energy = n * sum_sq - sum.iter().map(|v| v * v).sum::<i64>();
+        for y in 0..=f.height - self.h {
+            'candidate: for x in 0..=f.width - self.w {
+                let (r, g, b) = f.rgb(x + ax, y + ay);
+                if r < 200 || g < 145 || b > 90 {
+                    continue;
+                }
+                // Bound the expensive correlation pass even for large flat
+                // yellow regions. A coin must have both a highlight and ink.
+                for &i in &self.anchors[..2] {
+                    let (xx, yy) = (x + i % self.w, y + i / self.w);
+                    let dark = i == self.anchors[0];
+                    if !(yy.saturating_sub(1)..=(yy + 1).min(f.height - 1)).any(|py| {
+                        (xx.saturating_sub(1)..=(xx + 1).min(f.width - 1)).any(|px| {
+                            let (r, g, b) = f.rgb(px, py);
+                            let brightness = u16::from(r) + u16::from(g) + u16::from(b);
+                            if dark {
+                                brightness < 350
+                            } else {
+                                brightness > 480
+                            }
+                        })
+                    }) {
+                        continue 'candidate;
+                    }
+                }
+                let mut sample = [0i64; 3];
+                let (mut sq, mut dot) = (0i64, 0i64);
+                for (j, row) in self.rgb.chunks_exact(self.w).enumerate() {
+                    let pos = ((y + j) * f.width + x) * 4;
+                    for (q, p) in row
+                        .iter()
+                        .zip(f.data[pos..pos + 4 * self.w].as_chunks::<4>().0)
+                    {
+                        for k in 0..3 {
+                            let a = i64::from(p[k]);
+                            sample[k] += a;
+                            sq += a * a;
+                            dot += a * i64::from(q[k]);
+                        }
+                    }
+                }
+                let strength = n * sq - sample.iter().map(|v| v * v).sum::<i64>();
+                let corr = n * dot - (0..3).map(|k| sample[k] * sum[k]).sum::<i64>();
+                if strength > 0 && corr as f64 >= 0.88 * (strength as f64 * energy as f64).sqrt() {
+                    hits.push(((x + self.w / 2) as i32, (y + self.h / 2) as i32));
+                    if hits.len() >= 80 {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
     }
     fn locate(&self, f: &Rgba) -> Vec<Point> {
         let mut out = vec![];
@@ -97,6 +211,7 @@ impl Patch {
     }
 }
 struct Vision {
+    native: bool,
     coins: Vec<Patch>,
     leave: Patch,
 }
@@ -104,7 +219,7 @@ fn close(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() < 25 && (a.1 - b.1).abs() < 26
 }
 impl Vision {
-    fn new() -> Result<Self> {
+    fn new(native: bool) -> Result<Self> {
         let images: [&[u8]; 7] = [
             asset!("coin_dialogue_1920"),
             asset!("coin_house_pink_1920"),
@@ -115,41 +230,76 @@ impl Vision {
             asset!("coin_house_beige_visible_1920"),
         ];
         Ok(Self {
-            coins: images.into_iter().map(Patch::new).collect::<Result<_>>()?,
-            leave: Patch::new(asset!("leave_store_1920"))?,
+            native,
+            coins: images
+                .into_iter()
+                .map(|bytes| {
+                    let p = Patch::new(bytes)?;
+                    Ok(if native { p.native() } else { p })
+                })
+                .collect::<Result<_>>()?,
+            leave: if native {
+                Patch::new(asset!("leave_store_native"))?
+            } else {
+                Patch::new(asset!("leave_store_1920"))?
+            },
         })
     }
     fn detect(&self, f: &Rgba) -> (Vec<Point>, bool) {
+        let dx = |n: i32| {
+            if self.native {
+                (n * 1366 + 960) / 1920
+            } else {
+                n
+            }
+        };
+        let dy = |n: i32| {
+            if self.native {
+                (n * 768 + 540) / 1080
+            } else {
+                n
+            }
+        };
         let mut signs = false;
         let mut targets = vec![];
         for (i, pat) in self.coins.iter().enumerate() {
-            for (ax, ay) in pat.locate(f) {
+            let hits = if self.native {
+                pat.native_coins(f)
+            } else {
+                pat.locate(f)
+            };
+            for (ax, ay) in hits {
                 let x = ax - pat.w as i32 / 2;
                 let y = ay - pat.h as i32 / 2;
-                if x + 160 >= f.width as i32 || y < 60 || ay > f.height as i32 - 95 {
+                if x + dx(160) >= f.width as i32 || y < dy(60) || ay > f.height as i32 - dy(95) {
                     continue;
                 }
                 signs = true;
                 let mut red = 0;
-                for dy in 2..pat.h - 1 {
-                    for dx in 105..160 {
+                let mut mask = [0u64; 32];
+                let left = dx(105);
+                for (dy, row) in mask.iter_mut().enumerate().take(pat.h - 1).skip(2) {
+                    for dx in left..dx(160) {
                         let (r, g, b) = f.rgb((x + dx) as usize, y as usize + dy);
                         if r > 175
                             && g < 220
                             && r.saturating_sub(g) > 35
                             && r.saturating_sub(b) > 15
                         {
+                            if self.native {
+                                *row |= 1 << (dx - left);
+                            }
                             red += 1
                         }
                     }
                 }
-                if red >= 15 {
+                if (self.native && preparing(mask)) || (!self.native && red >= 15) {
                     continue;
                 }
                 let p = if i == 0 {
-                    (x + 75, y - 26)
+                    (x + dx(75), y - dy(26))
                 } else {
-                    (ax + 65, ay - 28)
+                    (ax + dx(65), ay - dy(28))
                 };
                 if !targets.iter().any(|t| close(*t, p)) {
                     targets.push(p)
@@ -164,16 +314,53 @@ impl Vision {
         self.detect(f).0
     }
 }
+// The pink and gold sign borders also contain red pixels. Only reject a
+// compact status marker, not an entire border or a neighbouring roof.
+fn preparing(mut mask: [u64; 32]) -> bool {
+    for y in 0..mask.len() {
+        while mask[y] != 0 {
+            let x = mask[y].trailing_zeros() as usize;
+            let mut stack = vec![(x, y)];
+            mask[y] &= !(1 << x);
+            let (mut l, mut r, mut b, mut count) = (x, x, y, 0);
+            while let Some((px, py)) = stack.pop() {
+                l = l.min(px);
+                r = r.max(px);
+                b = b.max(py);
+                count += 1;
+                let neighbours = if px == 0 { 3 } else { 7u64 << (px - 1) };
+                for ny in py.saturating_sub(1)..=(py + 1).min(mask.len() - 1) {
+                    while mask[ny] & neighbours != 0 {
+                        let nx = (mask[ny] & neighbours).trailing_zeros() as usize;
+                        mask[ny] &= !(1 << nx);
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+            let (w, h) = (r + 1 - l, b + 1 - y);
+            if (7..=15).contains(&w)
+                && (7..=15).contains(&h)
+                && w * 10 >= 7 * h
+                && w * 10 <= 14 * h
+                && count * 100 >= 15 * w * h
+                && count * 100 <= 80 * w * h
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 fn menu(f: &Rgba) -> bool {
     // Same 8-connected colour test and crop as market_channel_vision.py
-    // for the only supported client area (1920 x 1080).
+    // Sample only the menu crop in reference coordinates at either size.
     const X: usize = 1266;
     const Y: usize = 776;
     const W: usize = 1634 - X;
     const H: usize = 871 - Y;
     let mut mask = vec![false; W * H];
     for (i, v) in mask.iter_mut().enumerate() {
-        let (r, g, b) = f.rgb(X + i % W, Y + i / W);
+        let (r, g, b) = f.rgb((X + i % W) * f.width / 1920, (Y + i / W) * f.height / 1080);
         *v = r < 100 && g > 115 && b > 155 && b - r > 75;
     }
     let mut found = false;
@@ -499,6 +686,20 @@ impl Change {
 struct Window {
     hwnd: HWND,
     origin: POINT,
+    size: (i32, i32),
+}
+const NATIVE: (i32, i32) = (1366, 768);
+const FULL: (i32, i32) = (1920, 1080);
+fn check_size((w, h): (i32, i32), buying: bool) -> Result<()> {
+    if (w, h) == FULL || (!buying && (w, h) == NATIVE) {
+        return Ok(());
+    }
+    let supported = if buying {
+        "1920 × 1080"
+    } else {
+        "1366 × 768 或 1920 × 1080"
+    };
+    Err(format!("游戏窗口为 {w} × {h}，请调整为 {supported}").into())
 }
 impl Window {
     fn current() -> Result<Self> {
@@ -509,21 +710,29 @@ impl Window {
                 return Err("窗口不可用".into());
             }
         }
-        Ok(Self { hwnd, origin })
+        let mut rect = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return Err("无法读取游戏窗口尺寸".into());
+        }
+        Ok(Self {
+            hwnd,
+            origin,
+            size: (rect.right, rect.bottom),
+        })
     }
     fn check(&self) -> Result<()> {
+        if unsafe { GetAsyncKeyState(VK_F12.into()) } < 0 {
+            return Err("已按 F12 停止扫描".into());
+        }
         let w = Self::current()?;
-        let mut rect = unsafe { std::mem::zeroed() };
-        if w.hwnd != self.hwnd
-            || w.origin.x != self.origin.x
-            || w.origin.y != self.origin.y
-            || unsafe {
-                GetClientRect(w.hwnd, &mut rect) == 0 || GetAsyncKeyState(VK_F12.into()) < 0
-            }
-            || rect.right != 1920
-            || rect.bottom != 1080
-        {
-            return Err("已停止。窗口变化或按下 F12".into());
+        if w.hwnd != self.hwnd {
+            return Err("游戏窗口已切换，扫描停止".into());
+        }
+        if w.size != self.size {
+            return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
+        }
+        if (w.origin.x, w.origin.y) != (self.origin.x, self.origin.y) {
+            return Err("游戏窗口已移动，请重新开始扫描".into());
         }
         Ok(())
     }
@@ -596,7 +805,7 @@ impl Window {
                 post(WM_KEYUP, v.into(), param | 0xc0000000)?;
             }
             Action::Open((x, y)) | Action::Leave((x, y)) | Action::Scroll((x, y)) => {
-                if !(1..1919).contains(&x) || !(1..1079).contains(&y) {
+                if !(1..self.size.0 - 1).contains(&x) || !(1..self.size.1 - 1).contains(&y) {
                     return Err("坐标越界".into());
                 }
                 let pt = POINT {
@@ -633,11 +842,12 @@ impl Window {
     }
 }
 pub fn run(cycle: bool, mut send: impl FnMut(String) -> bool) -> Result<String> {
-    scan(cycle, &mut send, None, None)
+    scan(cycle, &mut send, None, None, None)
 }
 pub fn tour(
     mut send: impl FnMut(String) -> bool,
     trade: Option<std::sync::Arc<crate::buyer::Trade>>,
+    selected: Option<usize>,
 ) -> Result<String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tracking = crate::route::Feed::default();
@@ -655,7 +865,13 @@ pub fn tour(
             tracking.lock().unwrap().fault = true;
             r
         });
-        let result = scan(false, &mut send, Some(&tracking), trade.as_deref());
+        let result = scan(
+            false,
+            &mut send,
+            Some(&tracking),
+            trade.as_deref(),
+            selected,
+        );
         finished.store(true, Ordering::Release);
         worker.join().map_err(|_| "采集线程异常")??;
         result
@@ -666,21 +882,28 @@ fn scan(
     send: &mut impl FnMut(String) -> bool,
     route: Option<&crate::route::Feed>,
     trade: Option<&crate::buyer::Trade>,
+    selected: Option<usize>,
 ) -> Result<String> {
     let mut buyer = trade.map(purchase::Purchaser::new).transpose()?;
-    let vision = Vision::new()?;
     let mut plan = Plan::new(cycle);
     let dir = crate::home()?.join("pending");
     let mut reader = Session::default();
     for n in (1..=5).rev() {
-        if !send(format!(
-            "请切换到游戏的自由市场房间，{n} 秒后开始。Ctrl+Alt+F11 停止"
-        )) {
+        if !send(format!("请切换到游戏 · {n} 秒后开始")) {
             return Ok("已取消".into());
         }
         sleep(Duration::from_secs(1))
     }
     let window = Window::current()?;
+    if selected.is_some_and(|id| id != window.hwnd as usize) {
+        return Err("前台不是选中的游戏窗口，请刷新后重试".into());
+    }
+    check_size(window.size, trade.is_some())?;
+    window.check()?;
+    let vision = Vision::new(window.size == NATIVE)?;
+    if !send("正在识别游戏画面".into()) {
+        return Ok("已取消".into());
+    }
     let regular = if route.is_some() && !trade.is_some_and(|t| t.recent_only) {
         crate::channels::Tour::load()?
     } else {
@@ -713,8 +936,8 @@ fn scan(
         }
         window.check()?;
         let (data, w, h) = pixels(window.hwnd)?;
-        if (w, h) != (1920, 1080) {
-            return Err("跑店需要 1920 × 1080 客户区".into());
+        if (w as i32, h as i32) != window.size {
+            return Err("游戏窗口尺寸已改变，请重新开始扫描".into());
         }
         let f = Rgba::new(&data, w, h)?;
         let now = crate::now();
@@ -771,7 +994,23 @@ fn scan(
             if fault {
                 return Err("采集已退出".into());
             }
-            if !send(format!("第 {} 轮    目标 {target} 房    CH.{}    已记录 {shops} 家\r\n{}    Ctrl+Alt+F11 停止",tour.current.cycle,tour.current.channel,if changing.is_some(){"正在核对换线"}else if keys.is_none(){"等待连接、键位与坐标"}else{"等待画面和报文确认"})){return Ok("已停止".into())}
+            let progress = if changing.is_some() {
+                "正在换线".to_string()
+            } else if place.is_none() {
+                "等待游戏连接，请在自由市场切换一次频道".to_string()
+            } else if keys.is_none()
+                || (pos.is_none() && place.is_some_and(|(_, room)| room != target))
+            {
+                "等待角色位置，请在市场入口走动一下".to_string()
+            } else {
+                format!(
+                    "第 {} 轮 · {} 线 · 目标 {target} 洞 · 已记录 {shops} 家",
+                    tour.current.cycle, tour.current.channel
+                )
+            };
+            if !send(progress) {
+                return Ok("已停止".into());
+            }
             if let Some(change) = &mut changing {
                 match change.step(&view, place, target, epoch, last)? {
                     ChangeStep::Key(key) => window.act(Action::Key(key))?,
@@ -976,11 +1215,13 @@ fn scan(
                 view.scroll = Some((((x + r) / 2.) as i32, ((y + b) / 2.) as i32))
             }
         }
-        if !send(format!(
-            "可见店铺    已记录 {count} 家    Ctrl+Alt+F11 停止\r\n频道 {}    房间 {}",
-            crate::business::show(step.status.channel),
-            crate::business::show(step.status.room)
-        )) {
+        if route.is_none()
+            && !send(format!(
+                "已记录 {count} 家 · {} 线 · {} 洞",
+                crate::business::show(step.status.channel),
+                crate::business::show(step.status.room)
+            ))
+        {
             return Ok("已停止跑店".into());
         }
         let phase = plan.phase;
@@ -1032,8 +1273,74 @@ mod tests {
         assert!(!menu(&img.view()));
     }
     #[test]
+    fn offline_scan_samples() -> Result<()> {
+        let Some(list) = std::env::var_os("ONEBANANA_SCAN_SAMPLES") else {
+            return Ok(());
+        };
+        let mut checked = 0;
+        let mut stalls = 0;
+        let mut leaves = 0;
+        for path in std::fs::read_to_string(list)?.lines() {
+            let (rgba, w, h) = crate::scanner::decode_png(std::path::Path::new(path))?;
+            let size = (w as i32, h as i32);
+            check_size(size, false)?;
+            let f = Rgba::new(&rgba, w, h)?;
+            let v = Vision::new(size == NATIVE)?;
+            let hits = v.stalls(&f);
+            let exit = v.leave.locate(&f);
+            for &(x, y) in hits.iter().chain(&exit) {
+                assert!((1..size.0 - 1).contains(&x) && (1..size.1 - 1).contains(&y));
+            }
+            let _ = menu(&f);
+            eprintln!("sample {checked} {hits:?}");
+            stalls += hits.len();
+            leaves += exit.len();
+            checked += 1;
+        }
+        eprintln!("checked={checked}, stalls={stalls}, leave={leaves}");
+        assert!(checked > 0);
+        Ok(())
+    }
+    #[test]
+    fn native_scan_geometry() -> Result<()> {
+        assert!(check_size(NATIVE, false).is_ok());
+        assert!(check_size(FULL, true).is_ok());
+        assert!(check_size(NATIVE, true).is_err());
+        assert!(check_size((1280, 720), false)
+            .unwrap_err()
+            .to_string()
+            .contains("1280 × 720"));
+        let v = Vision::new(true)?;
+        let mut f = market_core::reader::RgbaBuf::filled(1366, 768, [0; 3]);
+        let draw = |f: &mut market_core::reader::RgbaBuf, p: &Patch, x: usize, y: usize| {
+            for (i, c) in p.rgb.iter().enumerate() {
+                f.set(x + i % p.w, y + i / p.w, *c);
+            }
+        };
+        draw(&mut f, &v.coins[0], 220, 185);
+        draw(&mut f, &v.leave, 684, 326);
+        assert_eq!(v.stalls(&f.view()), [(273, 167)]);
+        assert_eq!(v.leave.locate(&f.view()), [(723, 334)]);
+        for y in 188..198 {
+            for x in 298..308 {
+                if !(300..306).contains(&x) || !(190..196).contains(&y) {
+                    f.set(x, y, [255, 0, 0])
+                }
+            }
+        }
+        assert!(v.stalls(&f.view()).is_empty());
+        assert!(!menu(&f.view()));
+        for y in 556..578 {
+            for x in 960..1030 {
+                f.set(x, y, [25, 165, 231])
+            }
+        }
+        assert!(menu(&f.view()));
+        Ok(())
+    }
+    #[test]
     fn template_and_red_guard() -> Result<()> {
-        let v = Vision::new()?;
+        let v = Vision::new(false)?;
         let p = &v.coins[0];
         let mut f = market_core::reader::RgbaBuf::filled(400, 300, [0, 0, 0]);
         for (i, c) in p.rgb.iter().enumerate() {

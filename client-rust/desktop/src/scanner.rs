@@ -27,7 +27,7 @@ pub fn self_test() -> Result<()> {
     }
     Ok(())
 }
-pub fn png(path: &Path) -> Result<String> {
+pub(super) fn decode_png(path: &Path) -> Result<(Vec<u8>, usize, usize)> {
     let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
@@ -47,7 +47,11 @@ pub fn png(path: &Path) -> Result<String> {
             .collect(),
         _ => return Err("需要 RGB 或 RGBA 图像".into()),
     };
-    let frame = Rgba::new(&rgba, info.width as usize, info.height as usize)?;
+    Ok((rgba, info.width as usize, info.height as usize))
+}
+pub fn png(path: &Path) -> Result<String> {
+    let (rgba, w, h) = decode_png(path)?;
+    let frame = Rgba::new(&rgba, w, h)?;
     render(
         &mut Session::new(Default::default()),
         &mut GrindSession::default(),

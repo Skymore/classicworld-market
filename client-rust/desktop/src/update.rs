@@ -598,7 +598,7 @@ mod tests {
     }
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
-        let mut info = json!({"schema":1,"channel":"stable","version":"v0.8.45","windows_x64":{}});
+        let mut info = json!({"schema":1,"channel":"stable","version":"v9.9.99","windows_x64":{}});
         assert!(stage(Path::new("."), &info, |_| panic!())?.is_none());
         info["rust_windows_x64"] = json!({"url":"https://invalid.test/","size":2});
         assert!(stage(Path::new("."), &info, |_| panic!()).is_err());
@@ -616,16 +616,16 @@ mod tests {
         for (name, b) in [
             ("ClassicWorldRust.exe", "MZtest"),
             ("ClassicWorldProbe.exe", "MZprobe"),
-            ("version.txt", "v0.8.45"),
+            ("version.txt", "v9.9.99"),
         ] {
             z.start_file(
-                format!("ClassicWorldRust-v0.8.45/{name}"),
+                format!("ClassicWorldRust-v9.9.99/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
         }
         let data = z.finish()?.into_inner();
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.45","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.45/ClassicWorldRust-windows-x64-v0.8.45.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v9.9.99","rust_windows_x64":{"url":"https://download.ruit.me/collector/v9.9.99/ClassicWorldRust-windows-x64-v9.9.99.zip","size":data.len(),"sha256":digest(&data)}});
         let c = stage(&dir, &info, |_| Ok(data))?.unwrap();
         assert_eq!(fs::read(c.path.join("OneBananaProbe.exe"))?, b"MZprobe");
         for name in ["OneBananaProbe.exe", "OneBanana.exe", "version.txt"] {
@@ -638,9 +638,9 @@ mod tests {
     #[test]
     fn isolated_staging() -> Result<()> {
         let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
-        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v0.8.45")] {
+        for (name, b) in [("OneBanana.exe", "MZtest"), ("version.txt", "v9.9.99")] {
             z.start_file(
-                format!("OneBanana-v0.8.45/{name}"),
+                format!("OneBanana-v9.9.99/{name}"),
                 zip::write::FileOptions::default(),
             )?;
             z.write_all(b.as_bytes())?;
@@ -649,16 +649,16 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cw-stage-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&root)?;
-        let info = json!({"schema":1,"channel":"stable","version":"v0.8.45","rust_windows_x64":{"url":"https://download.ruit.me/collector/v0.8.45/OneBanana-windows-x64-v0.8.45.zip","size":data.len(),"sha256":digest(&data)}});
+        let info = json!({"schema":1,"channel":"stable","version":"v9.9.99","rust_windows_x64":{"url":"https://download.ruit.me/collector/v9.9.99/OneBanana-windows-x64-v9.9.99.zip","size":data.len(),"sha256":digest(&data)}});
         let mut unsafe_package = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["version.txt", "../outside"] {
             unsafe_package.start_file(
-                format!("OneBanana-v0.8.45/{name}"),
+                format!("OneBanana-v9.9.99/{name}"),
                 zip::write::FileOptions::default(),
             )?;
-            unsafe_package.write_all(b"v0.8.45")?;
+            unsafe_package.write_all(b"v9.9.99")?;
         }
-        assert!(extract(&unsafe_package.finish()?.into_inner(), "v0.8.45", &root).is_err());
+        assert!(extract(&unsafe_package.finish()?.into_inner(), "v9.9.99", &root).is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 0);
         let candidate = stage(&root, &info, |_| Ok(data))?.unwrap();
         let path = candidate.path.clone();

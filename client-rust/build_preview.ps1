@@ -42,6 +42,8 @@ try {
     $null = New-Item -ItemType Directory -Path $dir
     if ($InternalTools) { Copy-Item -LiteralPath "target/$target/release/classicworld-transport.exe" -Destination "$dir/OneBananaProbe.exe" }
     Copy-Item -LiteralPath "desktop/target/$target/release/classicworld-desktop.exe" -Destination "$dir/OneBanana.exe"
+    cargo run --locked --manifest-path desktop/Cargo.toml --release --target $target --example embed_icon -- "$dir/OneBanana.exe"
+    if ($LASTEXITCODE) { throw 'Embedding the Windows application icon failed' }
     Copy-Item -LiteralPath 'desktop/README.md','../COPYING.MapleLib','../THIRD_PARTY_NOTICES.md' -Destination $dir
     Add-Content -LiteralPath "$dir/THIRD_PARTY_NOTICES.md" -Value (Get-Content -LiteralPath 'desktop/COPYING.Frontend' -Raw) -Encoding utf8NoBOM
     Copy-Item -LiteralPath '../assets/app-icon.ico' -Destination "$OutputDir/OneBanana.ico"

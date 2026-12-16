@@ -11,6 +11,7 @@ struct Shell {
     started: Option<f64>,
     events: VecDeque<Value>,
     windows: Vec<Value>,
+    scan_status: String,
     paused: bool,
     last: usize,
     diagnostics: Value,
@@ -194,10 +195,17 @@ pub fn history() -> Result<Value> {
     });
     Ok(Value::Array(runs))
 }
+pub fn selected_window() -> Option<usize> {
+    SHELL.with_borrow(|s| s.windows.first()?.get("id")?.as_u64().map(|h| h as usize))
+}
+pub fn scan_status(text: &str) {
+    SHELL.with_borrow_mut(|s| s.scan_status = text.lines().next().unwrap_or_default().into());
+}
 pub fn begin(id: usize) {
     *LIVE.lock().unwrap() = None;
     SHELL.with_borrow_mut(|s| {
         s.last = id;
+        s.scan_status.clear();
         s.started = Some(crate::now());
         s.paused = false;
     })
@@ -274,7 +282,8 @@ fn state(h: HWND) -> Value {
             "run_shops":if screen{c.shops as u64}else{v["shops"].as_u64().unwrap_or(0)},
             "run_items":if screen{c.items as u64}else{v["items"].as_u64().unwrap_or(0)},
             "run_started_at":s.started.filter(|_|recording),
-            "capture":if connected{"capturing"}else if recording{"waiting"}else{"no_game"},
+            "capture":if connected{"capturing"}else if recording{"waiting"}else if !s.windows.is_empty(){"window_found"}else{"no_game"},
+            "scan_status":s.scan_status,
             "upload":if running==Some(5){"uploading"}else{"ready"},
             "updates":updates,"update_version":version,"can_stop":matches!(running,Some(1|3|18)),
             "windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),

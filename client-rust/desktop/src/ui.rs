@@ -225,6 +225,7 @@ fn work(
     path: Option<PathBuf>,
     member: Option<PathBuf>,
     bridge: Option<crate::bridge::Config>,
+    selected: Option<usize>,
     control: Receiver<&'static str>,
     send: impl FnMut(String) -> bool,
 ) -> Result<String> {
@@ -283,12 +284,12 @@ fn work(
         17 => crate::identity::register(),
         19 => crate::repair::process(&path.ok_or("未选择历史数据")?, true, send),
         18 => crate::live::relay(bridge.ok_or("缺少配置")?, control, send),
-        14 => crate::sweep::tour(send, None),
+        14 => crate::sweep::tour(send, None, selected),
         20 => {
             let t = crate::buyer::current()
                 .filter(|t| t.valid())
                 .ok_or("本机授权失效")?;
-            let out = crate::sweep::tour(send, Some(t.clone()));
+            let out = crate::sweep::tour(send, Some(t.clone()), None);
             t.stop();
             out
         }
@@ -497,25 +498,7 @@ pub unsafe fn action(h: HWND, id: usize) {
         return;
     }
     let rules = crate::settings::current();
-    if matches!(id,1|18)&&(rules.auto_buff||rules.auto_potion)&&MessageBoxW(h,wide("设置已启用自动补 Buff 或用药。此模式会按已确认键位向前台游戏发送按键，可能消耗物品。切出游戏或按住 F12 暂停，停止采集结束。仅经离线验证。确认启用并开始采集？").as_ptr(),wide("OneBanana").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
-    if id == 14 && MessageBoxW(h,wide("跨房扫描将按设置的轮数与进度自动移动、换线、进出 1 至 20 房并打开店铺，不购买。需管理员权限和新建游戏连接。请在 5 秒内切至游戏，在市场入口移动以提供位置。按 Ctrl+Alt+F11、按住 F12 或切出窗口停止。仅做过离线验证。现在启动吗？").as_ptr(),wide("确认自动移动与跑店").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return}
-    if matches!(id, 9 | 10) {
-        let change = if id == 10 {
-            "扫描完毕后尝试切换到下一频道并再扫一轮。"
-        } else {
-            "只扫描本房间当前可见区域。"
-        };
-        let text=format!("将自动双击可见店铺、滚动列表并关闭商店。{change}\r\n只支持 1920 × 1080 游戏客户区，不购买商品。请在确认后 5 秒内切到自由市场房间。按 Ctrl+Alt+F11、按住 F12 或切出游戏停止。\r\n\r\n此功能仅通过离线测试。现在启动吗？");
-        if MessageBoxW(
-            h,
-            wide(&text).as_ptr(),
-            wide("确认启动自动跑店").as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) != IDYES
-        {
-            return;
-        }
-    }
+    if matches!(id,1|18)&&(rules.auto_buff||rules.auto_potion)&&MessageBoxW(h,wide("设置已启用自动补 Buff 或用药。此模式会按已确认键位向前台游戏发送按键，可能消耗物品。切出游戏或按住 F12 暂停，停止采集结束。确认启用并开始采集？").as_ptr(),wide("OneBanana").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
     let confirm = |msg: &str| {
         MessageBoxW(
             h,
@@ -615,6 +598,7 @@ unsafe fn launch(
     if id != 6 {
         crate::desktop::begin(id);
     }
+    let selected = (id == 14).then(crate::desktop::selected_window).flatten();
     let (tx, rx) = sync_channel(4);
     let (sender, control) = sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
@@ -643,7 +627,7 @@ unsafe fn launch(
         let result = match candidate {
             Some(c) => crate::home()
                 .and_then(|home| crate::update::upgrade(&home.join("updates"), c, send)),
-            None => work(id, path, member, bridge, control, send),
+            None => work(id, path, member, bridge, selected, control, send),
         };
         let _ = tx.send((
             true,
@@ -676,6 +660,7 @@ fn activity(id: usize, done: bool, text: &str) -> Option<&str> {
             Some("等待游戏连接，请在采集开启后重新连接游戏")
         }
         1 | 3 | 18 => None,
+        9 | 10 | 14 | 20 if !done => None,
         6 if done => Some("更新未能完成，已保留当前版本"),
         6 => None,
         _ => Some(text),
@@ -691,7 +676,8 @@ fn public_activity_excludes_samples_and_terminal_summaries() {
         );
         assert_eq!(activity(id, true, "系统补充源 已连接"), Some("采集已结束"));
     }
-    assert_eq!(activity(14, false, "正在扫描"), Some("正在扫描"));
+    assert_eq!(activity(14, false, "正在扫描"), None);
+    assert_eq!(activity(14, true, "扫描已结束"), Some("扫描已结束"));
 }
 unsafe fn refresh(h: HWND) {
     let msg = JOB.with_borrow_mut(|v| {
@@ -741,6 +727,9 @@ unsafe fn refresh(h: HWND) {
         }
         if id == 6 && done {
             UPDATES.with_borrow_mut(|u| u.failed());
+        }
+        if matches!(id, 9 | 10 | 14 | 20) {
+            crate::desktop::scan_status(if done { "" } else { &msg });
         }
         if let Some(text) = activity(id, done, &msg) {
             set(h, OUTPUT, text);
