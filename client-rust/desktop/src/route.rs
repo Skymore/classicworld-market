@@ -155,6 +155,7 @@ fn jump(previous: Point, start: Point) -> bool {
 /// opening click. A bare list count cannot attest to a particular visit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
+    scope: u64,
     epoch: u64,
     openings: u64,
     shops: u64,
@@ -164,11 +165,28 @@ pub enum Visitor {
     Open,
     Closed,
 }
-#[derive(Default)]
 struct Signal {
+    scope: u64,
     openings: u64,
-    pending: Option<u64>,
+    pending: Option<(u16, u64)>,
+    listed: bool,
     state: Option<Visitor>,
+}
+
+impl Default for Signal {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Tickets from two game windows can have identical map and list counters.
+        // A distinct scope also invalidates pending visits on a downstream gap.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            scope: NEXT.fetch_add(1, Ordering::Relaxed),
+            openings: 0,
+            pending: None,
+            listed: false,
+            state: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -212,8 +230,25 @@ fn receipt_rows(d: &[u8], listing: &serde_json::Value) -> bool {
     })
 }
 impl Track {
+    pub fn receipt_gap(&mut self) {
+        self.signal = Signal::default();
+        self.listing = serde_json::Value::Null;
+    }
+
+    pub fn open_visitor(&self) -> Option<Ticket> {
+        if self.signal.state != Some(Visitor::Open) || !self.signal.listed || self.listing.is_null()
+        {
+            return None;
+        }
+        Some(Ticket {
+            openings: self.signal.openings.checked_sub(1)?,
+            shops: self.shops.checked_sub(1)?,
+            ..self.ticket()
+        })
+    }
     pub fn ticket(&self) -> Ticket {
         Ticket {
+            scope: self.signal.scope,
             epoch: self.epoch,
             openings: self.signal.openings,
             shops: self.shops,
@@ -240,41 +275,50 @@ impl Track {
                     s.state = None;
                 }
                 s.pending = None;
+                s.listed = s.state == Some(Visitor::Closed);
                 self.listing = serde_json::Value::Null;
                 if d.len() >= 20 && d[2] == 2 {
                     let n = usize::from(u16::from_le_bytes([d[18], d[19]]));
                     if (1..=256).contains(&n) && d.len() >= 20 + n {
                         s.openings += 1;
-                        if op == 0x57a {
-                            s.pending = Some(self.shops);
-                        }
+                        s.pending = Some((op + 1, self.shops));
                     }
                 }
             }
             0x578 | 0x57b => {
-                let prior = s.pending.take();
-                s.state = (op == 0x57b
-                    && prior.is_some_and(|n| n + 1 == self.shops)
-                    && receipt_rows(d, &self.listing))
-                .then_some(Visitor::Open);
+                s.listed = s
+                    .pending
+                    .take()
+                    .is_some_and(|(expected, n)| expected == op && n + 1 == self.shops)
+                    && receipt_rows(d, &self.listing);
+                s.state = (op == 0x57b && s.listed).then_some(Visitor::Open);
             }
             _ => (),
         }
     }
-    pub fn visitor(&self, t: Ticket) -> crate::Result<Option<Visitor>> {
-        if self.fault || self.place.is_none() || self.epoch != t.epoch {
+    /// Both visitor families may rely on a complete list when waiting for
+    /// rendering. Only visitor() can authorize a keyboard close.
+    pub fn listed(&self, t: Ticket) -> crate::Result<bool> {
+        if self.fault
+            || self.place.is_none()
+            || self.epoch != t.epoch
+            || self.signal.scope != t.scope
+        {
             return Err("进店期间地图或连接发生变化".into());
         }
         if self.shops > t.shops + 1 || self.signal.openings > t.openings + 1 {
             return Err("同一访问出现多份店铺回执".into());
         }
-        if self.shops != t.shops + 1 || self.signal.openings != t.openings + 1 {
+        Ok(self.shops == t.shops + 1
+            && self.signal.openings == t.openings + 1
+            && self.signal.listed
+            && (self.signal.state == Some(Visitor::Closed) || !self.listing.is_null()))
+    }
+    pub fn visitor(&self, t: Ticket) -> crate::Result<Option<Visitor>> {
+        if !self.listed(t)? {
             return Ok(None);
         }
-        Ok(self
-            .signal
-            .state
-            .filter(|state| *state == Visitor::Closed || !self.listing.is_null()))
+        Ok(self.signal.state)
     }
     pub fn enter(&mut self, session: &str, place: Option<(u8, u32)>, channel_entry: bool) {
         self.epoch += 1;
@@ -284,8 +328,7 @@ impl Track {
             }
             self.keys = Default::default()
         }
-        self.signal = Signal::default();
-        self.listing = serde_json::Value::Null;
+        self.receipt_gap();
         self.bag = serde_json::Value::Null;
         self.idle = false;
         self.grounded = false;
@@ -308,8 +351,7 @@ impl Track {
     pub fn invalidate(&mut self, name: &str) {
         if self.session.as_deref() == Some(name) {
             self.session = None;
-            self.signal = Signal::default();
-            self.listing = serde_json::Value::Null;
+            self.receipt_gap();
             self.bag = serde_json::Value::Null;
             self.place = None;
             self.pos = None;
@@ -419,6 +461,46 @@ mod tests {
         t.shop_signal(&[family + 1, 5, 0, 0, 0, 0, 0, 0]);
     }
     #[test]
+    fn separate_windows_and_decoder_gaps_invalidate_even_a_complete_receipt() -> crate::Result<()> {
+        let mut first = Track::default();
+        let mut second = Track::default();
+        first.enter("a", Some((1, 80002002)), true);
+        second.enter("b", Some((1, 80002002)), true);
+        let ticket = first.ticket();
+        for t in [&mut first, &mut second] {
+            open(t, 0x7a);
+            save(t, 0x7a);
+            t.shop_signal(&[0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(first.visitor(ticket)?, Some(Visitor::Closed));
+        assert!(second.visitor(ticket).is_err());
+        first.receipt_gap();
+        assert!(first.visitor(ticket).is_err());
+        let fresh = first.ticket();
+        open(&mut first, 0x7a);
+        save(&mut first, 0x7a);
+        assert_eq!(first.visitor(fresh)?, Some(Visitor::Open));
+        Ok(())
+    }
+    #[test]
+    fn other_family_allows_visual_recovery_but_never_keyboard_close() -> crate::Result<()> {
+        let mut t = Track::default();
+        t.enter("a", Some((1, 80002002)), true);
+        let ticket = t.ticket();
+        open(&mut t, 0x77);
+        assert!(!t.listed(ticket)?);
+        save(&mut t, 0x77);
+        assert!(t.listed(ticket)?);
+        assert_eq!(t.visitor(ticket)?, None);
+        t.shop_signal(&[0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!t.listed(ticket)?);
+        let ticket = t.ticket();
+        open(&mut t, 0x77);
+        save(&mut t, 0x7a);
+        assert!(!t.listed(ticket)?);
+        Ok(())
+    }
+    #[test]
     fn special_slots_still_upload_but_cannot_trigger_escape() {
         let mut t = Track::default();
         open(&mut t, 0x7a);
@@ -441,10 +523,12 @@ mod tests {
         assert_eq!(t.visitor(ticket)?, None);
         save(&mut t, 0x7a);
         assert_eq!(t.visitor(ticket)?, Some(Visitor::Open));
+        assert_eq!(t.visitor(t.open_visitor().unwrap())?, Some(Visitor::Open));
         let closed = [0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0];
         t.shop_signal(&closed);
         t.shop_signal(&closed);
         assert_eq!(t.visitor(ticket)?, Some(Visitor::Closed));
+        assert!(t.open_visitor().is_none());
         assert_eq!(t.visitor(t.ticket())?, None);
         open(&mut t, 0x7a);
         assert!(t.visitor(ticket).is_err());

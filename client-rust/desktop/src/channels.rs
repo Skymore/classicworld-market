@@ -60,6 +60,9 @@ impl Tour {
     fn key(&self) -> (u32, u8, u8) {
         (self.cycle, self.room, self.channel)
     }
+    pub(crate) fn deferred(&self) -> bool {
+        self.retry && !self.returning
+    }
     pub fn visited(&self, size: (i32, i32)) -> &[(i32, i32)] {
         self.visits
             .as_ref()

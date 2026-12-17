@@ -1,6 +1,7 @@
 //! Offline visual checks for visitor windows, failed entry notices and
 //! accidental character profiles. No input is generated from an absent shop.
 use super::{Point, Result, Rgba, View, Vision};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Overlay {
@@ -22,7 +23,7 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(super) struct Recovery {
     previous: Option<Overlay>,
-    closing: bool,
+    closing: Option<Instant>,
     frames: u8,
     clear: u8,
 }
@@ -31,27 +32,53 @@ impl Recovery {
     pub(super) fn active(&self) -> bool {
         self.previous.is_some()
     }
+    pub(super) fn poll_delay(&self) -> Duration {
+        Duration::from_millis(match self.previous {
+            Some(Overlay::Notice) => 30,
+            Some(Overlay::Profile(_) | Overlay::Visitor(_)) => 20,
+            _ => 120,
+        })
+    }
+
     pub(super) fn step(&mut self, current: Option<Overlay>) -> Result<Step> {
+        self.step_at(current, Instant::now())
+    }
+
+    fn step_at(&mut self, current: Option<Overlay>, now: Instant) -> Result<Step> {
         if !self.active() && current.is_none() {
             return Ok(Step::Observe);
         }
-        self.frames += 1;
-        if self.frames > 16 {
-            return Err("未确认窗口已关闭，已保留进度".into());
-        }
-        if self.closing {
+        self.frames = self.frames.saturating_add(1);
+        if let Some(sent) = self.closing {
             if current.is_some() && current != self.previous {
                 return Err("关闭窗口时画面发生变化，已保留进度".into());
             }
+            // shop_window_control.py has distinct post-Esc budgets. A profile
+            // or visitor needs two full clear frames, even on a fast machine.
+            let notice = self.previous == Some(Overlay::Notice);
             self.clear = if current.is_none() { self.clear + 1 } else { 0 };
-            if self.clear == 2 {
+            if self.clear >= if notice { 1 } else { 2 } {
                 *self = Self::default();
                 return Ok(Step::Clear);
             }
+            let expired = match self.previous {
+                Some(Overlay::Notice) => self.frames >= 12,
+                Some(Overlay::Visitor(_) | Overlay::Profile(_)) => {
+                    now.saturating_duration_since(sent) >= Duration::from_millis(1200)
+                }
+                _ => self.frames >= 14,
+            };
+            if expired {
+                return Err("未确认窗口已关闭，已保留进度".into());
+            }
             return Ok(Step::Wait);
         }
+        if self.frames > 16 {
+            return Err("未确认当前窗口，已保留进度".into());
+        }
         if current.is_some() && self.previous == current {
-            self.closing = true;
+            self.closing = Some(now);
+            self.frames = 0;
             return Ok(Step::Dismiss);
         }
         self.previous = current;
@@ -199,7 +226,6 @@ mod tests {
     #[test]
     fn one_escape_only_for_a_stable_window_and_two_clear_frames() -> Result<()> {
         for kind in [
-            Overlay::Notice,
             Overlay::Visitor((4, 5)),
             Overlay::Profile((3, 2)),
             Overlay::Menu,
@@ -216,16 +242,48 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn changing_or_stuck_window_never_repeats_escape() -> Result<()> {
-        let mut r = Recovery::default();
+    fn notice_checks_twelve_fresh_frames_and_never_repeats_escape() -> Result<()> {
         let kind = Some(Overlay::Notice);
-        r.step(kind)?;
-        r.step(kind)?;
-        assert!(r.step(Some(Overlay::Menu)).is_err());
-        for _ in 0..13 {
+        for clears in [false, true] {
+            let mut r = Recovery::default();
             assert_eq!(r.step(kind)?, Step::Wait);
+            assert_eq!(r.step(kind)?, Step::Dismiss);
+            assert_eq!(r.poll_delay(), Duration::from_millis(30));
+            for _ in 0..11 {
+                assert_eq!(r.step(kind)?, Step::Wait);
+            }
+            if clears {
+                assert_eq!(r.step(None)?, Step::Clear);
+            } else {
+                assert!(r.step(kind).is_err());
+            }
         }
-        assert!(r.step(kind).is_err());
+        Ok(())
+    }
+    #[test]
+    fn profile_and_visitor_use_elapsed_time_and_reject_another_overlay() -> Result<()> {
+        let start = Instant::now();
+        for kind in [
+            Some(Overlay::Visitor((5, 6))),
+            Some(Overlay::Profile((7, 8))),
+        ] {
+            let mut r = Recovery::default();
+            assert_eq!(r.step_at(kind, start)?, Step::Wait);
+            assert_eq!(r.step_at(kind, start)?, Step::Dismiss);
+            assert_eq!(r.poll_delay(), Duration::from_millis(20));
+            for tick in 1..60 {
+                assert_eq!(
+                    r.step_at(kind, start + Duration::from_millis(tick * 20))?,
+                    Step::Wait
+                );
+            }
+            assert!(r
+                .step_at(Some(Overlay::Menu), start + Duration::from_millis(1199))
+                .is_err());
+            assert!(r
+                .step_at(kind, start + Duration::from_millis(1200))
+                .is_err());
+        }
         Ok(())
     }
     #[test]

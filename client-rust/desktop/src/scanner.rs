@@ -158,58 +158,177 @@ fn visible_client(h: HWND) -> Option<(i32, i32, i32, i32)> {
     }
     Some((origin.x, origin.y, r.right, r.bottom))
 }
+// Like the legacy region grabber, retain one capture surface per worker.
+// Reacquire the desktop DC and the client origin on every frame. Never
+// share a selected bitmap across threads or return pixels after a failed copy.
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    size: (i32, i32),
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: both resources are exclusively owned by this worker.
+        unsafe {
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+impl Surface {
+    fn new(source: HDC, size: (i32, i32)) -> Option<Self> {
+        // SAFETY: source is live throughout creation. The client size is bounded.
+        unsafe {
+            let dc = CreateCompatibleDC(source);
+            if dc.is_null() {
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(source, size.0, size.1);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self { dc, bitmap, size })
+        }
+    }
+    fn read(&mut self, source: HDC, x: i32, y: i32, buf: &mut [u8]) -> bool {
+        let (w, h) = self.size;
+        if buf.len() != w as usize * h as usize * 4 {
+            return false;
+        }
+        // SAFETY: restore the DC before GetDIBits. The top-down BGRA stride
+        // is exactly four bytes per pixel, including for odd client widths.
+        unsafe {
+            let prev = SelectObject(self.dc, self.bitmap);
+            if prev.is_null() {
+                return false;
+            }
+            let copied = BitBlt(self.dc, 0, 0, w, h, source, x, y, SRCCOPY | CAPTUREBLT);
+            if SelectObject(self.dc, prev).is_null() || copied == 0 {
+                return false;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            GetDIBits(
+                self.dc,
+                self.bitmap,
+                0,
+                h as u32,
+                buf.as_mut_ptr().cast(),
+                &mut info,
+                DIB_RGB_COLORS,
+            ) == h
+        }
+    }
+}
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Surface>> = const {std::cell::RefCell::new(None)};
+}
+fn read_region(dc: HDC, (x, y, w, h): (i32, i32, i32, i32), buf: &mut [u8]) -> bool {
+    CAPTURE.with_borrow_mut(|slot| {
+        if let Some(surface) = slot.as_mut().filter(|s| s.size == (w, h)) {
+            if surface.read(dc, x, y, buf) {
+                return true;
+            }
+        }
+        // Monitor/format changes can invalidate the cached bitmap. Retry with
+        // the original fresh allocation path once, then let the caller recover.
+        *slot = None;
+        let Some(mut surface) = Surface::new(dc, (w, h)) else {
+            return false;
+        };
+        if !surface.read(dc, x, y, buf) {
+            return false;
+        }
+        *slot = Some(surface);
+        true
+    })
+}
 pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
-    // SAFETY: W/H derive from the verified client rectangle. Use a top-down
-    // BGRA bitmap. Unselect before GetDIBits; release all GDI handles.
-    unsafe {
-        let bounds = visible_client(h).ok_or("请将游戏窗口切到前台")?;
-        let (x, top, w, y) = bounds;
-        let mut buf = vec![0u8; w as usize * y as usize * 4];
+    let bounds = visible_client(h).ok_or("请将游戏窗口切到前台")?;
+    let (_, _, w, y) = bounds;
+    let mut buf = vec![0u8; w as usize * y as usize * 4];
+    // SAFETY: the screen DC is released on the same thread after this read.
+    let ok = unsafe {
         let dc = GetDC(std::ptr::null_mut());
         if dc.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let mem = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, w, y);
-        let mut ok = false;
-        if !mem.is_null() && !bitmap.is_null() {
-            let prev = SelectObject(mem, bitmap);
-            if !prev.is_null() {
-                let copied = BitBlt(mem, 0, 0, w, y, dc, x, top, SRCCOPY | CAPTUREBLT);
-                SelectObject(mem, prev);
-                let mut info: BITMAPINFO = std::mem::zeroed();
-                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                info.bmiHeader.biWidth = w;
-                info.bmiHeader.biHeight = -y;
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                ok = copied != 0
-                    && GetDIBits(
-                        mem,
-                        bitmap,
-                        0,
-                        y as u32,
-                        buf.as_mut_ptr().cast(),
-                        &mut info,
-                        DIB_RGB_COLORS,
-                    ) == y;
-            }
-        }
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
-        }
-        if !mem.is_null() {
-            DeleteDC(mem);
-        }
+        let copied = read_region(dc, bounds, &mut buf);
         ReleaseDC(std::ptr::null_mut(), dc);
-        if !ok || visible_client(h) != Some(bounds) {
-            return Err(io::Error::other("无法读取前台游戏画面").into());
+        copied
+    };
+    if !ok || visible_client(h) != Some(bounds) {
+        return Err(io::Error::other("无法读取前台游戏画面").into());
+    }
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    Ok((buf, w as usize, y as usize))
+}
+#[test]
+fn cached_surface_tracks_new_pixels_origin_and_size() {
+    // A private memory DC with synthetic stripes. Never read the desktop.
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        assert!(!dc.is_null());
+        let source = Surface::new(dc, (96, 64));
+        ReleaseDC(std::ptr::null_mut(), dc);
+        let source = source.unwrap();
+        let old = SelectObject(source.dc, source.bitmap);
+        assert!(!old.is_null());
+        let mut buf = vec![0; 31 * 32 * 4];
+        let mut first = None;
+        for i in 0..128 {
+            let white = i % 2 == 0;
+            assert_ne!(
+                PatBlt(
+                    source.dc,
+                    0,
+                    0,
+                    96,
+                    64,
+                    if white { WHITENESS } else { BLACKNESS }
+                ),
+                0
+            );
+            assert_ne!(
+                PatBlt(
+                    source.dc,
+                    48,
+                    0,
+                    48,
+                    64,
+                    if white { BLACKNESS } else { WHITENESS }
+                ),
+                0
+            );
+            let right = i % 4 >= 2;
+            assert!(read_region(
+                source.dc,
+                (if right { 48 } else { 1 }, 3, 31, 32),
+                &mut buf
+            ));
+            let value = if white != right { 255 } else { 0 };
+            assert!(buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[..3] == [value; 3]));
+            let bitmap = CAPTURE.with_borrow(|s| s.as_ref().unwrap().bitmap);
+            assert_eq!(*first.get_or_insert(bitmap), bitmap);
         }
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255
-        }
-        Ok((buf, w as usize, y as usize))
+        buf.resize(64 * 40 * 4, 0);
+        assert!(read_region(source.dc, (0, 3, 64, 40), &mut buf));
+        assert_eq!(&buf[0..3], &[0; 3]);
+        assert_eq!(&buf[48 * 4..48 * 4 + 3], &[255; 3]);
+        CAPTURE.set(None);
+        SelectObject(source.dc, old);
     }
 }
 pub fn watch(mut send: impl FnMut(String) -> bool) -> Result<String> {

@@ -310,6 +310,11 @@ pub(super) unsafe fn SendInput(n: u32, input: &INPUT, _: i32) -> u32 {
                 d.key_down(k.wScan);
             } else {
                 d.key_up(k.wScan);
+                // Interrupt on the first arrow release, including inside a
+                // batch with no screenshots or UI callbacks between keys.
+                if !d.interrupted && d.channel == 37 && matches!(d.scene, Scene::Picked(_)) {
+                    d.interrupt_before_return = true;
+                }
             }
         }
         INPUT_MOUSE => match unsafe { input.Anonymous.mi.dwFlags } {
@@ -373,6 +378,7 @@ fn run_tour(from_entrance: bool) -> Result<()> {
     let (field, w, h) = crate::scanner::decode_png(&root.join("field.png"))?;
     assert_eq!((w, h), (1366, 768));
     let view = Rgba::new(&field, w, h)?;
+    let targets = scan_stalls::Detector::new()?.inspect(&view, true)?;
     let mut reader = Session::default();
     reader.push(&view, 1000.);
     reader.push(&view, 2000.);
@@ -445,12 +451,6 @@ fn run_tour(from_entrance: bool) -> Result<()> {
     let start = Instant::now();
     let result = tour(
         |s| {
-            // Interrupt a selection, clear the stale dialog, and re-read it.
-            drive(|d| {
-                if !d.interrupted && d.channel == 37 && matches!(d.scene, Scene::Picked(_)) {
-                    d.interrupt_before_return = true;
-                }
-            });
             if status.last() != Some(&s) {
                 eprintln!("{s}");
                 status.push(s);
@@ -486,7 +486,12 @@ fn run_tour(from_entrance: bool) -> Result<()> {
         assert_eq!(d.keys, expected);
         assert!(d.read_attempts > 2);
         assert!(d.key.is_none());
-        assert_eq!(d.clicks, [progress.visited(NATIVE)[0]; 2]);
+        let clicked = progress.visited(NATIVE)[0];
+        let [l, t, r, b] = targets.iter().find(|s| s.click == clicked).unwrap().region;
+        assert_eq!(d.clicks.len(), 2);
+        assert_eq!(d.clicks[0], d.clicks[1]);
+        let (x, y) = d.clicks[0];
+        assert!((l..r).contains(&x) && (t..b).contains(&y));
     });
     Ok(())
 }

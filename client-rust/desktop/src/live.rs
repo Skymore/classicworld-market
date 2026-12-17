@@ -287,7 +287,7 @@ impl Sink<'_> {
                     if tracker.matches(&session.name) {
                         if server_gap {
                             tracker.bag = serde_json::Value::Null;
-                            tracker.listing = serde_json::Value::Null;
+                            tracker.receipt_gap();
                         }
                         tracker.pos = None;
                         tracker.grounded = false;

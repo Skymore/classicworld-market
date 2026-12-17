@@ -26,7 +26,8 @@ pub(super) struct Fragments {
 }
 fn exposed(bounds: Rect, occlusion: &[Rect]) -> Option<Rect> {
     let good = |p: &Rect| p[2] - p[0] >= 12 && p[3] - p[1] >= 10;
-    let mut pieces = vec![rect((0, 0), bounds)];
+    let [l, t, r, b] = bounds;
+    let mut pieces = vec![[l.max(0), t.max(0), r.min(1920), b.min(1080)]];
     for &[x, y, u, v] in occlusion {
         let mut next = Vec::new();
         for [l, t, r, b] in pieces {
@@ -90,6 +91,8 @@ fn title(
         return;
     }
     stall.click = ((l + r) / 2, (t + b) / 2);
+    stall.position = stall.click;
+    stall.region = [l, t, r, b];
     stall.bounds = rect((0, 0), stall.bounds);
     add(targets, stall);
 }
@@ -245,7 +248,8 @@ impl Fragments {
                                 true,
                                 false,
                                 true,
-                            ),
+                            )
+                            .area([2, py + 8, 10, py + 32]),
                         );
                     }
                 }
@@ -323,10 +327,12 @@ impl Fragments {
                     .find(|(a, b)| b - a >= 3) else {
                         continue;
                     };
-                    add(
-                        out,
-                        Stall::new(anchor, bounds, ((a + b) / 2, y + 12), true, false, true),
-                    );
+                    let mut stall =
+                        Stall::new(anchor, bounds, ((a + b) / 2, y + 12), true, false, true)
+                            .area([a, y + 5, b, y + 19]);
+                    stall.base = true;
+                    stall.position = ((left + right) / 2, y + 12);
+                    add(out, stall);
                 }
             }
         }

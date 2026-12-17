@@ -14,6 +14,11 @@ mod fragments;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Stall {
     pub click: Point,
+    // Queue distance uses the original sign centre. Pointer placement uses
+    // the verified, half-open rectangle and never changes visit identity.
+    position: Point,
+    pub region: Rect,
+    pub base: bool,
     anchor: Point,
     bounds: Rect,
     house: bool,
@@ -35,6 +40,9 @@ impl Stall {
             anchor,
             bounds,
             click,
+            position: click,
+            region: [click.0, click.1, click.0 + 1, click.1 + 1],
+            base: false,
             house,
             blocked,
             single,
@@ -42,7 +50,59 @@ impl Stall {
             coin: false,
         }
     }
-    fn matches(&self, other: &Self) -> bool {
+    fn area(mut self, region: Rect) -> Self {
+        self.region = region;
+        self
+    }
+    fn map_to_client(&mut self, resized: bool) {
+        let (width, height) = if resized { (1366, 768) } else { (1920, 1080) };
+        let (sx, sy) = (f64::from(width) / 1920., f64::from(height) / 1080.);
+        let x = |v: i32| (f64::from(v) * sx).round_ties_even() as i32;
+        let y = |v: i32| (f64::from(v) * sy).round_ties_even() as i32;
+        let scale = |[l, t, r, b]: Rect| [x(l), y(t), x(r), y(b)];
+        self.position = (x(self.position.0), y(self.position.1));
+        self.region = scale(self.region);
+        if self.coin {
+            let [l, t, r, b] = scale(self.bounds);
+            let (ax, ay) = (x(self.anchor.0), y(self.anchor.1));
+            let title = [
+                l.max(1).max(ax + x(20)),
+                t.max(1).max(ay - y(36)),
+                r.min(width - 1).min(ax + x(110)),
+                b.min(height - 1).min(ay - y(20)),
+            ];
+            if self.house
+                && f64::from(title[2] - title[0]) >= 12. * sx
+                && f64::from(title[3] - title[1]) >= 12. * sy
+            {
+                self.region = title;
+            } else if !self.clipped() {
+                let (cx, cy) = self.position;
+                let (rx, ry) = if t <= 1 {
+                    (3, 2)
+                } else {
+                    (3.max(x(14)), 2.max(y(8)))
+                };
+                self.region = [
+                    l.max(cx - rx),
+                    t.max(cy - ry),
+                    r.min(cx + rx + 1),
+                    b.min(cy + ry + 1),
+                ];
+            }
+        }
+        let [l, t, r, b] = self.region;
+        self.region = [l.max(0), t.max(0), r.min(width), b.min(height)];
+        self.click = (
+            (self.region[0] + self.region[2]) / 2,
+            (self.region[1] + self.region[3]) / 2,
+        );
+    }
+    fn clipped(&self) -> bool {
+        let [l, t, r, b] = self.bounds;
+        l <= 1 || t <= 1 || r >= 1918 || b >= 1078
+    }
+    pub(super) fn matches(&self, other: &Self) -> bool {
         if self.house != other.house {
             return false;
         }
@@ -134,15 +194,7 @@ impl Coin {
             }
             let bounds = rect((x, y), self.offsets);
             let [l, t, r, b] = bounds;
-            let title = [
-                l.max(ax + 20),
-                t.max(ay - 36),
-                r.min(ax + 110),
-                b.min(ay - 20),
-            ];
-            let click = if self.house && title[2] - title[0] >= 12 && title[3] - title[1] >= 12 {
-                ((title[0] + title[2]) / 2, (title[1] + title[3]) / 2)
-            } else if l <= 1 || t <= 1 || r >= 1918 || b >= 1078 {
+            let click = if l <= 1 || t <= 1 || r >= 1918 || b >= 1078 {
                 anchor
             } else {
                 ((l + r) / 2, (t + b) / 2)
@@ -155,6 +207,7 @@ impl Coin {
                 blocked(f, x, y, p.h),
                 x + 160 > 1920,
             );
+            s.region = [x, y, x + p.w as i32, y + p.h as i32];
             s.coin = true;
             add(out, s);
         }
@@ -191,15 +244,22 @@ impl Control {
             coin,
         })
     }
-    fn inspect(&self, f: &Rgba, coins: &[Coin], resized: bool, out: &mut Vec<Stall>) {
+    fn inspect(
+        &self,
+        f: &Rgba,
+        coins: &[Coin],
+        resized: bool,
+        frame: [usize; 4],
+        out: &mut Vec<Stall>,
+    ) {
         let (w, h) = (self.full.patch.w, self.full.patch.h);
         let dialogue = self.coin == 0;
-        let mut peaks = self.top.hits(f, FRAME, 0.93);
+        let mut peaks = self.top.hits(f, frame, 0.93);
         if !dialogue {
             if resized {
                 peaks.extend(
                     self.narrow
-                        .hits(f, FRAME, 0.94)
+                        .hits(f, frame, 0.94)
                         .into_iter()
                         .map(|(x, y)| (x - 22, y - 2)),
                 );
@@ -276,7 +336,8 @@ impl Control {
                             false,
                             closed,
                             false,
-                        ),
+                        )
+                        .area([x, y + 2, x + w as i32 - 3, y + 18]),
                     );
                 } else {
                     let origin = (x - self.dx, y + 18);
@@ -292,12 +353,13 @@ impl Control {
                             true,
                             closed,
                             false,
-                        ),
+                        )
+                        .area([x + 2, y + 2, x + 24, y + 16]),
                     );
                 }
             }
         }
-        if dialogue || resized {
+        if dialogue || resized || frame != FRAME {
             return;
         }
         // Fractional camera offsets change the sharp control border near the
@@ -342,7 +404,8 @@ impl Control {
                     true,
                     blocked(f, origin.0, origin.1, coin.patch.h),
                     true,
-                ),
+                )
+                .area([x + 2, y + 2, x + 24, y + 16]),
             );
         }
         // A post at the literal left viewport edge: require both control
@@ -371,7 +434,8 @@ impl Control {
                         true,
                         false,
                         true,
-                    ),
+                    )
+                    .area([1, y + 2, width as i32 - 2, y + 16]),
                 );
             }
         }
@@ -455,7 +519,7 @@ impl Detector {
             let frame = Rgba::new(&pixels, 1920, 1080)?;
             let mut hits = Vec::new();
             for c in &self.houses {
-                c.inspect(&frame, &self.coins, true, &mut hits);
+                c.inspect(&frame, &self.coins, true, FRAME, &mut hits);
             }
             Ok(hits)
         };
@@ -516,30 +580,45 @@ impl Detector {
             return Err("不支持的扫描尺寸".into());
         };
         let mut out = Vec::new();
-        #[cfg(test)]
-        let t = std::time::Instant::now();
-        for c in &self.coins {
-            c.inspect(f, f, (0, 0), &self.houses, &mut out);
+        // Independent template passes share one immutable frame. Preserve
+        // template order when merging, then learn fragments from coins only.
+        let coins = &self.coins;
+        let houses = &self.houses;
+        let (groups, controls) = std::thread::scope(|scope| -> Result<_> {
+            let workers: Vec<_> = coins
+                .chunks(coins.len().div_ceil(4))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut group = Vec::new();
+                        for c in chunk {
+                            let mut hits = Vec::new();
+                            c.inspect(f, f, (0, 0), houses, &mut hits);
+                            group.extend(hits);
+                        }
+                        group
+                    })
+                })
+                .collect();
+            let mut controls = Vec::new();
+            for c in houses {
+                c.inspect(f, coins, resized, FRAME, &mut controls);
+            }
+            self.dialogue
+                .inspect(f, coins, resized, FRAME, &mut controls);
+            let groups = workers
+                .into_iter()
+                .map(|w| w.join().map_err(|_| "摊位识别失败"))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((groups, controls))
+        })?;
+        for p in groups.into_iter().flatten() {
+            add(&mut out, p);
         }
-        #[cfg(test)]
-        let t1 = t.elapsed();
         let complete = out.len();
-        for c in &self.houses {
-            c.inspect(f, &self.coins, resized, &mut out);
+        for p in controls {
+            add(&mut out, p);
         }
-        self.dialogue.inspect(f, &self.coins, resized, &mut out);
-        #[cfg(test)]
-        let t2 = t.elapsed();
         self.partial.inspect(f, complete, resized, learn, &mut out);
-        #[cfg(test)]
-        if std::env::var_os("ONEBANANA_SCAN_TIMING").is_some() {
-            eprintln!(
-                "detect {} {} {}",
-                t1.as_micros(),
-                (t2 - t1).as_micros(),
-                (t.elapsed() - t2).as_micros()
-            );
-        }
         // When rechecking one target, a fresh exact match already takes
         // precedence over both additional phases. They can only add houses.
         if resized
@@ -559,49 +638,71 @@ impl Detector {
             .collect();
         for (p, c) in out.iter_mut().zip(crowded) {
             p.crowded = c;
-            if resized {
-                p.click = (
-                    (p.click.0 * 1366 + 960) / 1920,
-                    (p.click.1 * 768 + 540) / 1080,
-                );
-            }
         }
-        out.sort_by_key(|p| (p.click.1 / 60, p.click.0));
+        out.sort_by_key(|p| (p.position.1.div_euclid(60), p.position.0));
+        for p in &mut out {
+            p.map_to_client(resized);
+        }
+        out.retain(|p| p.region[0] < p.region[2] && p.region[1] < p.region[3]);
         Ok(out)
     }
     fn reacquire(&mut self, f: &Rgba, expected: Stall) -> Result<Option<Stall>> {
-        if f.width == 1920
-            && f.height == 1080
-            && expected.coin
-            && !expected.single
-            && !expected.crowded
-        {
+        let resized = (f.width, f.height) == (1366, 768);
+        if (resized || (f.width, f.height) == (1920, 1080)) && (expected.coin || !expected.single) {
+            let pixels;
+            let reference;
+            let frame = if resized {
+                pixels = stall_match::reference(f, 0.);
+                reference = Rgba::new(&pixels, 1920, 1080)?;
+                &reference
+            } else {
+                f
+            };
             let (x, y) = expected.anchor;
-            let (l, t) = ((x - 66).max(0), (y - 78).max(0));
-            let crop = f.cut([
-                l as usize,
-                t as usize,
-                (x + 66).min(1920) as usize,
-                (y + 78).min(1080) as usize,
-            ]);
             let mut nearby = Vec::new();
-            for coin in &self.coins {
-                coin.inspect(f, &crop.view(), (l, t), &self.houses, &mut nearby);
+            if expected.coin {
+                let (dx, dy) = if expected.crowded { (11, 11) } else { (21, 48) };
+                for coin in self.coins.iter().filter(|c| c.house == expected.house) {
+                    let (w, h) = (coin.patch.w as i32, coin.patch.h as i32);
+                    let (l, t) = ((x - w / 2 - dx).max(0), (y - h / 2 - dy).max(0));
+                    let crop = frame.cut([
+                        l as usize,
+                        t as usize,
+                        (x + w + dx).min(1920) as usize,
+                        (y + h + dy).min(1080) as usize,
+                    ]);
+                    coin.inspect(frame, &crop.view(), (l, t), &self.houses, &mut nearby);
+                }
+            } else {
+                // Locate the visible right-hand control, retaining the original
+                // anchor and global geometry even along the viewport edges.
+                let band = [
+                    (x - 90).max(0) as usize,
+                    (y - 125).max(0) as usize,
+                    (x + 215).max(0) as usize,
+                    (y + 100).max(0) as usize,
+                ];
+                if expected.house {
+                    for c in &self.houses {
+                        c.inspect(frame, &self.coins, resized, band, &mut nearby);
+                    }
+                } else {
+                    self.dialogue
+                        .inspect(frame, &self.coins, resized, band, &mut nearby);
+                }
             }
-            if let [one] = nearby
-                .iter()
-                .filter(|p| p.matches(&expected))
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                return Ok((!one.blocked).then_some(**one));
+            let mut matches = nearby.into_iter().filter(|p| p.matches(&expected));
+            if let Some(mut one) = matches.next() {
+                if matches.next().is_none() {
+                    one.crowded = expected.crowded;
+                    one.map_to_client(resized);
+                    return Ok(Some(one));
+                }
             }
         }
         let all = self.inspect_for(f, false, Some(expected))?;
         let mut valid = all.into_iter().filter(|p| p.matches(&expected));
-        Ok(valid
-            .next()
-            .filter(|p| !p.blocked && valid.next().is_none()))
+        Ok(valid.next().filter(|_| valid.next().is_none()))
     }
 }
 
@@ -613,18 +714,29 @@ pub(super) struct Queue {
     learned: bool,
 }
 impl Queue {
-    fn record(&self, stall: Stall) -> Option<usize> {
-        if let Some(i) = self
+    // Exact (kind,x,y) wins over the non-transitive animation tolerance.
+    // A sign between two former neighbours cannot inherit either record.
+    fn record(&self, stall: Stall) -> Option<Option<usize>> {
+        let mut exact = self
             .attempts
             .iter()
-            .position(|r| r.0.house == stall.house && r.0.anchor == stall.anchor)
-        {
-            return Some(i);
+            .enumerate()
+            .filter(|(_, r)| r.0.house == stall.house && r.0.position == stall.position);
+        if let Some((i, _)) = exact.next() {
+            if exact.next().is_none() {
+                return Some(Some(i));
+            }
         }
-        self.attempts.iter().position(|r| r.0.matches(&stall))
+        let mut near = self
+            .attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.0.matches(&stall));
+        let selected = near.next().map(|(i, _)| i);
+        near.next().is_none().then_some(selected)
     }
     fn take(&mut self, seen: &[Point]) -> Option<Point> {
-        let last = self.selected.map(|i| self.attempts[i].0.click);
+        let last = self.selected.map(|i| self.attempts[i].0.position);
         let (idx, existing) = self
             .pending
             .iter()
@@ -633,22 +745,19 @@ impl Queue {
                 if s.blocked || seen.iter().any(|&p| super::close(p, s.click)) {
                     return None;
                 }
-                let existing = self.record(s);
+                let existing = self.record(s)?;
                 let tries = if let Some(k) = existing {
-                    let (prior, attempts, complete) = self.attempts[k];
-                    if complete
-                        || attempts >= if prior.single || s.single { 1 } else { 3 }
-                        || (prior.anchor != s.anchor
-                            && self.attempts.iter().filter(|r| r.0.matches(&s)).count() > 1)
-                    {
+                    let (_, attempts, complete) = self.attempts[k];
+                    if complete || attempts >= if s.single { 1 } else { 3 } {
                         return None;
                     }
                     attempts
                 } else {
                     0
                 };
-                let distance =
-                    last.map_or(0, |(x, y)| (s.click.0 - x).pow(2) + (s.click.1 - y).pow(2));
+                let distance = last.map_or(0, |(x, y)| {
+                    (s.position.0 - x).pow(2) + (s.position.1 - y).pow(2)
+                });
                 Some((i, existing, (tries, distance)))
             })
             .min_by_key(|v| v.2)
@@ -679,9 +788,26 @@ impl Queue {
         let signs = !self.pending.is_empty() || !self.attempts.is_empty();
         Ok((self.take(seen), signs))
     }
+    pub fn selected(&self) -> Result<Stall> {
+        Ok(self.attempts[self.selected.ok_or("缺少摊位定位")?].0)
+    }
+    pub fn defer(&mut self) {
+        if let Some(i) = self.selected {
+            self.attempts[i].1 = self.attempts[i].1.saturating_sub(1);
+        }
+        self.failed();
+    }
     pub fn recheck(&mut self, detector: &mut Detector, f: &Rgba) -> Result<Option<Point>> {
         let i = self.selected.ok_or("缺少摊位定位")?;
         if let Some(s) = detector.reacquire(f, self.attempts[i].0)? {
+            if s.blocked {
+                self.defer();
+                return Ok(None);
+            }
+            if s.region[0] >= s.region[2] || s.region[1] >= s.region[3] {
+                self.failed();
+                return Ok(None);
+            }
             self.attempts[i].0 = s;
             Ok(Some(s.click))
         } else {
@@ -732,6 +858,25 @@ mod tests {
         Detector::merge_native_houses(&mut out, &[p], &[near]);
         Detector::merge_native_houses(&mut out, &[near], &[p]);
         assert_eq!(out, [p]);
+    }
+    #[test]
+    fn queue_does_not_charge_preparing_or_pick_ambiguous_neighbours() {
+        let mut q = Queue::default();
+        let a = house(500, 400, true);
+        let b = house(530, 400, true);
+        q.pending.push(a);
+        assert_eq!(q.take(&[]), Some(a.click));
+        q.defer();
+        q.pending.push(a);
+        assert_eq!(q.take(&[]), Some(a.click));
+        q.complete();
+        q.pending.push(b);
+        assert_eq!(q.take(&[]), Some(b.click));
+        q.complete();
+        let middle = house(515, 400, false);
+        assert_eq!(q.record(middle), None);
+        q.pending.push(middle);
+        assert_eq!(q.take(&[]), None);
     }
     #[test]
     fn retries_are_per_stall_and_never_hide_unvisited_neighbours() {

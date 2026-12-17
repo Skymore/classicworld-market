@@ -1,5 +1,9 @@
 //! Windows foreground scanner input. Store the window identity, never its screen origin.
 use super::*;
+#[path = "mouse_motion.rs"]
+mod mouse_motion;
+use mouse_motion::{clear_hover, contains, pick_point, plan_motion, travel, Timing};
+pub(crate) use mouse_motion::{draw, human_delay, reset_tempo, triangular, uniform};
 // Unit-test builds can never inject system input. The in-memory adapter
 // exercises the same scan-code, press/release, focus and click paths.
 #[cfg(test)]
@@ -125,30 +129,6 @@ fn dragging(id: u32) -> bool {
     unsafe { GetGUIThreadInfo(id, &mut info) != 0 && info.flags & GUI_INMOVESIZE != 0 }
 }
 
-// Use the same route calculation for braking as for selecting the next key.
-// A long hold is allowed only if the action is still identical 60 px ahead.
-fn long_step(room: u8, target: u8, at: Point, step: crate::route::Step, speed: f64) -> bool {
-    crate::route::distance(room, target, at, step).is_some_and(|d| d > 60_f64.max(speed * 0.25))
-}
-fn pulse_ms(distance: f64, speed: f64) -> u64 {
-    // Middle of the legacy tap range. Short taps still span two frames.
-    (((distance - 5.) * 0.885 / speed).clamp(0.04, 0.65) * 1000.).round() as u64
-}
-fn clear_hover((x, y): Point, (w, h): Point) -> Option<Point> {
-    // Exact menu and selector regions used by market_channel_cycle.py.
-    let relative = (f64::from(x) / f64::from(w), f64::from(y) / f64::from(h));
-    if (0.64..=0.87).contains(&relative.0) && (0.70..=0.83).contains(&relative.1) {
-        Some((w * 59 / 100, y))
-    } else if (0.28..=0.73).contains(&relative.0) && (0.34..=0.66).contains(&relative.1) {
-        Some((w * 7 / 100, h * 48 / 100))
-    } else {
-        None
-    }
-}
-fn brake(distance: f64, speed: f64, age: f64, measured: Option<f64>) -> bool {
-    distance <= (speed * (age + 0.06)).clamp(12., 60.)
-        || measured.is_some_and(|v| distance - v * age <= (v * 0.06).max(12.))
-}
 fn point_on_screen(hwnd: HWND, x: i32, y: i32) -> Result<POINT> {
     let mut pt = POINT { x, y };
     if unsafe { ClientToScreen(hwnd, &mut pt) } == 0 {
@@ -343,12 +323,15 @@ impl Window {
         Ok(pt)
     }
     fn hold_for(&self, ms: u64) -> Result<()> {
-        let end = Instant::now() + Duration::from_millis(ms);
+        self.pause_for(Duration::from_millis(ms))
+    }
+    fn pause_for(&self, duration: Duration) -> Result<()> {
+        let end = Instant::now() + duration;
         while let Some(remaining) = end.checked_duration_since(Instant::now()) {
-            sleep(remaining.min(Duration::from_millis(16)));
             self.check()?;
+            sleep(remaining.min(Duration::from_millis(10)));
         }
-        Ok(())
+        self.check()
     }
     pub(super) fn press(&self, scans: &[u8], ms: u64) -> Result<()> {
         self.press_sequence(scans, ms, || ())
@@ -377,6 +360,33 @@ impl Window {
         drop(held);
         Ok(())
     }
+    pub(super) fn channel_keys(
+        &self,
+        feed: &crate::route::Feed,
+        epoch: u64,
+        key: u16,
+        count: u8,
+    ) -> Result<()> {
+        if !matches!(key, VK_LEFT | VK_RIGHT) || !(1..40).contains(&count) {
+            return Err("频道按键范围无效".into());
+        }
+        let origin = point_on_screen(self.hwnd, 0, 0)?;
+        for _ in 0..count {
+            self.check()?;
+            let now = point_on_screen(self.hwnd, 0, 0)?;
+            if (now.x, now.y) != (origin.x, origin.y) {
+                return Err(Interrupted.into());
+            }
+            {
+                let t = feed.lock().unwrap();
+                if t.epoch != epoch || t.fault || !t.connected || !t.listening {
+                    return Err(Interrupted.into());
+                }
+            }
+            self.menu_key(key)?;
+        }
+        Ok(())
+    }
     pub(super) fn menu_key(&self, v: u16) -> Result<()> {
         self.selector_key(v, &mut false)
     }
@@ -397,10 +407,7 @@ impl Window {
             if unsafe { GetCursorPos(&mut p) } != 0 {
                 let o = point_on_screen(self.hwnd, 0, 0)?;
                 if let Some((x, y)) = clear_hover((p.x - o.x, p.y - o.y), self.size) {
-                    let safe = self.point(x, y)?;
-                    if unsafe { SetCursorPos(safe.x, safe.y) } == 0 {
-                        return Err(Interrupted.into());
-                    }
+                    self.move_pointer((x, y), 0.2)?;
                 }
             }
         }
@@ -414,17 +421,23 @@ impl Window {
         &self,
         feed: &crate::route::Feed,
         armed: crate::route::Ticket,
+        timeout: Duration,
     ) -> Result<bool> {
         use crate::route::Visitor;
         let state = || feed.lock().unwrap().visitor(armed);
-        self.check()?;
-        match state()? {
-            Some(Visitor::Closed) => return Ok(true),
-            None => return Ok(false),
-            Some(Visitor::Open) => self.press(&[1], 50)?,
+        // The visitor may already have closed by the time a fresh focus
+        // check completes. Re-read the same receipt immediately before ESC.
+        for _ in 0..2 {
+            self.check()?;
+            match state()? {
+                Some(Visitor::Closed) => return Ok(true),
+                None => return Ok(false),
+                Some(Visitor::Open) => (),
+            }
         }
+        self.press(&[1], 40)?;
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1500) {
+        while start.elapsed() < timeout {
             self.check()?;
             match state()? {
                 Some(Visitor::Closed) => return Ok(true),
@@ -432,11 +445,92 @@ impl Window {
                 Some(Visitor::Open) => sleep(Duration::from_millis(25)),
             }
         }
-        Ok(false)
+        self.check()?;
+        Ok(state()? == Some(Visitor::Closed))
+    }
+    fn local_pointer(&self) -> Result<Point> {
+        self.check()?;
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return Err(Interrupted.into());
+        }
+        let origin = point_on_screen(self.hwnd, 0, 0)?;
+        Ok((p.x - origin.x, p.y - origin.y))
+    }
+    fn verify_pointer(&self, at: Point) -> Result<()> {
+        let goal = self.point(at.0, at.1)?;
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) } == 0 || (cursor.x, cursor.y) != (goal.x, goal.y) {
+            return Err(Interrupted.into());
+        }
+        Ok(())
+    }
+    fn move_pointer(&self, at: Point, scale: f64) -> Result<()> {
+        let from = self.local_pointer()?;
+        let (w, h) = self.size;
+        let path = plan_motion(from, at, [0, 0, w, h], scale)?;
+        let started = Instant::now();
+        travel(
+            path,
+            || self.check(),
+            |offset| {
+                if let Some(delay) = offset.checked_sub(started.elapsed()) {
+                    sleep(delay);
+                }
+            },
+            |(x, y)| {
+                // Translate every sample from the current client origin.
+                // If a drag starts, abandon the entire action before pressing.
+                let p = self.point(x, y)?;
+                if unsafe { SetCursorPos(p.x, p.y) } == 0 {
+                    return Err(Interrupted.into());
+                }
+                Ok(())
+            },
+        )?;
+        self.verify_pointer(at)
+    }
+    pub(super) fn approach_shop(&self, region: [i32; 4]) -> Result<Point> {
+        let at = pick_point(region)?;
+        self.move_pointer(at, 0.2)?;
+        Ok(at)
+    }
+    pub(super) fn landing(&self, region: [i32; 4]) -> Result<Option<Point>> {
+        let at = self.local_pointer()?;
+        if !contains(region, at) {
+            return Ok(None);
+        }
+        self.verify_pointer(at)?;
+        Ok(Some(at))
+    }
+    fn button_down(&self, at: Point) -> Result<Held> {
+        self.verify_pointer(at)?;
+        emit(mouse(MOUSEEVENTF_LEFTDOWN, 0))?;
+        Ok(Held(vec![mouse(MOUSEEVENTF_LEFTUP, 0)]))
+    }
+    pub(super) fn open_shop(&self, landed: Point) -> Result<()> {
+        // Both presses use the same verified pixel, even on a fast path.
+        Timing::random().double_click(|| self.button_down(landed), |t| self.pause_for(t))
+    }
+    pub(super) fn leave_shop(&self, region: [i32; 4]) -> Result<()> {
+        let at = pick_point(region)?;
+        self.move_pointer(at, 1.)?;
+        drop(self.button_down(at)?);
+        // pyautogui.click() in run_live uses the normal 80 ms pause.
+        self.pause_for(Duration::from_millis(80) + human_delay(0.04, 0.14, Some(0.065)))
     }
     pub(super) fn click_shop(&self, a: Action, x: i32, y: i32) -> Result<()> {
-        let count = if matches!(a, Action::Open(_)) { 2 } else { 1 };
-        for _ in 0..count {
+        let exact = [x, y, x + 1, y + 1];
+        match a {
+            // A targeted search keeps its stricter item-specific location;
+            // entering a shop still uses the shared movement and click timing.
+            Action::Open(_) => return self.open_shop(self.approach_shop(exact)?),
+            Action::Leave(_) if !self.buying => return self.leave_shop(exact),
+            _ => (),
+        }
+        // The purchaser reuses Leave for exact dialog controls. Its
+        // authorization and immediate timing checks are a separate path.
+        {
             let mut stable = false;
             for _ in 0..3 {
                 let pt = self.point(x, y)?;
@@ -495,107 +589,45 @@ impl Window {
             track.place.ok_or("未确认移动地图")?.1
         };
         let step = crate::route::next(room, target, origin.0).ok_or("未确认移动起点")?;
-        if matches!(step, Step::Portal | Step::Drop) {
-            // A drag before Jump is sent cancels the attempt. A drag
-            // after Jump must retain the outstanding landing receipt.
-            let scans: &[u8] = if step == Step::Portal {
-                &[keys[3]]
-            } else {
-                &[keys[4], keys[0]]
-            };
-            self.press_sequence(scans, 160, || motion.submitted())?;
+        let scans: &[u8] = match step {
+            Step::Portal | Step::Climb => &[keys[3]],
+            Step::Drop => &[keys[4], keys[0]],
+            Step::Left => &[keys[1]],
+            Step::Right => &[keys[2]],
+            Step::Scan => return Err("移动目标已改变".into()),
+        };
+        if scans.contains(&0) {
+            return Err("未识别移动键位".into());
+        }
+        if let Some(ms) = motion.tap_ms()? {
+            // Preserve the pending landing only after the last key is sent.
+            self.press_sequence(scans, ms, || motion.submitted())?;
             return Ok(true);
         }
-        let speed = motion.speed();
-        let climb = step == Step::Climb;
-        let scan = keys[match step {
-            Step::Left => 1,
-            Step::Right => 2,
-            Step::Climb => 3,
-            _ => return Err("移动目标已改变".into()),
-        }];
-        if scan == 0 {
-            return Err("未识别方向键".into());
+        if matches!(step, Step::Portal | Step::Drop) {
+            return Err("未确认传送或下跳按键时长".into());
         }
-        let distance = |point| crate::route::distance(room, target, point, step);
-        let timeout = if climb {
-            Duration::from_secs(5)
-        } else {
-            let d = distance(origin.0).ok_or("未确认移动距离")?;
-            if !long_step(room, target, origin.0, step, speed) {
-                self.press(&[scan], pulse_ms(d, speed))?;
-                return Ok(true);
-            }
-            Duration::from_secs_f64((d * 0.015).clamp(1., 12.))
-        };
         self.check()?;
-        let start = Instant::now();
-        let mut previous = origin;
-        let mut last_feedback = start;
-        let mut last_gain = start;
-        let mut measured = None;
-        let mut walk_speed = speed;
+        let scan = scans[0];
         emit(keyboard(scan, false))?;
-        let _held = Held(vec![keyboard(scan, true)]);
-        let gap = Duration::from_millis(650);
-        while start.elapsed() < timeout && last_feedback.elapsed() < gap {
-            sleep(Duration::from_millis(15));
+        let held = Held(vec![keyboard(scan, true)]);
+        loop {
+            sleep(Duration::from_millis(20));
             self.check()?;
-            let current = {
-                let track = feed.lock().unwrap();
-                if !valid(&track)
-                    || (!climb && !track.grounded)
-                    || track.place.map(|p| p.1) != Some(room)
-                {
-                    break;
-                }
-                let Some(value) = track.pos else { break };
-                value
-            };
-            if climb {
-                if crate::route::next(room, target, current.0) != Some(Step::Climb) {
-                    break;
-                }
-            } else {
-                let Some(d) = distance(current.0) else {
-                    break;
-                };
-                if brake(d, walk_speed, current.1.elapsed().as_secs_f64(), measured) {
-                    break;
-                }
+            let track = feed.lock().unwrap();
+            if !valid(&track)
+                || !track.listening
+                || !track.connected
+                || track.place.map(|p| p.1) != Some(room)
+            {
+                return Err(Interrupted.into());
             }
-            if current.1 <= previous.1 {
-                continue;
-            }
-            if current.1.elapsed() > gap {
+            if !motion.holding(track.pos, track.grounded)? {
                 break;
             }
-            let delta = (current.0).0 - (previous.0).0;
-            let gain = if climb {
-                (previous.0).1 - (current.0).1
-            } else if step == Step::Left {
-                -delta
-            } else {
-                delta
-            };
-            if gain < -1 {
-                break;
-            }
-            if gain > 1 {
-                last_gain = Instant::now();
-            } else if last_gain.elapsed() >= Duration::from_millis(1200) {
-                return Err("移动受阻，已保留进度".into());
-            }
-            let dt = current.1.duration_since(previous.1).as_secs_f64();
-            measured =
-                (!climb && previous.1 != origin.1 && gain > 1 && (0.02..=0.65).contains(&dt))
-                    .then(|| (f64::from(gain) / dt).min(500.));
-            if let Some(speed) = measured {
-                walk_speed = (walk_speed + speed) * 0.5;
-            }
-            last_feedback = Instant::now();
-            previous = current;
         }
+        motion.releasing();
+        drop(held);
         Ok(true)
     }
 }
@@ -643,20 +675,6 @@ mod tests {
         assert!(t.same(123usize as HWND, 55));
         assert!(!t.same(123usize as HWND, 44));
         assert!(!t.same(124usize as HWND, 55));
-    }
-    #[test]
-    fn hold_never_crosses_a_portal_or_changes_floor() {
-        use crate::route::Step::*;
-        assert!(long_step(0, 1, (280, 3), Right, 220.));
-        assert!(long_step(0, 1, (790, 3), Left, 220.));
-        assert!(!long_step(0, 1, (495, 3), Right, 220.));
-        assert!(!long_step(0, 1, (552, 3), Left, 220.));
-        assert!(!long_step(0, 1, (524, 3), Portal, 220.));
-        assert!(!long_step(0, 1, (250, -135), Right, 220.));
-        assert_eq!(pulse_ms(11., 500.), 40);
-        assert_eq!(pulse_ms(60., 220.), 221);
-        assert!(brake(42., 220., 0.06, Some(400.)));
-        assert!(!brake(42., 220., 0.06, None));
     }
     #[test]
     fn a_drag_does_not_yield_the_room_and_brief_socket_replacement_is_allowed() {

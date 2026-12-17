@@ -23,6 +23,11 @@ impl Connect {
             ..Self::default()
         }
     }
+    pub(super) fn arrows_sent(&mut self) {
+        if let Some(c) = &mut self.selecting {
+            c.at = Instant::now();
+        }
+    }
     pub(super) fn pending(&self) -> bool {
         self.selecting
             .as_ref()
@@ -124,7 +129,7 @@ impl Connect {
             if epoch != c.epoch {
                 return Err("选择频道时连接已变化".into());
             }
-            if c.at.elapsed() > Duration::from_secs(3) {
+            if c.selection_expired() {
                 // No Return was sent, so this does not consume a channel.
                 self.attempt = self.attempt.saturating_sub(1);
                 return self.retry(v.menu || v.channel.is_some());
@@ -223,11 +228,11 @@ mod tests {
         assert_eq!(read(&mut c, &field)?, Wait);
         assert_eq!(read(&mut c, &field)?, Wait);
         c.retry_at = None;
-        assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_RIGHT));
+        assert_eq!(read(&mut c, &selector(1, None))?, Arrows(VK_RIGHT, 1));
         c.selecting.as_mut().unwrap().at -= Duration::from_secs(4);
         assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_ESCAPE));
         c.retry_at = None;
-        assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_RIGHT));
+        assert_eq!(read(&mut c, &selector(1, None))?, Arrows(VK_RIGHT, 1));
         assert_eq!(read(&mut c, &selector(1, Some(2)))?, Key(VK_RETURN));
         c.selecting.as_mut().unwrap().at -= Duration::from_secs(8);
         assert_eq!(c.step(&field, true, false, None, 0)?, Wait);
@@ -251,13 +256,16 @@ mod tests {
             let target = ch % 40 + 1;
             let dir = if ch < 40 { VK_RIGHT } else { VK_LEFT };
             let mut at = ch;
-            assert_eq!(read(&mut c, &selector(ch, None))?, Key(dir));
+            assert_eq!(
+                read(&mut c, &selector(ch, None))?,
+                Arrows(dir, ch.abs_diff(target))
+            );
             assert_eq!(read(&mut c, &selector(ch, None))?, Wait);
             while at != target {
                 at = if at < target { at + 1 } else { at - 1 };
                 assert_eq!(
                     read(&mut c, &selector(ch, Some(at)))?,
-                    Key(if at == target { VK_RETURN } else { dir })
+                    if at == target { Key(VK_RETURN) } else { Wait }
                 );
             }
             assert_eq!(read(&mut c, &field)?, Wait);
@@ -273,11 +281,14 @@ mod tests {
         for next in 2..=4 {
             c.retry_at = None;
             assert_eq!(read(&mut c, &View::default())?, Key(VK_ESCAPE));
-            assert_eq!(read(&mut c, &selector(1, None))?, Key(VK_RIGHT));
+            assert_eq!(
+                read(&mut c, &selector(1, None))?,
+                Arrows(VK_RIGHT, next - 1)
+            );
             for at in 2..=next {
                 assert_eq!(
                     read(&mut c, &selector(1, Some(at)))?,
-                    Key(if at == next { VK_RETURN } else { VK_RIGHT })
+                    if at == next { Key(VK_RETURN) } else { Wait }
                 );
             }
             c.selecting.as_mut().unwrap().at -= Duration::from_secs(7);
@@ -294,7 +305,7 @@ mod tests {
         );
         assert_eq!(
             c.step(&selector(20, None), true, true, Some((20, 9)), 8)?,
-            Key(VK_RIGHT)
+            Arrows(VK_RIGHT, 1)
         );
         assert_eq!(
             c.step(&selector(20, Some(21)), true, true, Some((20, 9)), 8)?,
@@ -323,7 +334,7 @@ mod tests {
         assert_eq!(c.step(&v, true, true, None, 7)?, Key(VK_ESCAPE));
         assert_eq!(
             c.step(&selector(5, None), true, true, None, 7)?,
-            Key(VK_RIGHT)
+            Arrows(VK_RIGHT, 1)
         );
         assert!(!c.pending());
         assert_eq!(
