@@ -688,7 +688,7 @@ mod tests {
         let rules = std::sync::Arc::make_mut(&mut prices.rules);
         rules.exclude_enabled = true;
         rules.exclude_loot.insert(2020027);
-        assert_eq!(prices.value(&s.runs[0]).0, 0);
+        assert_eq!(prices.value(&s.runs[0], &s).0, 0.);
         s.segments[0].seen_kills = 1;
         s.segments[0].seen_drops.insert(4000019, 1);
         let events = uploads(&s, &prices);

@@ -406,7 +406,14 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
                 continue;
             }
             let gear = !used && id / 1000000 == 1;
-            let specialized = gear.then(|| book.legacy(id, row)).flatten();
+            let slots = gear.then(|| book.legacy_slots(id, row)).flatten();
+            // grind_replay.reprice_history preserves the recorded amount
+            // for equipment that cannot be reconstructed. A generic median
+            // would silently discard the original piece-specific value.
+            let complete = !gear || (row["stats"].is_array() && slots.is_some());
+            let specialized = slots
+                .filter(|_| complete)
+                .and_then(|n| book.legacy(id, row, n));
             if let Some((v, label)) = specialized {
                 report.gear_rows += 1;
                 report.gear_total += v;
@@ -417,19 +424,7 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
                     _ => {}
                 }
             }
-            let unit = book
-                .rules
-                .override_for(id, used)
-                .or(specialized)
-                .or_else(|| {
-                    if gear
-                        && (!row["stats"].is_array()
-                            || row.get("remaining_upgrades").is_some_and(Value::is_null))
-                    {
-                        return None;
-                    }
-                    book.price(id, used).map(|p| (p, "通用估值"))
-                });
+            let unit = specialized.or_else(|| if complete { book.quote(id, used) } else { None });
             if let (Some((v, label)), Some(n)) = (unit, row[qty].as_u64()) {
                 row[field] = json!(v * n as f64);
                 if !used {
@@ -442,9 +437,7 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
             }
             let value = row[field].as_f64().unwrap_or(0.);
             *total += value;
-            if !used
-                && (matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004))
-            {
+            if !used && crate::prices::basic_drop(id) {
                 basic += value
             }
         }
@@ -465,7 +458,7 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
     }
     if book.rules.performance.enabled {
         r["points"] = json!(book.rules.performance.points(
-            r["exp"].as_u64().unwrap_or(0),
+            r["exp"].as_i64().unwrap_or(0),
             r["mesos"].as_u64().unwrap_or(0),
             loot,
             basic,
@@ -1216,6 +1209,44 @@ mod tests {
             assert_eq!(report.boundary, count - expected);
             assert_eq!(rows[0]["exp"], 12);
         }
+    }
+    #[test]
+    fn pre_083_gear_requires_stats_and_evidence_of_remaining_slots() {
+        let mut book: Book = serde_json::from_value(json!({"items":{
+            "1000001":{"typical": 25.5},
+            "1000002":{"typical": 25.5,"upgrades":7}
+        }}))
+        .unwrap();
+        book.rules = Default::default();
+        let mut row = json!({"active_seconds":3600,"loot":[
+            {"item_id":1000001,"stats":[],"quantity":1,"value":100},
+            {"item_id":1000002,"stats":[],"remaining_upgrades":null,"quantity":1,"value":200},
+            {"item_id":1000002,"quantity":1,"value":300},
+            {"item_id":1000002,"stats":[],"quantity":1,"value":400},
+            {"item_id":1000001,"stats":[],"remaining_upgrades":0,"quantity":1,"value":500}
+        ]});
+        let mut report = Report::default();
+        reprice(&mut row, &book, &mut report);
+        assert_eq!(report.unpriced, 3);
+        for (i, amount) in [100, 200, 300].iter().enumerate() {
+            assert_eq!(row["loot"][i]["value"], *amount);
+        }
+        for i in [3usize, 4] {
+            assert_eq!(row["loot"][i]["value"], 25.5);
+            assert_eq!(row["loot"][i]["basis"], "成交中位");
+        }
+        assert_eq!(row["net"], 651);
+        assert_eq!(row["net_per_hour"], 651.);
+    }
+    #[test]
+    fn repriced_points_use_signed_experience_after_death() {
+        let mut book = Book::default();
+        std::sync::Arc::make_mut(&mut book.rules)
+            .performance
+            .enabled = true;
+        let mut row = json!({"exp":-15000,"active_seconds":60});
+        reprice(&mut row, &book, &mut Report::default());
+        assert_eq!(row["points"], -1.5);
     }
     #[test]
     fn repricing_does_not_apply_later_exclusions_or_erase_recorded_spending() {

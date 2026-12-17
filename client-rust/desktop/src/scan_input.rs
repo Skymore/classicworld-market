@@ -114,7 +114,7 @@ fn state(focused: bool, moving: bool, size: Point) -> Screen {
         Screen::Hidden
     } else if moving {
         Screen::Moving
-    } else if size != FULL && size != NATIVE {
+    } else if !scan_size(size) {
         Screen::Resize
     } else {
         Screen::Ready
@@ -289,7 +289,7 @@ impl Window {
                         Screen::Moving => "等待游戏窗口停稳".into(),
                         Screen::Disconnected => "等待游戏连接恢复".into(),
                         _ => format!(
-                            "游戏窗口为 {} × {}，恢复至 1366 × 768 或 1920 × 1080 后继续",
+                            "游戏窗口为 {} × {}，调整至 1024 × 600 至 8192 × 4320 后继续",
                             size.0, size.1
                         ),
                     })
@@ -312,7 +312,8 @@ impl Window {
         if (width as i32, height as i32) != self.size {
             return Err(Interrupted.into());
         }
-        Ok((data, width, height))
+        check_size(self.size, self.buying)?;
+        scan_frame(data, width, height)
     }
     pub(super) fn point(&self, x: i32, y: i32) -> Result<POINT> {
         self.check()?;
@@ -457,7 +458,7 @@ impl Window {
         let origin = point_on_screen(self.hwnd, 0, 0)?;
         Ok((p.x - origin.x, p.y - origin.y))
     }
-    fn verify_pointer(&self, at: Point) -> Result<()> {
+    pub(super) fn verify_pointer(&self, at: Point) -> Result<()> {
         let goal = self.point(at.0, at.1)?;
         let mut cursor = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut cursor) } == 0 || (cursor.x, cursor.y) != (goal.x, goal.y) {
@@ -528,8 +529,17 @@ impl Window {
             Action::Leave(_) if !self.buying => return self.leave_shop(exact),
             _ => (),
         }
-        // The purchaser reuses Leave for exact dialog controls. Its
-        // authorization and immediate timing checks are a separate path.
+        self.click_shop_checked(a, x, y, || Ok(()))
+    }
+    // The pointer may have spent up to three attempts settling. Revalidate
+    // the transaction after that wait, immediately before the press.
+    pub(super) fn click_shop_checked(
+        &self,
+        a: Action,
+        x: i32,
+        y: i32,
+        before_down: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         {
             let mut stable = false;
             for _ in 0..3 {
@@ -557,6 +567,7 @@ impl Window {
             if matches!(a, Action::Scroll(_)) {
                 return emit(mouse(MOUSEEVENTF_WHEEL, (-120i32) as u32));
             }
+            before_down()?;
             emit(mouse(MOUSEEVENTF_LEFTDOWN, 0))?;
             let release = Held(vec![mouse(MOUSEEVENTF_LEFTUP, 0)]);
             self.hold_for(48)?;
@@ -690,7 +701,8 @@ mod tests {
     fn recovery_never_arms_a_hidden_moving_or_unsupported_window() {
         assert_eq!(state(false, false, FULL), Screen::Hidden);
         assert_eq!(state(true, true, NATIVE), Screen::Moving);
-        assert_eq!(state(true, false, (1280, 720)), Screen::Resize);
+        assert_eq!(state(true, false, (1280, 720)), Screen::Ready);
+        assert_eq!(state(true, false, (1024, 599)), Screen::Resize);
         assert_eq!(state(true, false, NATIVE), Screen::Ready);
         assert_eq!(state(true, false, FULL), Screen::Ready);
     }

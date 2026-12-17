@@ -54,15 +54,38 @@ impl Stall {
         self.region = region;
         self
     }
-    fn map_to_client(&mut self, resized: bool) {
-        let (width, height) = if resized { (1366, 768) } else { (1920, 1080) };
+    fn map_to_client(&mut self, (width, height): Point) {
         let (sx, sy) = (f64::from(width) / 1920., f64::from(height) / 1080.);
         let x = |v: i32| (f64::from(v) * sx).round_ties_even() as i32;
         let y = |v: i32| (f64::from(v) * sy).round_ties_even() as i32;
         let scale = |[l, t, r, b]: Rect| [x(l), y(t), x(r), y(b)];
         self.position = (x(self.position.0), y(self.position.1));
         self.region = scale(self.region);
-        if self.coin {
+        if self.base {
+            // Exclude the owner's hitbox in physical pixels, after rounding
+            // both the stall and the visible strip into client coordinates.
+            let [l, _, r, _] = scale(self.bounds);
+            let [left, top, right, bottom] = self.region;
+            let center = f64::from(l + r) / 2.;
+            let exclusion = f64::from(r - l) * 0.22;
+            self.region = [
+                [
+                    left,
+                    top,
+                    right.min((center - exclusion).floor() as i32),
+                    bottom,
+                ],
+                [
+                    left.max((center + exclusion).ceil() as i32),
+                    top,
+                    right,
+                    bottom,
+                ],
+            ]
+            .into_iter()
+            .find(|&[a, t, b, u]| b - a >= 3 && u > t)
+            .unwrap_or_default();
+        } else if self.coin {
             let [l, t, r, b] = scale(self.bounds);
             let (ax, ay) = (x(self.anchor.0), y(self.anchor.1));
             let title = [
@@ -466,13 +489,21 @@ fn blur(mut p: Patch) -> Patch {
     Patch::from_pixels(p.w, p.h, p.rgb)
 }
 pub(super) struct Detector {
+    size: Point,
     coins: Vec<Coin>,
     houses: [Control; 3],
     dialogue: Control,
     partial: fragments::Fragments,
 }
 impl Detector {
-    pub fn new() -> Result<Self> {
+    pub fn set_size(&mut self, size: Point) -> Result<()> {
+        super::check_size(size, false)?;
+        // Learned base templates are always in reference pixels.
+        self.size = size;
+        Ok(())
+    }
+    pub fn for_client(size: Point) -> Result<Self> {
+        super::check_size(size, false)?;
         let mut coins = Vec::new();
         let templates = Vision::coin_images()
             .into_iter()
@@ -499,6 +530,7 @@ impl Detector {
             });
         }
         Ok(Self {
+            size,
             coins,
             houses: [
                 Control::new(asset!("house_pink_right_status_1920"), 126, 1)?,
@@ -567,10 +599,10 @@ impl Detector {
         learn: bool,
         expected: Option<Stall>,
     ) -> Result<Vec<Stall>> {
-        let resized = (raw.width, raw.height) == (1366, 768);
+        let resized = self.size != super::FULL;
         let data;
         let reference;
-        let f = if resized {
+        let f = if self.size == super::NATIVE {
             data = stall_match::reference(raw, 0.);
             reference = Rgba::new(&data, 1920, 1080)?;
             &reference
@@ -621,7 +653,7 @@ impl Detector {
         self.partial.inspect(f, complete, resized, learn, &mut out);
         // When rechecking one target, a fresh exact match already takes
         // precedence over both additional phases. They can only add houses.
-        if resized
+        if self.size == super::NATIVE
             && expected.is_none_or(|s| {
                 s.house
                     && !out
@@ -641,17 +673,17 @@ impl Detector {
         }
         out.sort_by_key(|p| (p.position.1.div_euclid(60), p.position.0));
         for p in &mut out {
-            p.map_to_client(resized);
+            p.map_to_client(self.size);
         }
         out.retain(|p| p.region[0] < p.region[2] && p.region[1] < p.region[3]);
         Ok(out)
     }
     fn reacquire(&mut self, f: &Rgba, expected: Stall) -> Result<Option<Stall>> {
-        let resized = (f.width, f.height) == (1366, 768);
-        if (resized || (f.width, f.height) == (1920, 1080)) && (expected.coin || !expected.single) {
+        let resized = self.size != super::FULL;
+        if expected.coin || !expected.single {
             let pixels;
             let reference;
-            let frame = if resized {
+            let frame = if self.size == super::NATIVE {
                 pixels = stall_match::reference(f, 0.);
                 reference = Rgba::new(&pixels, 1920, 1080)?;
                 &reference
@@ -695,7 +727,7 @@ impl Detector {
             if let Some(mut one) = matches.next() {
                 if matches.next().is_none() {
                     one.crowded = expected.crowded;
-                    one.map_to_client(resized);
+                    one.map_to_client(self.size);
                     return Ok(Some(one));
                 }
             }
@@ -837,6 +869,17 @@ mod tests {
             false,
             single,
         )
+    }
+    #[test]
+    fn client_strip_uses_rounded_bounds_and_never_crosses_owner() {
+        let mut base = Stall::new((750, 0), [733, 0, 934, 54], (833, 41), true, false, true)
+            .area([778, 34, 889, 48]);
+        base.base = true;
+        let mut obscured = base.area([813, 34, 866, 48]);
+        base.map_to_client((1600, 900));
+        assert_eq!(base.region, [648, 28, 657, 40]);
+        obscured.map_to_client((1600, 900));
+        assert_eq!(obscured.region, [0; 4]);
     }
     #[test]
     fn native_house_requires_two_hits_and_respects_preparing() {

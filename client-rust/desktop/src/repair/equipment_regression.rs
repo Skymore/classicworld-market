@@ -125,6 +125,95 @@ fn legacy_batch_comparison() -> Result<()> {
     Ok(())
 }
 
+// This third, test-only price control must not collapse multiple rolls
+// into one estimate. Require a single pickup in both summary sections
+// and a matching equipment fingerprint from both decoders.
+fn archived_gear_prices(saved: &Value, fresh: &Value) -> BTreeMap<u32, f64> {
+    fn unique(row: &Value, key: &str, id: u32) -> Option<()> {
+        let mut rows = row[key]
+            .as_array()?
+            .iter()
+            .filter(|v| item_id(v) == Some(id));
+        (rows.next()?["quantity"] == 1 && rows.next().is_none()).then_some(())
+    }
+    fn fingerprint(row: &Value) -> Option<(u8, BTreeMap<&str, i64>)> {
+        let slots = u8::try_from(row["remaining_upgrades"].as_u64()?).ok()?;
+        let mut stats = BTreeMap::new();
+        for stat in row["stats"].as_array()? {
+            let key = stat["key"].as_str()?.trim();
+            if key.is_empty() || stats.insert(key, stat["value"].as_i64()?).is_some() {
+                return None;
+            }
+        }
+        (!stats.is_empty()).then_some((slots, stats))
+    }
+    saved["loot"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|old| {
+            let id = item_id(old).filter(|id| id / 1_000_000 == 1)?;
+            for row in [saved, fresh] {
+                unique(row, "loot", id)?;
+                unique(row, "drops", id)?;
+            }
+            let new = fresh["loot"]
+                .as_array()?
+                .iter()
+                .find(|v| item_id(v) == Some(id))?;
+            if old["priced"] != true
+                || [old, new]
+                    .iter()
+                    .any(|v| v["kind"] != "loot" || v["excluded"] == true || v["estimated"] == true)
+                || fingerprint(old)? != fingerprint(new)?
+                || (!old["enhancements"].is_null() && old["enhancements"] != new["enhancements"])
+            {
+                return None;
+            }
+            let unit = old["unit"].as_f64()?;
+            (unit > 0. && unit <= 1e13 && Some(unit) == old["value"].as_f64()).then_some((id, unit))
+        })
+        .collect()
+}
+
+#[test]
+fn equipment_control_rejects_multiple_or_unverifiable_rolls() {
+    let row = json!({"drops":[{"item_id":1000001,"quantity":1}],"loot":[{
+        "item_id":1000001,"quantity":1,"unit":75,"value":75,"kind":"loot","priced":true,
+        "remaining_upgrades":0,"stats":[{"key":"str","value":1},{"key":"dex","value":2}]
+    }]});
+    let mut current = row.clone();
+    current["loot"][0]["stats"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    current["loot"][0]["unit"] = json!(88);
+    assert_eq!(
+        archived_gear_prices(&row, &current),
+        [(1000001, 75.)].into()
+    );
+    for key in ["stats", "remaining_upgrades"] {
+        let mut incomplete = current.clone();
+        incomplete["loot"][0][key] = Value::Null;
+        assert!(archived_gear_prices(&row, &incomplete).is_empty());
+    }
+    let mut changed = current.clone();
+    changed["loot"][0]["stats"][0]["value"] = json!(3);
+    assert!(archived_gear_prices(&row, &changed).is_empty());
+    current["loot"]
+        .as_array_mut()
+        .unwrap()
+        .push(row["loot"][0].clone());
+    assert!(archived_gear_prices(&row, &current).is_empty());
+}
+
+#[derive(Default, Debug)]
+struct ArchiveGroup {
+    runs: usize,
+    gear: usize,
+    net_changes: [usize; 3],
+}
+
 #[test]
 #[ignore = "requires an explicitly supplied idle private history and recordings"]
 fn legacy_chart_comparison() -> Result<()> {
@@ -155,6 +244,8 @@ fn legacy_chart_comparison() -> Result<()> {
     let mut samples = BTreeMap::<&str, (usize, usize)>::new();
     let mut recorded = BTreeMap::<&str, (usize, usize)>::new();
     let mut changed_runs = BTreeMap::<&str, (usize, usize)>::new();
+    let mut archived = BTreeMap::<&str, (usize, usize, usize)>::new();
+    let mut groups = BTreeMap::<&str, ArchiveGroup>::new();
     for (i, row) in rows
         .iter()
         .enumerate()
@@ -218,6 +309,34 @@ fn legacy_chart_comparison() -> Result<()> {
             }
         }
         let control = crate::details::row(&rebuilt, &s, &book, "ended", None, rebuilt.last);
+        let original = &original_rows[i];
+        // An old reprice updated units but did not repaint the timeline.
+        // This takes precedence over any earlier full replay marker.
+        let group = groups
+            .entry(if !original["repriced"].is_null() {
+                "repriced"
+            } else if !original["replay_version"].is_null() {
+                "replayed"
+            } else {
+                "unknown"
+            })
+            .or_default();
+        let gear = archived_gear_prices(original, &fresh);
+        let verified = if gear.is_empty() {
+            None
+        } else {
+            std::sync::Arc::make_mut(&mut book.rules)
+                .loot_prices
+                .extend(&gear);
+            Some(crate::details::row(
+                &rebuilt,
+                &s,
+                &book,
+                "ended",
+                None,
+                rebuilt.last,
+            ))
+        };
         book.rules = original_rules;
         for key in ["exp", "net", "mesos", "cost", "basic", "other"] {
             let (Some(old), Some(new)) = (
@@ -242,10 +361,29 @@ fn legacy_chart_comparison() -> Result<()> {
             let changes = changed_runs.entry(key).or_default();
             changes.0 += usize::from(matched(new) != old.len().max(new.len()));
             changes.1 += usize::from(matched(same_prices) != old.len().max(same_prices.len()));
+            let with_gear = verified.as_ref().unwrap_or(&control)["timeline"][key]
+                .as_array()
+                .ok_or("missing archive comparison")?;
+            let entry = archived.entry(key).or_default();
+            entry.0 += old.len().max(with_gear.len());
+            entry.1 += matched(with_gear);
+            entry.2 += usize::from(matched(with_gear) != old.len().max(with_gear.len()));
+            if key == "net" {
+                group.runs += 1;
+                group.gear += gear.len();
+                for (count, line) in group
+                    .net_changes
+                    .iter_mut()
+                    .zip([new, same_prices, with_gear])
+                {
+                    *count += usize::from(matched(line) != old.len().max(line.len()));
+                }
+            }
         }
     }
     assert!(hash()? == original, "source database changed during replay");
     assert!(tested > 0);
+    println!("archived_gear=(points,equal,changed_runs) {archived:?} net_changes=(current,saved,archived_gear) {groups:?}");
     println!(
         "frames={} matched={tested} segments={count:?} chart={samples:?} saved_unit_prices={recorded:?} changed_runs=(current,saved) {changed_runs:?}",
         s.frames

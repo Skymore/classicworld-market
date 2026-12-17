@@ -24,14 +24,42 @@ struct Shell {
 thread_local! {static SHELL:RefCell<Shell>=RefCell::new(Shell::default());}
 static LIVE: Mutex<Option<std::sync::Arc<Value>>> = Mutex::new(None);
 static UPLOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
+struct RoomProgress {
+    place: Option<(u8, u8)>,
+    visited: usize,
+    at: Option<f64>,
+}
+impl RoomProgress {
+    fn confirm(&mut self, place: (u8, u8), visited: usize, now: f64) {
+        if self.place != Some(place) || self.visited != visited {
+            self.place = Some(place);
+            self.visited = visited;
+            self.at = Some(now);
+        }
+    }
+}
+pub fn room_progress(place: (u8, u8), visited: usize) {
+    COUNTS
+        .lock()
+        .unwrap()
+        .room
+        .confirm(place, visited, crate::now());
+}
+#[derive(Default, Clone, Copy)]
 struct Scans {
+    room: RoomProgress,
     pending: usize,
     shops: usize,
     items: usize,
     last: Option<f64>,
 }
 static COUNTS: Mutex<Scans> = Mutex::new(Scans {
+    room: RoomProgress {
+        place: None,
+        visited: 0,
+        at: None,
+    },
     pending: 0,
     shops: 0,
     items: 0,
@@ -344,6 +372,7 @@ pub fn begin(id: usize) {
     SHELL.with_borrow_mut(|s| {
         s.last = id;
         if matches!(id, 9 | 10 | 14 | 20) {
+            COUNTS.lock().unwrap().room = RoomProgress::default();
             s.scan_status.clear();
             s.paused = false;
             s.terminal = None;
@@ -446,7 +475,8 @@ fn state(h: HWND) -> Value {
     let background = crate::collector::active();
     let live = LIVE.lock().unwrap();
     let v = live.as_deref().unwrap_or(&Value::Null);
-    let c = COUNTS.lock().unwrap();
+    // Release before reading the selected feed. Upload notifications also take COUNTS.
+    let c = *COUNTS.lock().unwrap();
     SHELL.with_borrow(|s| {
         let scan = matches!(running, Some(9 | 10 | 14 | 20));
         let connected = (background || running==Some(18)) && v["connected"] == true
@@ -473,8 +503,8 @@ fn state(h: HWND) -> Value {
             "mode":if s.manual{"manual"}else{"scan"},
             "message":if scan&&!s.scan_status.is_empty(){Some(json!(s.scan_status))}else{s.events.front().map(|e|e["text"].clone())},
             "room":room,"channel":channel,
-            "visited":c.shops,"pending_uploads":pending,
-            "last_progress_at":c.last,"last_shop_at":c.last,
+            "visited":c.room.visited,"pending_uploads":pending,
+            "last_progress_at":c.room.at,"last_shop_at":c.last,
             "uploaded":UPLOADED.load(std::sync::atomic::Ordering::Relaxed),
             "run_shops":c.shops,
             "run_items":c.items,
@@ -868,6 +898,11 @@ fn run_control(a: &str) -> Result<Value> {
     }
     Ok(json!(true))
 }
+// Only stop jobs controlled by the scan page. A stale WebView event must
+// never cancel a repair, an install or a newly selected offline file.
+fn scan_stop_target(job: Option<usize>, pause: bool) -> bool {
+    job == Some(14) || (!pause && matches!(job, Some(1 | 3 | 9 | 10 | 18 | 20)))
+}
 pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> Result<Value> {
     if web::testing()
         && !matches!(
@@ -980,6 +1015,10 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             });
         }
         ("command", "start" | "resume") => {
+            let paused = SHELL.with_borrow(|s| s.paused);
+            if ui::job() == Some(14) || (name == "resume") != paused {
+                return Ok(state(h));
+            }
             if ui::job().is_some() {
                 return Err("请等待当前任务结束".into());
             }
@@ -994,15 +1033,26 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
             }
         }
         ("command", "pause" | "stop") => {
-            if name == "stop" || ui::job() == Some(14) {
+            let job = ui::job();
+            let pause = name == "pause" && !ui::scan_update_pending();
+            let stop_job = scan_stop_target(job, pause);
+            if name == "stop" && crate::diagnostics::active() {
+                crate::diagnostics::stop(h);
+            }
+            if stop_job || (!pause && SHELL.with_borrow(|s| s.paused)) {
                 SHELL.with_borrow_mut(|s| {
-                    s.paused = name == "pause";
-                    if !s.paused {
+                    s.paused = pause;
+                    if !pause {
                         s.terminal = Some("stopped");
                         s.scan_status.clear();
                     }
                 });
-                ui::action(h, 7)
+                if stop_job {
+                    ui::action(h, 7)
+                } else {
+                    crate::scan_guard::cancel();
+                    notice("已停止扫描");
+                }
             }
         }
         #[cfg(feature = "internal-tools")]
@@ -1091,6 +1141,30 @@ mod tests {
             "未完成    连接中断"
         );
         SHELL.with_borrow(|s| assert_eq!(s.terminal, Some("error")));
+    }
+    #[test]
+    fn stale_scan_commands_do_not_cancel_offline_and_update_jobs() {
+        for job in [None, Some(2), Some(6), Some(16), Some(19)] {
+            assert!(!scan_stop_target(job, false));
+            assert!(!scan_stop_target(job, true));
+        }
+        for id in [1, 3, 9, 10, 14, 18, 20] {
+            assert!(scan_stop_target(Some(id), false));
+            assert_eq!(scan_stop_target(Some(id), true), id == 14);
+        }
+    }
+    #[test]
+    fn room_counts_and_progress_are_independent_of_background_uploads() {
+        let mut s = Scans::default();
+        s.room.confirm((2, 11), 4, 10.);
+        s.observed(8, 12.);
+        s.room.confirm((2, 11), 4, 13.);
+        assert_eq!(
+            (s.room.visited, s.room.at, s.last),
+            (4, Some(10.), Some(12.))
+        );
+        s.room.confirm((3, 11), 0, 14.);
+        assert_eq!((s.room.visited, s.room.at, s.shops), (0, Some(14.), 1));
     }
     #[test]
     fn shop_totals_span_rooms_uploads_and_mode_changes() {

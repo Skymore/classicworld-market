@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     buyer::{self, Order, Trade},
-    route::Feed,
+    route::{Feed, Ticket, Track, Visitor},
     Result,
 };
 use market_core::reader::{Rgba, RgbaBuf};
@@ -64,17 +64,68 @@ fn receipt(a: &Position, b: &Position, o: &Order) -> bool {
             _ => false,
         }
 }
+// A sold-out visitor shop may close before the inventory update. The parser
+// clears the listing in this case; a missing listing alone proves nothing.
+// This path is usable *only* after payment, never to authorize another input.
+fn closed_receipt(
+    track: &Track,
+    ticket: Ticket,
+    packet: &Value,
+    item: u32,
+    before: &Position,
+    order: &Order,
+) -> bool {
+    track.connected
+        && track.listening
+        && track.listing.is_null()
+        && track
+            .last
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(5))
+        && at_place(packet, track.place)
+        && matches!(track.visitor(ticket), Ok(Some(Visitor::Closed)))
+        && position(&track.bag, item).is_some_and(|after| receipt(before, &after, order))
+}
+fn twice_clear(count: &mut u8, clear: bool) -> bool {
+    *count = if clear { count.saturating_add(1) } else { 0 };
+    *count >= 2
+}
 struct Visit<'a> {
     feed: &'a Feed,
     epoch: u64,
     shops: u64,
     packet: Value,
     window: &'a Window,
+    visitor: Option<Ticket>,
+    vision: &'a super::Vision,
 }
 impl Visit<'_> {
+    fn sold_out(&self, item: u32, before: &Position, order: &Order) -> Result<bool> {
+        let Some(ticket) = self.visitor else {
+            return Ok(false);
+        };
+        let confirmed = || {
+            self.feed
+                .lock()
+                .is_ok_and(|r| closed_receipt(&r, ticket, &self.packet, item, before, order))
+        };
+        if !confirmed() {
+            return Ok(false);
+        }
+        self.window.check()?;
+        let (data, w, h) = pixels(self.window.hwnd)?;
+        if (w, h) != (1920, 1080) {
+            return Ok(false);
+        }
+        let frame = Rgba::new(&data, w, h)?;
+        Ok(self.vision.owner.locate(&frame).is_empty()
+            && self.vision.leave.locate(&frame).is_empty()
+            && confirmed())
+    }
     fn read(&self, item: u32) -> Option<Position> {
         let r = self.feed.lock().ok()?;
         if r.fault
+            || !r.listening
+            || !r.connected
             || r.epoch != self.epoch
             || r.shops != self.shops
             || r.listing != self.packet
@@ -103,7 +154,27 @@ enum Stage {
     Total,
     Submitted,
 }
-#[derive(PartialEq, Debug)]
+#[derive(Debug, PartialEq)]
+enum Paid {
+    InShop,
+    AutoClosed,
+}
+fn remaining_after_purchase(
+    result: Result<Paid>,
+    candidates: Vec<(usize, String, u64, u32)>,
+    index: usize,
+    seen: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    // An automatic close after a verified payment is not evidence that
+    // *other* matching rows sold out. A fresh visit must verify them again.
+    result?;
+    Ok(candidates
+        .into_iter()
+        .filter(|(i, k, _, _)| *i > index && !seen.contains(k))
+        .map(|(_, k, _, _)| k)
+        .collect())
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Decision {
     Wait,
     Select,
@@ -113,6 +184,28 @@ enum Decision {
     Confirm,
     Equipment,
     Reject,
+}
+fn before_press(
+    expected: (Decision, usize),
+    actual: (Decision, usize),
+    submitted: &mut bool,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if *submitted || expected != actual {
+        return Err("购买界面已变化，停止购买".into());
+    }
+    let payment = match expected.0 {
+        Decision::Select | Decision::Buy | Decision::Accept => false,
+        Decision::Confirm | Decision::Equipment => true,
+        _ => return Err("购买步骤无效".into()),
+    };
+    verify()?;
+    // From here on even a failed OS call may have sent the press. Unknown
+    // results must stop the run and can only be settled, never retried.
+    if payment {
+        *submitted = true;
+    }
+    Ok(())
 }
 fn step(
     stage: &mut Stage,
@@ -165,6 +258,12 @@ fn step(
     }
 }
 const MAX_VISIT_PURCHASES: u8 = 8;
+fn affordable(row: &Value, qty: u64, balance: u64, reserve: u64) -> u64 {
+    let Some(price) = row["price"].as_u64().filter(|p| *p > 0) else {
+        return 0;
+    };
+    qty.min(balance.saturating_sub(reserve) / price)
+}
 fn at_place(packet: &Value, place: Option<(u8, u8)>) -> bool {
     place.is_some_and(|(ch, room)| {
         (1..=40).contains(&ch)
@@ -243,6 +342,17 @@ impl<'a> Purchaser<'a> {
     pub(super) fn pending(&self) -> bool {
         self.revisit.is_some()
     }
+    fn observed_shop(&mut self, shops: u64) {
+        if self.checked != shops {
+            // An additional receipt for a verified reopening has fresh
+            // pages, but still belongs to the same checked stall.
+            if self.revisit.is_none() {
+                self.trade.checked.fetch_add(1, Ordering::Release);
+            }
+            self.checked = shops;
+            self.pages.clear();
+        }
+    }
     /// A completed order may close the visitor window automatically.
     /// Wait for two clear frames; never repeat an input for the old listing.
     pub(super) fn after_purchase(
@@ -308,23 +418,24 @@ impl<'a> Purchaser<'a> {
         feed: &Feed,
         shops: u64,
         epoch: u64,
-        f: &Rgba,
+        (f, vision): (&Rgba, &super::Vision),
         point: Point,
     ) -> Result<bool> {
         if !self.trade.valid() || self.revisit.as_ref().is_some_and(|r| r.clear < 2) {
             return Ok(false);
         }
-        if self.checked != shops {
-            self.trade.checked.fetch_add(1, Ordering::Release);
-            self.checked = shops;
-            self.pages.clear();
-        }
-        let packet = {
+        let (packet, visitor) = {
             let r = feed.lock().unwrap();
-            if r.fault || r.epoch != epoch || r.shops != shops || !at_place(&r.listing, r.place) {
+            if r.fault
+                || !r.listening
+                || !r.connected
+                || r.epoch != epoch
+                || r.shops != shops
+                || !at_place(&r.listing, r.place)
+            {
                 return Ok(false);
             }
-            r.listing.clone()
+            (r.listing.clone(), r.open_visitor())
         };
         if packet["complete"] != true
             || packet["shop_id"].as_u64().is_none()
@@ -344,6 +455,7 @@ impl<'a> Purchaser<'a> {
         let Some(items) = packet["items"].as_array().filter(|_| fresh) else {
             return Ok(false);
         };
+        self.observed_shop(shops);
         if self.trade.recent_only
             && !self
                 .trade
@@ -355,7 +467,7 @@ impl<'a> Purchaser<'a> {
             return Ok(false);
         }
         let funds = self.trade.funds(self.spent);
-        let candidates = items
+        let mut candidates = items
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
@@ -387,6 +499,19 @@ impl<'a> Purchaser<'a> {
         let Some(page) = self.reader.read(&canvas.view(), &packet) else {
             return Ok(false);
         };
+        // A matching first row can be over the character's available
+        // balance even when the run still has funds. Keep checking later
+        // rows on this page and beyond. The packet balance must still
+        // agree with the screen before requesting a reservation.
+        candidates.retain_mut(|(i, _, qty, _)| {
+            *qty = affordable(
+                &items[*i],
+                *qty,
+                page.balance,
+                self.trade.limits.reserve_mesos,
+            );
+            *qty > 0
+        });
         let later = candidates
             .iter()
             .any(|(i, _, _, _)| *i >= page.offset + page.rows.len());
@@ -405,7 +530,12 @@ impl<'a> Purchaser<'a> {
                 && self.trade.valid()
             {
                 let current = feed.lock().unwrap();
-                if current.epoch != epoch || current.listing != packet {
+                if current.fault
+                    || !current.listening
+                    || !current.connected
+                    || current.epoch != epoch
+                    || current.listing != packet
+                {
                     return Ok(false);
                 }
                 drop(current);
@@ -422,15 +552,13 @@ impl<'a> Purchaser<'a> {
             epoch,
             shops,
             packet,
+            visitor,
+            vision,
         };
         let Some(before) = v.read(item).filter(|b| b.money == page.balance) else {
             return Ok(false);
         };
-        let qty = qty.min(
-            before.money.saturating_sub(self.trade.limits.reserve_mesos)
-                / row["price"].as_u64().ok_or("价格无效")?,
-        );
-        if qty == 0 {
+        if affordable(&row, qty, before.money, self.trade.limits.reserve_mesos) != qty {
             return Ok(false);
         }
         if self.seen.len() >= 50000 {
@@ -443,6 +571,17 @@ impl<'a> Purchaser<'a> {
             return Ok(candidates.iter().any(|(_, k, _, _)| !self.seen.contains(k)));
         };
         let pending = self.trade.prepare(&o)?;
+        if !self.trade.valid()
+            || o.deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1)
+        {
+            let reason = if self.trade.valid() {
+                "timeout"
+            } else {
+                "stopped"
+            };
+            self.trade.settle(pending, "not_bought", reason)?;
+            return Err("授权已过期或订单剩余时间不足，未提交购买".into());
+        }
         let mut submitted = false;
         let result = self.attempt(&v, item, index, &o, &before, &mut submitted);
         let status = if result.is_ok() {
@@ -452,12 +591,11 @@ impl<'a> Purchaser<'a> {
         } else {
             "not_bought"
         };
-        let reason = if result.is_ok() {
-            ""
-        } else if submitted {
-            "receipt_unverified"
-        } else {
-            "listing_unverified"
+        let reason = match &result {
+            Ok(Paid::InShop) => "",
+            Ok(Paid::AutoClosed) => "shop_closed",
+            Err(_) if submitted => "receipt_unverified",
+            Err(_) => "listing_unverified",
         };
         if submitted {
             self.spent += o.total;
@@ -469,15 +607,10 @@ impl<'a> Purchaser<'a> {
             recent.truncate(20)
         }
         self.trade.settle(pending, status, reason)?;
-        result?;
+        let remaining = remaining_after_purchase(result, candidates, index, &self.seen)?;
         // Never overwrite a concurrently received listing. Re-evaluate the
         // remaining rows against the new packet, limits and budget on re-entry.
         let bought = self.revisit.as_ref().map_or(1, |r| r.bought + 1);
-        let remaining = candidates
-            .into_iter()
-            .filter(|(i, k, _, _)| *i > index && !self.seen.contains(k))
-            .map(|(_, k, _, _)| k)
-            .collect();
         self.revisit = Some(Revisit {
             previous: v.packet,
             epoch,
@@ -498,30 +631,22 @@ impl<'a> Purchaser<'a> {
         o: &Order,
         before: &Position,
         submitted: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<Paid> {
         let mut stage = Stage::Select;
+        let mut closed = 0;
         let equipment = item / 1_000_000 == 1;
         let check = || -> Result<()> {
             if !self.trade.valid()
                 || Instant::now() >= o.deadline
+                || o.total > self.trade.limits.order(self.trade.budget, self.spent)
+                || o.total > before.money.saturating_sub(self.trade.limits.reserve_mesos)
                 || v.read(item).as_ref() != Some(before)
             {
                 return Err("授权、店铺或余额已变化，停止购买".into());
             }
             v.window.check()
         };
-        loop {
-            if *submitted {
-                if v.read(item).is_some_and(|after| receipt(before, &after, o)) {
-                    return Ok(());
-                }
-                if Instant::now() >= o.deadline || !self.trade.valid() {
-                    return Err("付款回执不完整，已停止，未重试".into());
-                }
-                sleep(Duration::from_millis(120));
-                continue;
-            }
-            check()?;
+        let observe = |stage: &mut Stage| -> Result<(Decision, usize)> {
             let bytes = v.frame()?;
             let frame = bytes.view();
             let dialog = self.reader.prompt(&frame);
@@ -537,9 +662,48 @@ impl<'a> Purchaser<'a> {
                 let row = p.rows.get(screen).filter(|r| r.0).ok_or("当前行不可购买")?;
                 selected = row.1;
             }
-            let action = step(&mut stage, dialog, selected, o, equipment);
+            Ok((step(stage, dialog, selected, o, equipment), screen))
+        };
+        loop {
+            if *submitted {
+                if v.read(item).is_some_and(|after| receipt(before, &after, o)) {
+                    return Ok(Paid::InShop);
+                }
+                if twice_clear(&mut closed, v.sold_out(item, before, o)?) {
+                    return Ok(Paid::AutoClosed);
+                }
+                if Instant::now() >= o.deadline || !self.trade.valid() {
+                    return Err("付款回执不完整，已停止，未重试".into());
+                }
+                sleep(Duration::from_millis(120));
+                continue;
+            }
             check()?;
-            let click = |x, y| v.window.act(Action::Leave((x + 277, y + 156)));
+            let mut previous = stage;
+            let (action, screen) = observe(&mut stage)?;
+            check()?;
+            let mut click = |x: i32, y: i32| {
+                let (x, y) = (x + 277, y + 156);
+                if !v.window.buying
+                    || v.window.target.is_none()
+                    || v.window.size != super::FULL
+                    || !(1..super::FULL.0 - 1).contains(&x)
+                    || !(1..super::FULL.1 - 1).contains(&y)
+                {
+                    return Err("购买窗口或坐标无效".into());
+                }
+                v.window
+                    .click_shop_checked(Action::Leave((x, y)), x, y, || {
+                        before_press((action, screen), observe(&mut previous)?, submitted, || {
+                            check()?;
+                            v.window.verify_pointer((x, y))?;
+                            if Instant::now() >= o.deadline || !self.trade.valid() {
+                                return Err("购买授权已结束".into());
+                            }
+                            Ok(())
+                        })
+                    })
+            };
             match action {
                 Decision::Select => click(535, 321 + 40 * screen as i32)?,
                 Decision::Buy => click(604, 252)?,
@@ -555,21 +719,19 @@ impl<'a> Purchaser<'a> {
                         ) {
                             return Err("数量框已消失".into());
                         }
+                        check()?;
                         v.window.act(Action::Key(key))?
                     }
                 }
                 Decision::Accept => click(735, 423)?,
-                Decision::Confirm | Decision::Equipment => {
-                    *submitted = true;
-                    click(
-                        735,
-                        if action == Decision::Equipment {
-                            411
-                        } else {
-                            421
-                        },
-                    )?
-                }
+                Decision::Confirm | Decision::Equipment => click(
+                    735,
+                    if action == Decision::Equipment {
+                        411
+                    } else {
+                        421
+                    },
+                )?,
                 Decision::Reject => return Err("购买界面、数量或总价无法确认，停止扫货".into()),
                 Decision::Wait => {}
             }
@@ -594,6 +756,23 @@ mod tests {
             clear: 0,
             misses: 0,
         }
+    }
+    #[test]
+    fn available_balance_skips_unaffordable_rows_and_never_expands_a_grant() {
+        let rows = json!([{"price":101},{"price":50},{"price":1},{"price":0},{}]);
+        let selected: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                let n = affordable(row, 5, 150, 50);
+                (n > 0).then_some((idx, n))
+            })
+            .collect();
+        assert_eq!(selected, [(1, 2), (2, 5)]);
+        assert_eq!(affordable(&rows[1], 1, 150, 50), 1);
+        assert_eq!(affordable(&rows[2], 5, 5, 10), 0);
     }
     #[test]
     fn reentry_requires_same_stall_new_receipt_and_unattempted_rows() {
@@ -664,6 +843,16 @@ mod tests {
             Ok(json!({"lease":"a".repeat(43),"expires_in":30}))
         })?;
         let mut purchaser = Purchaser::new(&t)?;
+        purchaser.observed_shop(7);
+        purchaser.observed_shop(7);
+        purchaser.pages.insert(3);
+        purchaser.revisit = Some(ticket());
+        purchaser.observed_shop(8);
+        assert_eq!(t.checked.load(Ordering::Acquire), 1);
+        assert!(purchaser.pages.is_empty());
+        purchaser.closed_without_purchase();
+        purchaser.observed_shop(9);
+        assert_eq!(t.checked.load(Ordering::Acquire), 2);
         for bought in [1, MAX_VISIT_PURCHASES] {
             let mut plan = Plan::new(false);
             let mut item = ticket();
@@ -726,6 +915,103 @@ mod tests {
                 Decision::Reject
             )
         }
+    }
+    #[test]
+    fn final_press_requires_same_action_row_and_active_authorization() -> Result<()> {
+        let mut submitted = false;
+        for a in [Decision::Select, Decision::Buy, Decision::Accept] {
+            before_press((a, 1), (a, 1), &mut submitted, || Ok(()))?;
+            assert!(!submitted);
+        }
+        let expected = (Decision::Confirm, 0);
+        for changed in [
+            (Decision::Confirm, 1),
+            (Decision::Reject, 0),
+            (Decision::Equipment, 0),
+        ] {
+            assert!(before_press(expected, changed, &mut submitted, || Ok(())).is_err());
+            assert!(!submitted);
+        }
+        for reason in ["timeout", "stopped", "disconnected"] {
+            assert!(
+                before_press(expected, expected, &mut submitted, || Err(reason.into())).is_err()
+            );
+            assert!(!submitted);
+        }
+        for a in [Decision::Confirm, Decision::Equipment] {
+            let mut sent = false;
+            before_press((a, 0), (a, 0), &mut sent, || Ok(()))?;
+            assert!(sent);
+            assert!(before_press((a, 0), (a, 0), &mut sent, || Ok(())).is_err());
+            assert!(sent);
+        }
+        Ok(())
+    }
+    #[test]
+    fn verified_auto_close_keeps_untried_later_rows_but_unknown_never_reopens() -> Result<()> {
+        let candidates = vec![
+            (0, "before".to_owned(), 1, 2000000),
+            (1, "bought".to_owned(), 1, 2000001),
+            (2, "next".to_owned(), 1, 2000002),
+            (3, "attempted".to_owned(), 1, 2000003),
+        ];
+        let seen = HashSet::from(["bought".to_owned(), "attempted".to_owned()]);
+        for paid in [Paid::InShop, Paid::AutoClosed] {
+            assert_eq!(
+                remaining_after_purchase(Ok(paid), candidates.clone(), 1, &seen)?,
+                HashSet::from(["next".to_owned()])
+            );
+        }
+        assert!(remaining_after_purchase(Err("unknown".into()), candidates, 1, &seen).is_err());
+        Ok(())
+    }
+    #[test]
+    fn sold_out_receipt_needs_same_visitor_inventory_and_two_clear_frames() {
+        let mut t = Track::default();
+        t.enter("buyer", Some((1, 80002002)), true);
+        t.connected = true;
+        t.listening = true;
+        t.last = Some(Instant::now());
+        let mut open = [0; 21];
+        open[..3].copy_from_slice(&[0x7a, 5, 2]);
+        open[18] = 1;
+        open[20] = 65;
+        t.shop_signal(&open);
+        t.shops += 1;
+        let packet =
+            json!({"complete":true,"items":[{"slot":1}],"location":{"channel":1,"room":2}});
+        t.listing = packet.clone();
+        t.shop_signal(&[0x7b, 5, 0, 0, 0, 0, 1, 0]);
+        let ticket = t.open_visitor().unwrap();
+        let before = Position {
+            revision: 1,
+            money: 1000,
+            qty: Some(1),
+        };
+        let paid = |t: &Track| closed_receipt(t, ticket, &packet, 2000000, &before, &order());
+        t.bag = json!({"mesos":850,"revision":2,"categories":[2],"items":[{"item_id":2000000,"quantity":7}]});
+        assert!(!paid(&t));
+        t.shop_signal(&[0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(paid(&t));
+        let mut count = 0;
+        assert!(!twice_clear(&mut count, paid(&t)));
+        assert!(!twice_clear(&mut count, false));
+        assert!(!twice_clear(&mut count, paid(&t)));
+        assert!(twice_clear(&mut count, paid(&t)));
+        t.bag["items"][0]["quantity"] = 6.into();
+        assert!(!paid(&t));
+        t.bag["items"][0]["quantity"] = 7.into();
+        t.bag["mesos"] = 849.into();
+        assert!(!paid(&t));
+        t.bag["mesos"] = 850.into();
+        t.connected = false;
+        assert!(!paid(&t));
+        t.connected = true;
+        assert!(paid(&t));
+        t.receipt_gap();
+        assert!(!paid(&t));
+        t.enter("reconnected", Some((1, 80002002)), true);
+        assert!(!paid(&t));
     }
     #[test]
     fn receipt_needs_exact_stock_and_debit() {

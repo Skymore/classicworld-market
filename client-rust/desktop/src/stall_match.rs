@@ -195,8 +195,8 @@ impl Pattern {
 }
 
 // Two-pass cubic interpolation, using pixel-centre coordinates like the
-// original scanner's Image.Resampling.BICUBIC. Only the proven native client
-// size needs conversion. No interpolation is performed on purchase frames.
+// original scanner's Image.Resampling.BICUBIC. When reducing an image,
+// widen the interpolation support proportionally for anti-aliasing.
 fn axis<const N: usize>(from: usize, to: usize, offset: f64) -> Vec<[(usize, i32); N]> {
     let scale = (from as f64 / to as f64).max(1.);
     debug_assert!(N as f64 >= 4. * scale);
@@ -226,8 +226,13 @@ fn axis<const N: usize>(from: usize, to: usize, offset: f64) -> Vec<[(usize, i32
         .collect()
 }
 pub(super) fn reference(f: &Rgba, dy: f64) -> Vec<u8> {
-    debug_assert_eq!((f.width, f.height), (1366, 768));
-    resize::<4, 1920>(f, 1080, dy)
+    if f.width <= 1920 && f.height <= 1080 {
+        resize::<4, 1920>(f, 1080, dy)
+    } else if f.width <= 3840 && f.height <= 2160 {
+        resize::<8, 1920>(f, 1080, dy)
+    } else {
+        resize::<18, 1920>(f, 1080, dy)
+    }
 }
 pub(super) fn field(f: &Rgba) -> Vec<u8> {
     resize::<8, 960>(f, 540, 0.)

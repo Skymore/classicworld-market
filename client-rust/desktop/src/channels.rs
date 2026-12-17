@@ -104,7 +104,7 @@ impl Tour {
                     && (600..=4320).contains(&v.size.1)
                     && v.points
                         .iter()
-                        .all(|&(x, y)| (0..1920).contains(&x) && (0..1080).contains(&y))
+                        .all(|&(x, y)| (0..v.size.0).contains(&x) && (0..v.size.1).contains(&y))
             })
             && (!self.returning || self.channel <= 6)
     }
@@ -228,6 +228,10 @@ fn visits_are_scoped_and_old_checkpoints_still_load() -> Result<()> {
     assert!(restored.valid());
     assert_eq!(restored.visited(size), points);
     assert!(restored.visited((1366, 768)).is_empty());
+    restored.checkpoint((2560, 1440), &[(2400, 1200)])?;
+    assert!(restored.valid());
+    assert_eq!(restored.visited((2560, 1440)), [(2400, 1200)]);
+    restored.checkpoint(size, &points)?;
     restored.room = 2;
     assert!(restored.visited(size).is_empty());
     restored.room = 1;

@@ -2,6 +2,7 @@
 //! No synchronous HTTP in a window callback. User actions are never retried.
 use crate::buyer;
 mod heartbeat;
+mod hints;
 mod migration;
 use crate::{
     account::{self, Login, Record},
@@ -204,8 +205,7 @@ struct Client {
     profile: Instant,
     state_check: Instant,
     plan: Instant,
-    next_hints: Instant,
-    first_hints: bool,
+    hints: hints::Hints,
     recent: std::collections::VecDeque<Value>,
 }
 impl Client {
@@ -233,8 +233,7 @@ impl Client {
             profile: now,
             state_check: now,
             plan: now,
-            next_hints: now,
-            first_hints: true,
+            hints: hints::Hints::default(),
             recent: Default::default(),
         })
     }
@@ -263,6 +262,10 @@ impl Client {
                 self.forget()?;
                 Err("登录已失效，请重新登录".into())
             }
+            Err(e) if path == DATA => match crate::sync::watch_rejection(e.as_ref()) {
+                Some(code) => Ok(json!({"error":code})),
+                None => Err(e),
+            },
             Err(e) if e.to_string() == "HTTP 409" => {
                 Err("设备、规则或扫货状态已变化，请刷新后重试".into())
             }
@@ -335,7 +338,7 @@ impl Client {
         self.rules = rules(&r["plan"], &self.book);
         self.message.clear();
         if let Some(t) = buyer::current() {
-            if t.accepts(r) {
+            if t.sync_funds(r) {
                 return Ok(());
             }
             buyer::remove();
@@ -443,6 +446,11 @@ impl Client {
             Err(_) if self.record.is_none() => return Ok(json!({"error":"login_required"})),
             Err(e) => return Err(e),
         };
+        if let Some(code) = result["error"].as_str() {
+            if crate::watch::error_status(code).is_some() {
+                return Ok(json!({"error":code}));
+            }
+        }
         if result["account"]["id"] != id {
             return Ok(json!({"error":"login_required"}));
         }
@@ -524,7 +532,7 @@ impl Client {
                 if here {
                     let r = &a["run"];
                     let joined = buyer::Trade::join(r, self.linked()?, budget, self.send)
-                        .and_then(|t| buyer::install(std::sync::Arc::new(t)));
+                        .and_then(|t| self.install_trade(t));
                     if let Err(e) = joined {
                         if r["started_by"] == self.linked()?.device.id
                             && r["id"].as_str().is_some_and(account::identifier)
@@ -533,8 +541,6 @@ impl Client {
                         }
                         return Err(e);
                     }
-                    self.first_hints = true;
-                    self.next_hints = Instant::now();
                     a["run"]["participant"]["state"] = "active".into();
                 }
                 self.apply(&a)?;
@@ -574,20 +580,7 @@ impl Client {
                         i.snapshot["from"].as_str().unwrap(),
                         self.send,
                     )?;
-                    if trade.recent_only {
-                        // A missing target list must never fall back to a full tour.
-                        self.refresh_recent(&trade, Instant::now());
-                        if !trade.valid() || !trade.targets.lock().unwrap().has_recent(crate::now())
-                        {
-                            trade.leave();
-                            return Err("近期目标不可用或已过期，未开始跑店".into());
-                        }
-                    }
-                    let recent_only = trade.recent_only;
-                    buyer::install(std::sync::Arc::new(trade))?;
-                    self.first_hints = true;
-                    self.next_hints =
-                        Instant::now() + Duration::from_secs(if recent_only { 15 } else { 0 });
+                    self.install_trade(trade)?;
                     a["run"]["participant"]["state"] = "active".into();
                     self.apply(&a)?;
                 }
@@ -605,18 +598,25 @@ impl Client {
         }
         Ok(self.status())
     }
-    fn refresh_recent(&mut self, t: &buyer::Trade, now: Instant) {
-        self.next_hints = now + Duration::from_secs(15);
-        // A recent-only invitation never falls back to visiting the whole
-        // market. A failed or mismatched refresh revokes old destinations.
-        let reply = self.call(TARGETS, None).ok().filter(|_| t.valid());
-        t.targets.lock().unwrap().refresh_recent(
-            reply.as_ref(),
-            &t.run,
-            t.version,
-            &t.plan,
-            crate::now(),
-        );
+    fn install_trade(&mut self, trade: buyer::Trade) -> Result<()> {
+        // Navigation is constructed as soon as the worker publishes this
+        // trade. Populate the initial 12-hour pass before that can happen.
+        let initial = if trade.recent_only || trade.plan["scan"]["mode"] == "priority" {
+            self.call(TARGETS, None).ok()
+        } else {
+            None
+        };
+        self.hints.begin(&trade, initial, Instant::now());
+        if self.record.is_none() || !trade.valid() {
+            trade.leave();
+            return Err("扫货授权已失效，未开始跑店".into());
+        }
+        if trade.recent_only && !trade.targets.lock().unwrap().has_recent(crate::now()) {
+            trade.leave();
+            return Err("近期目标不可用或已过期，未开始跑店".into());
+        }
+        let trade = std::sync::Arc::new(trade);
+        buyer::install(trade.clone()).inspect_err(|_| trade.leave())
     }
     fn poll(&mut self) -> Result<()> {
         if let Some(login) = self.login.take() {
@@ -655,41 +655,27 @@ impl Client {
                 }
             }
         }
-        if now < self.refresh {
-            if now >= self.next_hints {
-                if let Some(t) = buyer::current().filter(|t| t.recent_only && t.valid()) {
-                    self.refresh_recent(&t, now);
-                }
+        if let (Some(t), Some(r)) = (buyer::current(), &self.record) {
+            if self.hints.tick(&t, &r.token, self.send, now).is_err() {
+                self.forget()?;
+                return Err("登录已失效，请重新登录".into());
             }
+        }
+        if now < self.refresh {
             return Ok(());
         }
-        self.refresh = now + Duration::from_secs(10);
+        // A failure while fetching status must not postpone the next beat
+        // beyond the local lease. Only a successful heartbeat can renew it.
+        self.refresh = now + Duration::from_secs(if buyer::current().is_some() { 2 } else { 10 });
         if let Some(t) = buyer::current() {
-            if t.beat().is_err() {
+            if let Err(error) = t.beat() {
+                if t.valid() && retry_heartbeat(error.as_ref()) {
+                    return Err(error);
+                }
                 buyer::remove();
                 t.leave();
                 self.recent = t.recent.lock().unwrap().clone();
                 self.message = "本机已停止购买".into();
-            } else if now >= self.next_hints && t.recent_only {
-                self.refresh_recent(&t, now);
-            } else if now >= self.next_hints && t.plan["scan"]["mode"] == "priority" {
-                let initial = self.first_hints;
-                self.next_hints = now + Duration::from_secs(if initial { 2 } else { 8 });
-                // Optional navigation hints. A failed request cannot broaden a rule,
-                // refresh a lease or authorize the remote quote as a local listing.
-                if let Ok(data) = self.call(if initial { TARGETS } else { LIVE }, None) {
-                    if t.valid()
-                        && data["run"] == t.run
-                        && data["plan_version"] == t.version
-                        && data["live"] == !initial
-                    {
-                        t.targets
-                            .lock()
-                            .unwrap()
-                            .refresh(!initial, &data, &t.plan, crate::now());
-                        self.first_hints = false;
-                    }
-                }
             }
         }
         if now >= self.profile && buyer::current().is_none() {
@@ -722,6 +708,14 @@ impl Client {
         self.refresh = Instant::now() + Duration::from_secs(if self.run.is_null() { 5 } else { 2 });
         Ok(())
     }
+}
+fn retry_heartbeat(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.is::<std::io::Error>()
+        || error
+            .to_string()
+            .strip_prefix("HTTP ")
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|s| s == 429 || (500..600).contains(&s))
 }
 struct Request {
     id: u64,
@@ -1112,6 +1106,39 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn stale_watch_edits_reconcile_without_revoking_the_device() -> Result<()> {
+        let dir = std::env::temp_dir().join(account::random()?);
+        let mut c = Client::new(dir.clone(), fake)?;
+        c.exchange(json!({}))?;
+        let mut write = json!({"path":"/api/v1/account/data","get":false,"csrf":c.csrf,
+            "body":{"account":"account","operations":[{"kind":"watch","key":"2000001","version":0}]}});
+        c.send = |path, token, body| {
+            assert_eq!(path, DATA);
+            if let Some(b) = body {
+                let message = if b["operations"][0]["key"] == "2000001" {
+                    br#"{"error":"sync_conflict","extra":"private"}"#.as_slice()
+                } else {
+                    br#"{"error":"watch_limit"}"#.as_slice()
+                };
+                return Err(crate::sync::watch_conflict(message));
+            }
+            fake(path, token, None)
+        };
+        for (key, reason) in [("2000001", "sync_conflict"), ("2000002", "watch_limit")] {
+            write["body"]["operations"][0]["key"] = key.into();
+            let result = c.watch(&write)?;
+            assert_eq!(result, json!({"error":reason}));
+            assert_eq!(crate::watch::error_status(reason), Some(409));
+            let fresh =
+                c.watch(&json!({"get":true,"path":"/api/v1/account/data?account=account"}))?;
+            assert_eq!(fresh["records"], json!([]));
+            assert_eq!(c.status()["linked"], true);
+        }
+        c.forget()?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
     fn isolated_account_and_sweep() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("ob-cloud-{}-{}", std::process::id(), crate::now()));
@@ -1171,9 +1198,28 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn only_transport_rate_limit_and_server_errors_allow_another_beat() {
+        for (message, allowed) in [
+            ("HTTP 429", true),
+            ("HTTP 500", true),
+            ("HTTP 503", true),
+            ("HTTP 401", false),
+            ("HTTP 409", false),
+            ("HTTP 403", false),
+            ("HTTP 5000", false),
+            ("服务响应无效", false),
+        ] {
+            let e: Box<dyn std::error::Error + Send + Sync> = message.into();
+            assert_eq!(retry_heartbeat(e.as_ref()), allowed);
+        }
+        assert!(retry_heartbeat(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+    }
+    #[test]
     fn invitation_bound_to_local_confirmation() -> Result<()> {
         let r = json!({"id":"run1","participant":{"state":"invited"},"started_by":"web","ends_at":"2030-01-01T00:00:00Z","budget":350,"status":"running","plan_version":1,"plan_stale":false,
-            "plan":{"scan":{"mode":"priority"},"watches":[{"item_id":2000001,"limit":4,"groups":[{"cap":5}]}]}});
+            "plan":{"scan":{"mode":"priority"},"watches":[{"item_id":2000001,"limit":4,"groups":[{"buy":true,"cap":5}]}]}});
         let mut i = Invitation {
             snapshot: Invitation::scope(&r, "local").unwrap(),
             sent: false,

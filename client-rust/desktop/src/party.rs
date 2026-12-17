@@ -70,6 +70,11 @@ impl Player {
         }
         self.recent.push_back((t, c));
     }
+    fn current_dps(&self, now: f64) -> Option<f64> {
+        let (first, _) = self.first?;
+        (self.total.measured && !self.total.partial)
+            .then(|| self.window(now, 60.).damage as f64 / (now - first).clamp(1., 60.))
+    }
     fn window(&self, t: f64, span: f64) -> Counts {
         let mut result = Counts::default();
         for (at, v) in self.recent.iter().rev() {
@@ -86,6 +91,9 @@ impl Player {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Team(BTreeMap<u32, Player>);
 impl Team {
+    pub(crate) fn local_dps(&self, now: f64) -> Option<f64> {
+        self.0.get(&0)?.current_dps(now)
+    }
     pub fn push(&mut self, t: f64, e: Event) {
         self.record(t, e, 0.);
     }
@@ -199,25 +207,42 @@ pub fn fill(v: &mut Value, s: &Segment, live: Option<&State>, now: f64, active: 
         };
         if own {
             row["exp_received"] = json!(s.exp);
-            if from_raw {
+            if from_raw && all.received == s.exp {
                 row["exp_received_5m"] = json!(five.received)
             }
-            if !from_raw && s.mobs.values().sum::<u64>() == s.kills {
+            // Tracker.summarize always uses segment kill counts for
+            // ourselves. Team data may only cover the post-restart tail.
+            if s.mobs.values().try_fold(0u64, |sum, &n| sum.checked_add(n)) == Some(s.kills) {
                 row["kill_exp"] = json!(s.mobs.iter().try_fold(0u64, |sum, (&k, &n)| sum
                     .checked_add(base(k)?.checked_mul(n)?)))
             }
         }
-        if from_raw {
+        if from_raw && (!own || all.kills == s.kills) {
             row["kills_5m"] = five.kills.into();
             row["kill_exp_5m"] = json!(five.value());
-            row["kill_exp"] = json!((!own || all.kills == s.kills)
-                .then(|| all.value())
-                .flatten());
+            if !own {
+                row["kill_exp"] = json!(all.value());
+            }
+        } else if own {
+            // A saved aggregate cannot tell which mob was killed last.
+            // Only copy the full value if every kill falls in the window.
+            if let Some(n) = row["kills_5m"].as_u64() {
+                if n == 0 {
+                    row["kill_exp_5m"] = json!(0);
+                } else if n == s.kills {
+                    row["kill_exp_5m"] = row["kill_exp"].clone();
+                }
+            }
+        }
+        if from_raw && (!own || all.damage == s.combat.damage && all.hits == s.combat.hits) {
             let measured = all.measured && !all.partial;
-            let (first, at) = p.first.unwrap_or((s.start, 0.));
+            let (_, at) = p.first.unwrap_or((s.start, 0.));
             row["partial"] = all.partial.into();
-            row["dps"] = json!((measured && active && !away)
-                .then(|| p.window(now, 60.).damage as f64 / (now - first).clamp(1., 60.)));
+            row["dps"] = json!(if active && !away {
+                p.current_dps(now)
+            } else {
+                None
+            });
             row["dps_5m"] = json!(measured.then_some(five.damage as f64 / span.min(300.)));
             row["average_dps"] =
                 json!((measured && s.active > 0.)
@@ -277,6 +302,7 @@ fn attribution_and_missing_capture() {
         active: 350.,
         exp: 40,
         kills: 1,
+        mobs: [(1, 1)].into(),
         ..Default::default()
     };
     s.combat.party_kills = 1;

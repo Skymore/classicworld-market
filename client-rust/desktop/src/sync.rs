@@ -12,6 +12,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -150,6 +151,54 @@ pub(crate) fn release_stream(on_chunk: impl FnMut(&[u8]) -> Result<bool>) -> Res
         on_chunk,
     )
 }
+// Only the account's two documented conflicts may cross the WebView
+// bridge. A gateway error or arbitrary server text stays private.
+pub(crate) fn watch_conflict(body: &[u8]) -> Box<dyn std::error::Error + Send + Sync> {
+    let mut http = retry::Http::status(409);
+    if body.len() <= 4096 {
+        http.conflict =
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| match v["error"].as_str()? {
+                    "sync_conflict" => Some("sync_conflict"),
+                    "watch_limit" => Some("watch_limit"),
+                    _ => None,
+                });
+    }
+    Box::new(http)
+}
+pub(crate) fn watch_rejection(e: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let h = retry::Http::parse(e)?;
+    Some(match h.status {
+        400 => "invalid_data",
+        403 => "login_required",
+        409 => h.conflict.unwrap_or("conflict"),
+        429 => "rate_limited",
+        _ => return None,
+    })
+}
+#[test]
+fn watch_errors_are_bounded_and_do_not_forward_gateway_or_private_text() {
+    for data in [
+        br#"{"error":"private"}"#.as_slice(),
+        b"<html>gateway</html>".as_slice(),
+        &[0; 4097],
+    ] {
+        let err = watch_conflict(data);
+        assert_eq!(watch_rejection(err.as_ref()), Some("conflict"));
+        assert_eq!(err.to_string(), "HTTP 409");
+    }
+    assert_eq!(
+        watch_rejection(&retry::Http::status(429)),
+        Some("rate_limited")
+    );
+    assert_eq!(
+        watch_rejection(&retry::Http::status(403)),
+        Some("login_required")
+    );
+    assert_eq!(watch_rejection(&retry::Http::status(401)), None);
+    assert_eq!(watch_rejection(&retry::Http::status(503)), None);
+}
 fn receive(
     host: &str,
     path: &str,
@@ -220,6 +269,24 @@ fn receive(
             &mut size,
             null_mut(),
         ))?;
+        if status == 409 && path == "/api/v1/device/data" {
+            let mut data = [0u8; 4097];
+            let mut used = 0;
+            while used < data.len() {
+                let mut n = 0;
+                check(WinHttpReadData(
+                    req.0,
+                    data[used..].as_mut_ptr().cast(),
+                    (data.len() - used) as u32,
+                    &mut n,
+                ))?;
+                if n == 0 {
+                    break;
+                }
+                used += n as usize;
+            }
+            return Err(watch_conflict(&data[..used]));
+        }
         if !(200..300).contains(&status) {
             return Err(retry::Http::response(req.0, status).into());
         }
@@ -370,13 +437,15 @@ fn mark(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Default)]
-struct MarketBatch {
+// Like shared_client._batch_unsupported, cache only an explicit 404/405
+// for this process. All live requests use the same fixed upload host.
+static NO_BATCH: AtomicBool = AtomicBool::new(false);
+struct MarketBatch<'a> {
     pending: Vec<(std::path::PathBuf, Vec<u8>)>,
     bytes: usize,
-    singles: bool,
+    singles: &'a AtomicBool,
 }
-impl MarketBatch {
+impl MarketBatch<'_> {
     fn flush(
         &mut self,
         pass: &mut retry::Pass,
@@ -387,7 +456,7 @@ impl MarketBatch {
             return Ok(0);
         }
         let mut confirmed = 0;
-        let mut single = count == 1 || self.singles;
+        let mut single = count == 1 || self.singles.load(Ordering::Relaxed);
         if !single {
             let mut body = br#"{"observations":["#.to_vec();
             for (i, (_, data)) in self.pending.iter().enumerate() {
@@ -404,6 +473,7 @@ impl MarketBatch {
                         .filter(|r| ack["ok"] == true && r.len() == count)
                         .ok_or("批量回执不完整，保留队列")?;
                     let mut failure = None;
+                    let mut priority = 0;
                     for ((path, data), v) in self.pending.iter().zip(results) {
                         let result = match v["status"].as_u64().and_then(|v| u32::try_from(v).ok())
                         {
@@ -419,7 +489,18 @@ impl MarketBatch {
                         };
                         // An earlier bad row must never conceal later acknowledgements.
                         if let Err(e) = result {
-                            failure.get_or_insert(e);
+                            // A temporary row error must not mask a later
+                            // collector-wide authentication or quota failure.
+                            let rank = match retry::Http::parse(e.as_ref()).map(|h| h.status) {
+                                Some(429) => 3,
+                                Some(401 | 403) => 2,
+                                _ if retry::temporary(e.as_ref()) => 0,
+                                _ => 1,
+                            };
+                            if failure.is_none() || rank > priority {
+                                priority = rank;
+                                failure = Some(e);
+                            }
                         }
                     }
                     if let Some(e) = failure {
@@ -428,7 +509,7 @@ impl MarketBatch {
                 }
                 Err(e) => match retry::Http::parse(e.as_ref()).map(|h| h.status) {
                     Some(404 | 405) => {
-                        self.singles = true;
+                        self.singles.store(true, Ordering::Relaxed);
                         single = true;
                     }
                     Some(400 | 413) => single = true, // rejected envelope: decide per row
@@ -446,9 +527,14 @@ impl MarketBatch {
         Ok(confirmed)
     }
 }
-fn drain(
+#[cfg(test)]
+fn drain(dir: &Path, now: f64, send: impl FnMut(&str, &[u8]) -> Result<Value>) -> Result<usize> {
+    drain_with(dir, now, &AtomicBool::new(false), send)
+}
+fn drain_with(
     dir: &Path,
     now: f64,
+    singles: &AtomicBool,
     mut send: impl FnMut(&str, &[u8]) -> Result<Value>,
 ) -> Result<usize> {
     if !dir.is_dir() {
@@ -457,7 +543,11 @@ fn drain(
     let mut pass = retry::Pass::new(dir, now);
     let mut total = 0;
     let mut processed = 0;
-    let mut batch = MarketBatch::default();
+    let mut batch = MarketBatch {
+        pending: Vec::new(),
+        bytes: 0,
+        singles,
+    };
     let mut deferred = std::collections::HashSet::new();
     let mut failure = None;
     let mut metadata_error = None;
@@ -470,7 +560,27 @@ fn drain(
             false
         }
     };
-    for entry in fs::read_dir(dir)? {
+    // New observations go first. Never scan or sort the entire backlog to
+    // service a small live batch. Only hold entries with a retry sidecar.
+    let mut entries = fs::read_dir(dir)?;
+    let mut later = std::collections::VecDeque::new();
+    let retries = dir.join("retries");
+    let prioritize = retry::live(dir) && retries.is_dir();
+    let ordered = std::iter::from_fn(|| {
+        for entry in entries.by_ref() {
+            if prioritize
+                && entry
+                    .as_ref()
+                    .is_ok_and(|e| retries.join(e.file_name()).is_file())
+            {
+                later.push_back(entry);
+            } else {
+                return Some(entry);
+            }
+        }
+        later.pop_front()
+    });
+    for entry in ordered {
         if processed >= 100 {
             break;
         }
@@ -551,7 +661,7 @@ fn send_queue(
 ) -> Result<usize> {
     let t = crate::identity::load(member)?;
     let mut sent = 0;
-    let n = drain(dir, crate::now(), |route, body| {
+    let n = drain_with(dir, crate::now(), &NO_BATCH, |route, body| {
         if !progress(format!("正在上传，已发送 {sent} 次请求")) {
             return Err("上传已停止，未发送记录仍在队列中".into());
         }

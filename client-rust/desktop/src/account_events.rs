@@ -17,7 +17,9 @@ pub fn take() -> u8 {
     WATCH.swap(0, Ordering::AcqRel)
 }
 pub fn sse(bits: u8) -> String {
-    let mut body = String::from(": waiting\n\n");
+    // The bounded WebView response is one EventSource connection. The
+    // unchanged user-data.js resets its reconnect delay only on hello.
+    let mut body = String::from("event: hello\ndata: {}\n\n");
     for (bit, name) in [(DATA, "data"), (DEVICES, "devices"), (SWEEP, "sweep")] {
         if bits & bit != 0 {
             body.push_str(&format!("event: {name}\ndata: {{}}\n\n"))
@@ -138,6 +140,9 @@ fn framed_topics_only() -> Result<()> {
     );
     assert_eq!(p.feed(b"event: other\ndata: {\"path\":\"test\"}\n\n")?, 0);
     assert!(!sse(ALL).contains("private"));
+    assert_eq!(sse(0), "event: hello\ndata: {}\n\n");
+    assert!(sse(DEVICES).starts_with("event: hello\ndata: {}\n\nevent: devices"));
+    assert_eq!(sse(DATA).matches("event: hello").count(), 1);
     assert!(p.feed(&vec![1; 65537]).is_err());
     Ok(())
 }

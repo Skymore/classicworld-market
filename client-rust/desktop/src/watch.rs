@@ -31,7 +31,7 @@ struct Public {
     rx: Receiver<(u64, Value)>,
 }
 thread_local! {
- static EVENTS:RefCell<Option<Pending>>=const{RefCell::new(None)};
+ static EVENTS:RefCell<Vec<Pending>>=const{RefCell::new(Vec::new())};
  static REQUESTS:RefCell<HashMap<u64,Pending>>=RefCell::new(HashMap::new());
  static NEXT:Cell<u64>=const{Cell::new(1<<62)};
  static PUBLIC:RefCell<Option<Public>>=const{RefCell::new(None)};
@@ -217,15 +217,16 @@ pub unsafe fn handle(
         );
     }
     if get && path == "/api/v1/account/events" {
-        if EVENTS.with_borrow(Option::is_some) {
+        if EVENTS.with_borrow(|pages| pages.len() >= 32) {
             return json_reply(429, "{}");
         }
-        EVENTS.set(Some(Pending {
+        let page = Pending {
             env: env.clone(),
             args: args.clone(),
             at: Instant::now(),
             deferral: args.GetDeferral()?,
-        }));
+        };
+        EVENTS.with_borrow_mut(|pages| pages.push(page));
         return Ok(());
     }
     if get && path == "/api/v1/collector/status" {
@@ -262,14 +263,21 @@ pub unsafe fn handle(
     REQUESTS.with_borrow_mut(|r| r.insert(id, request));
     Ok(())
 }
+pub(crate) fn error_status(code: &str) -> Option<i32> {
+    Some(match code {
+        "invalid_data" => 400,
+        "login_required" => 403,
+        "sync_conflict" | "watch_limit" | "conflict" => 409,
+        "rate_limited" => 429,
+        _ => return None,
+    })
+}
 pub fn complete(id: u64, data: &Value) {
     if let Some(q) = REQUESTS.with_borrow_mut(|r| r.remove(&id)) {
         let (code, v) = if data.is_null() {
             (503, json!({"error":"unavailable"}))
-        } else if data["error"] == "login_required" {
-            (403, data.clone())
-        } else if data["error"] == "conflict" {
-            (409, data.clone())
+        } else if let Some(code) = data["error"].as_str().and_then(error_status) {
+            (code, json!({"error":data["error"]}))
         } else {
             (200, data.clone())
         };
@@ -284,27 +292,42 @@ pub fn complete(id: u64, data: &Value) {
         }
     }
 }
+fn subscribers<T>(pages: &mut Vec<T>, topics: u8, age: impl Fn(&T) -> Duration) -> Vec<T> {
+    if topics != 0 {
+        return std::mem::take(pages);
+    }
+    let expired = pages
+        .iter()
+        .take_while(|page| age(page) >= Duration::from_secs(29))
+        .count();
+    pages.drain(..expired).collect()
+}
+
+#[test]
+fn account_events_reach_all_pages_and_stale_pages_expire_independently() {
+    let mut pages = vec![30, 29, 28, 1];
+    let age = |s: &u64| Duration::from_secs(*s);
+    assert_eq!(subscribers(&mut pages, 0, age), [30, 29]);
+    assert!(subscribers(&mut pages, 0, age).is_empty());
+    assert_eq!(subscribers(&mut pages, 1, age), [28, 1]);
+    assert!(pages.is_empty());
+}
+
 pub fn drain() {
     // Bounded EventSource responses use WebView2 deferrals. No COM object
     // or session data leaves the UI thread.
-    if EVENTS.with_borrow(Option::is_some) {
-        let mut topics = crate::account_events::take();
-        if EVENTS.with_borrow(|slot| {
-            slot.as_ref()
-                .is_some_and(|p| p.at.elapsed() >= Duration::from_secs(29))
-        }) {
-            topics |= 7;
-        }
-        if topics != 0 {
-            if let Some(p) = EVENTS.take() {
+    if EVENTS.with_borrow(|pages| !pages.is_empty()) {
+        let topics = crate::account_events::take();
+        // collector_dashboard.Relay fans out a single upstream stream. A
+        // stale page being replaced must not hold up its successor for 29 s.
+        let ready =
+            EVENTS.with_borrow_mut(|pages| subscribers(pages, topics, |page| page.at.elapsed()));
+        if !ready.is_empty() {
+            let body = crate::account_events::sse(topics);
+            // Complete COM deferrals only after releasing the RefCell borrow.
+            for p in ready {
                 unsafe {
-                    let _ = reply(
-                        &p.env,
-                        &p.args,
-                        200,
-                        "text/event-stream",
-                        &crate::account_events::sse(topics),
-                    );
+                    let _ = reply(&p.env, &p.args, 200, "text/event-stream", &body);
                 }
             }
         }

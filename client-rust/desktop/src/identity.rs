@@ -136,13 +136,21 @@ fn create(dir: &Path, register: impl FnOnce() -> Result<Value>) -> Result<()> {
         load(&path)?;
         return Ok(());
     }
-    let temp = dir.join("member.part");
+    // The lock is released by Windows on process exit. A .part file from a
+    // killed collector is neither an identity nor a reason to block login.
+    let guard = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("member.lock"))?;
+    guard.lock()?;
+    if path.try_exists()? {
+        load(&path)?;
+        return Ok(());
+    }
+    let temp = dir.join(format!("member-{}.part", crate::account::random()?));
     let mut f = fs::File::create_new(&temp)?;
     let result = (|| -> Result<()> {
-        if path.try_exists()? {
-            load(&path)?;
-            return Ok(());
-        }
         let c = register()?;
         let token = c["token"]
             .as_str()
@@ -160,13 +168,62 @@ fn create(dir: &Path, register: impl FnOnce() -> Result<Value>) -> Result<()> {
             &json!({"endpoint":SITE,"member_id":id,"dpapi":hex::encode(blob)}),
         )?)?;
         f.sync_all()?;
-        // The destination must not already exist, including during a race.
-        fs::hard_link(&temp, &path)?;
+        drop(f);
+        // Atomic same-directory publish without MOVEFILE_REPLACE_EXISTING.
+        // Hard links are unavailable on some redirected Windows profiles.
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (wide(&temp), wide(&path));
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+            load(&path)?;
+            fs::remove_file(&temp)?;
+        }
         Ok(())
     })();
-    drop(f);
-    let _ = fs::remove_file(temp);
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
     result
+}
+#[test]
+fn abandoned_parts_and_concurrent_launches_do_not_lose_the_collector() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("identity-{}", crate::account::random()?));
+    fs::create_dir_all(&dir)?;
+    let old = dir.join("member.part");
+    fs::write(&old, b"interrupted")?;
+    assert!(create(&dir, || Err("offline".into())).is_err());
+    let calls = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut workers = vec![];
+        for _ in 0..3 {
+            workers.push(scope.spawn(|| {
+                create(&dir, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"endpoint":SITE,"member_id":"d".repeat(24),"token":"test".repeat(11)}))
+            }).map_err(|e| e.to_string())
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(load(&dir.join("member.json"))?, "test".repeat(11));
+    assert_eq!(fs::read(&old)?, b"interrupted");
+    assert_eq!(fs::read_dir(&dir)?.count(), 3);
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 #[test]
 fn dpapi_exclusive_and_legacy() -> Result<()> {
@@ -186,6 +243,7 @@ fn dpapi_exclusive_and_legacy() -> Result<()> {
     assert!(load(&path).is_err());
     assert!(create(&dir, || panic!()).is_err());
     fs::remove_file(path)?;
+    fs::remove_file(dir.join("member.lock"))?;
     fs::remove_dir(dir)?;
     Ok(())
 }

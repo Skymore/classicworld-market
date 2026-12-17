@@ -329,6 +329,19 @@ pub fn repaired(path: &Path) -> Result<Vec<serde_json::Value>> {
     }
     Ok(rows.repaired)
 }
+// Older summaries remain usable even when their recordings are unavailable.
+// Rebuilding from raw frames always uses the current accounting rules.
+const READABLE_VERSIONS: &[&str] = &[
+    "r24-2026-12-15",
+    "r25-2026-12-15",
+    "r26-2026-12-15",
+    "r27-2026-12-15",
+    "r28-2026-12-15",
+    "r29-2026-12-15",
+    "r30-2026-12-15",
+    "r31-2026-12-16",
+    "r32-2026-12-16",
+];
 pub(crate) fn read_saved(path: &Path) -> Result<Saved> {
     let mut buf = Vec::new();
     File::open(path)?
@@ -339,17 +352,7 @@ pub(crate) fn read_saved(path: &Path) -> Result<Saved> {
     }
     let mut data: Saved = serde_json::from_slice(&buf)?;
     if data.replay_version != REPLAY_VERSION
-        && !matches!(
-            data.replay_version.as_str(),
-            "r24-2026-12-15"
-                | "r25-2026-12-15"
-                | "r26-2026-12-15"
-                | "r27-2026-12-15"
-                | "r28-2026-12-15"
-                | "r29-2026-12-15"
-                | "r30-2026-12-15"
-                | "r31-2026-12-16"
-        )
+        && !READABLE_VERSIONS.contains(&data.replay_version.as_str())
     {
         return Err("摘要版本不同，请用录像重算".into());
     }
@@ -597,6 +600,33 @@ fn interrupted_checkpoint_retries_only_unqueued_runs_and_keeps_mixed_owners() ->
     Ok(())
 }
 #[test]
+fn previous_desktop_summaries_when_requested() -> Result<()> {
+    let Some(dir) = std::env::var_os("ONEBANANA_SUMMARY_FIXTURES") else {
+        return Ok(());
+    };
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let original = fs::read(&path)?;
+        let summary = read_saved(&path)?;
+        let raw: serde_json::Value = serde_json::from_slice(&original)?;
+        assert_eq!(raw["stats"]["frames"], summary.stats.frames);
+        assert_eq!(
+            raw["stats"]["runs"].as_array().map_or(0, Vec::len),
+            summary.stats.runs.len()
+        );
+        assert!(original == fs::read(&path)?);
+        count += 1;
+    }
+    assert!(count > 0);
+    eprintln!("read-only desktop summaries verified={count}");
+    Ok(())
+}
+#[test]
 fn local_summary_without_identity() -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "cw-summary-{}-{}",
@@ -627,12 +657,21 @@ fn local_summary_without_identity() -> Result<()> {
     assert!(extra.is_empty());
     assert_eq!((t.frames, t.loot[&2000000]), (42, 10));
     let mut summary: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    for version in [
-        "r29-2026-12-15",
-        "r30-2026-12-15",
-        "r31-2026-12-16",
-        REPLAY_VERSION,
-    ] {
+    let revision = |v: &str| {
+        v.split_once('-')
+            .unwrap()
+            .0
+            .strip_prefix('r')
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert_eq!(
+        revision(READABLE_VERSIONS.last().unwrap()) + 1,
+        revision(REPLAY_VERSION),
+        "Check migration of summaries from the preceding release"
+    );
+    for version in READABLE_VERSIONS.iter().copied().chain([REPLAY_VERSION]) {
         summary["replay_version"] = version.into();
         fs::write(&path, serde_json::to_vec(&summary)?)?;
         assert_eq!(stats(&path)?.loot[&2000000], 10);

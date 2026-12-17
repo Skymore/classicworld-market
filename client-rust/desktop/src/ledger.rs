@@ -665,6 +665,33 @@ impl Stats {
         self.exp_bridged = self.exp_bridged.saturating_add(gap);
     }
 
+    // An existing snapshot remains known while the inventory stream is
+    // intact. Do not rebuild the totals on each unchanged server message.
+    pub(crate) fn confirm_inventory(&mut self, st: &crate::business::State, t: f64) {
+        let (Some(owner), Some((_, map)), Some(bag)) =
+            (st.ledger_id(), st.location, st.bag.as_ref())
+        else {
+            return;
+        };
+        let Some(l) = self.ledgers.get_mut(&owner) else {
+            return;
+        };
+        if l.manual || l.map != Some(map) || l.active.is_none() && l.map_pause {
+            return;
+        }
+        if let Some(a) = l.anchor.as_mut().filter(|a| a.map == map) {
+            a.at = t;
+        } else if l.active.is_some() {
+            // The first gains can activate the run long after map entry.
+            l.anchor = Some(Anchor {
+                at: t,
+                map,
+                balance: st.balance,
+                bags: bag.totals(),
+            });
+        }
+    }
+
     // Only bridge ordinary bag totals after a fresh full snapshot on the
     // same map. Do not infer pets, gear, or any transfer across manual pauses.
     pub fn inventory_anchor(
@@ -674,7 +701,7 @@ impl Stats {
         location: Option<(u8, u32)>,
         balance: Option<u64>,
         bag: Option<&crate::inventory::Bag>,
-        reconnect: bool,
+        snapshot: bool,
     ) {
         let (Some(actor), Some((_, map))) = (actor, location) else {
             return;
@@ -682,13 +709,18 @@ impl Stats {
         let Some(l) = self.ledgers.get_mut(&actor) else {
             return;
         };
-        if l.manual || l.map != Some(map) {
+        if l.manual
+            || l.map != Some(map)
+            || l.parts
+                .last()
+                .is_none_or(|&i| self.segments[i].map.is_some_and(|m| m != map))
+        {
             l.anchor = None;
             return;
         }
         let Some(bag) = bag else {
-            if let Some(a) = l.anchor.as_mut() {
-                a.balance = balance
+            if let (Some(a), Some(value)) = (l.anchor.as_mut(), balance) {
+                a.balance = Some(value);
             }
             return;
         };
@@ -698,7 +730,7 @@ impl Stats {
             balance,
             bags: bag.totals(),
         };
-        let old = if reconnect {
+        let old = if snapshot {
             l.anchor.replace(fresh.clone())
         } else {
             l.anchor = Some(fresh);
@@ -742,13 +774,14 @@ impl Stats {
             self.estimated_changes += 1;
         }
     }
-    pub fn update_balance(&mut self, actor: Option<u64>, t: f64, money: Option<u64>) {
+    pub fn update_balance(&mut self, actor: Option<u64>, money: Option<u64>) {
         if let Some(anchor) = actor
             .and_then(|id| self.ledgers.get_mut(&id))
             .and_then(|l| l.anchor.as_mut())
         {
+            // A stat update during a bag gap prevents double-counting
+            // money but does not extend the original 3600-second limit.
             anchor.balance = money;
-            anchor.at = t;
         }
     }
     // A fresh connection adopted into an active ReplayTracker run gets

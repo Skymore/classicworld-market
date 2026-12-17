@@ -247,6 +247,7 @@ impl State {
                 "item_id":(id<0).then(||id.unsigned_abs()),"proc":crate::details::proc(id as u32)}))
         }))
     }
+    #[cfg(test)]
     pub fn active_buffs(&self, t: f64) -> impl Iterator<Item = i32> + '_ {
         self.buffs
             .iter()
@@ -295,11 +296,11 @@ impl State {
     fn bump_inventory(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
-    fn forget_balance(&mut self, s: &mut Stats, t: f64) {
+    fn forget_balance(&mut self, s: &mut Stats) {
         if self.balance.take().is_some() {
             self.bump_inventory();
         }
-        s.update_balance(self.ledger_id(), t, None);
+        s.update_balance(self.ledger_id(), None);
     }
     fn inventory(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
         let Some(before) = self.bag.take() else {
@@ -350,7 +351,7 @@ impl State {
     }
     fn stat(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
         if d.len() < 11 || d[2] > 1 || d[3] > 1 {
-            self.forget_balance(s, t);
+            self.forget_balance(s);
             return;
         }
         let mask = word(d, 5);
@@ -378,7 +379,7 @@ impl State {
                 }
                 _ => {
                     if mask & (1 << 18) != 0 {
-                        self.forget_balance(s, t);
+                        self.forget_balance(s);
                     }
                     return;
                 }
@@ -386,7 +387,7 @@ impl State {
         }
         if !matches!(d.get(pos..), Some([0, 0] | [1, _, 0])) {
             if money.is_some() {
-                self.forget_balance(s, t);
+                self.forget_balance(s);
             }
             return;
         }
@@ -428,13 +429,13 @@ impl State {
             }
         }
         if money.is_some_and(|n| n > 1_000_000_000_000) {
-            self.forget_balance(s, t);
+            self.forget_balance(s);
         } else if let Some(n) = money {
             self.observed = t;
             if self.balance != Some(n) {
                 self.bump_inventory();
             }
-            s.update_balance(self.ledger_id(), t, Some(n));
+            s.update_balance(self.ledger_id(), Some(n));
             if let Some(old) = self.balance.replace(n) {
                 if n > old {
                     s.account(self.ledger_id(), t, Event::Money(n - old))
@@ -599,7 +600,9 @@ impl State {
                         self.location,
                         self.balance,
                         self.bag.as_ref(),
-                        self.actor != previous_actor,
+                        // Every full snapshot replaces the ordinary bag,
+                        // even on the same socket after a stream gap.
+                        matches!(entry, market::Entry::Channel(_)),
                     );
                     s.channel = Some(ch);
                     s.map = Some(map);
@@ -812,6 +815,11 @@ impl State {
                 return Some(v);
             }
             _ => {}
+        }
+        // Tracker.observe also confirms the unchanged bag on ordinary
+        // server messages. This never renews an unreadable bag.
+        if !matches!(op, 0x32 | 0x72 | 0x1a6 | 0x1a9) && self.bag.is_some() {
+            s.confirm_inventory(self, t);
         }
         if matches!(op, 0x7e | 0x7f | 0x80 | 0x3d4 | 0x5f6 | 0x5f7) {
             self.preserve(s, op);

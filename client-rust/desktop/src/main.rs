@@ -60,7 +60,7 @@ mod sync;
 mod timeline;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r32-2026-12-16";
+const REPLAY_VERSION: &str = "r33-2026-12-16";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

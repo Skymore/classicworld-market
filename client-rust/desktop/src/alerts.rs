@@ -171,10 +171,11 @@ impl Display {
             hud.push(format!("有效 {:.0} 秒", run.active))
         }
         if field("exp_rate") {
-            hud.push(format!(
-                "经验/时 {:.0}",
-                run.exp as f64 * 3600. / run.active.max(1.)
-            ))
+            hud.push(if run.active >= 30. {
+                format!("经验/时 {:.0}", run.net_exp() as f64 * 3600. / run.active)
+            } else {
+                "经验/时 —".to_owned()
+            })
         }
         if field("level") {
             hud.push(format!(
@@ -187,31 +188,32 @@ impl Display {
             hud.push(format!("击杀 {}", run.kills))
         }
         if field("dps") {
-            hud.push(format!(
-                "伤害/秒 {:.0}",
-                run.combat.damage as f64 / run.active.max(1.)
-            ))
+            let dps = run
+                .team
+                .local_dps(t)
+                .filter(|_| s.phase(run.ledger_id()) == Some(true));
+            hud.push(dps.map_or_else(|| "伤害/秒 —".to_owned(), |v| format!("伤害/秒 {v:.0}")))
         }
         if field("potions") {
             hud.push(format!("消耗 {}", run.used))
         }
         if field("profit") || rules.performance.enabled {
-            let (loot, cost, missing) = self.book.value(&run);
+            let (loot, cost, missing) = self.book.value(&run, s);
             if field("profit") {
                 hud.push(format!(
-                    "净收益 {}  缺价 {missing}",
-                    run.mesos as i128 + loot as i128 - cost as i128 - run.mesos_spent as i128
+                    "净收益 {:.0}  缺价 {missing}",
+                    run.mesos as f64 + loot - cost - run.mesos_spent as f64
                 ))
             }
             if rules.performance.enabled {
                 hud.push(format!(
                     "绩效 {:.2}",
                     rules.performance.points(
-                        run.exp,
+                        run.net_exp(),
                         run.mesos,
-                        loot as f64,
+                        loot,
                         self.book.basic(&run),
-                        cost as f64,
+                        cost,
                         run.active
                     )
                 ))

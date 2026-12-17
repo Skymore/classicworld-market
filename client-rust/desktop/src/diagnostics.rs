@@ -64,7 +64,14 @@ impl Session {
                     if seen.len() >= 32 || !seen.insert(key.to_owned()) {
                         return Err("重复或超量请求".into());
                     }
-                    let (label, code, output) = response(c["script"].as_str().unwrap_or_default());
+                    // Match collector_remote_debug.py's byte limit before
+                    // resolving the local read-only operation. Never dispatch
+                    // untyped, oversized or arbitrary commands.
+                    let operation = c["script"]
+                        .as_str()
+                        .filter(|s| s.len() <= 8192)
+                        .ok_or("无效调试请求")?;
+                    let (label, code, output) = response(operation);
                     self.status.lock().unwrap()["command"] = label.into();
                     if !current() {
                         break;
@@ -235,6 +242,30 @@ mod tests {
         assert!(!s.active());
         assert_eq!(response("OneBanana.Health\nother").1, 1);
         assert_eq!(response("OneBanana.Version").1, 0);
+    }
+    #[test]
+    fn malformed_requests_and_lost_connections_revoke_without_sending_a_result() {
+        for command in [Value::Null, json!(123), json!("项".repeat(3000))] {
+            let s = Session::new();
+            let mut calls = vec![];
+            let result = s.run(
+                |body| {
+                    let action = body["action"].as_str().unwrap();
+                    calls.push(action.to_owned());
+                    match action {
+                        "open" => Ok(json!({"session":"s"})),
+                        "poll" if command.is_null() => Err("offline".into()),
+                        "poll" => Ok(json!({"active":true,"command":{"id":"a","script":command}})),
+                        "close" => Ok(Value::Null),
+                        _ => panic!(),
+                    }
+                },
+                || panic!(),
+            );
+            assert!(result.is_err());
+            assert!(!s.active());
+            assert_eq!(calls, ["open", "poll", "close"]);
+        }
     }
     #[test]
     fn stop_in_flight_blocks_result() -> Result<()> {

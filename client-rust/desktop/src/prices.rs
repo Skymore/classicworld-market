@@ -6,6 +6,7 @@ use std::{
     fs,
     path::Path,
 };
+type Pending = BTreeMap<(u32, bool), usize>;
 const NPC: &[(u32, u64)] = include!(concat!(env!("OUT_DIR"), "/npc.rs"));
 #[derive(Default, Serialize, Deserialize)]
 struct Quote {
@@ -46,28 +47,36 @@ impl std::ops::Deref for RecordBook<'_> {
     }
 }
 impl RecordBook<'_> {
-    pub fn legacy(&self, id: u32, row: &serde_json::Value) -> Option<(f64, &'static str)> {
-        if let Some(v) = self.rules.override_for(id, false) {
-            return Some(v);
+    // Before 0.8.3 a drop had no slot field. Only a missing field may
+    // inherit the site's full slot count. Explicit null stays unknown.
+    pub fn legacy_slots(&self, id: u32, row: &serde_json::Value) -> Option<u8> {
+        match row.get("remaining_upgrades") {
+            Some(v) => u8::try_from(v.as_u64()?).ok(),
+            None => self.items.get(&id)?.upgrades,
         }
-        if self.rules.price_basis == "npc" {
-            return self.price(id, false).map(|n| (n, "NPC 回收价"));
+    }
+    pub fn legacy(
+        &self,
+        id: u32,
+        row: &serde_json::Value,
+        slots: u8,
+    ) -> Option<(f64, &'static str)> {
+        if self.rules.price_basis == "npc" || self.rules.override_for(id, false).is_some() {
+            return self.quote(id, false);
         }
         let quote = self.items.get(&id)?;
-        let slots = if let Some(v) = row.get("remaining_upgrades") {
-            Some(u8::try_from(v.as_u64()?).ok()?)
-        } else {
-            quote.upgrades
-        };
         let stats = row["stats"]
             .as_array()?
             .iter()
             .map(|r| Some((r["key"].as_str()?.to_owned(), r["value"].as_i64()?)))
             .collect::<Option<Vec<_>>>()?;
-        quote.estimate(stats, Some(slots?), 0)
+        quote.estimate(stats, Some(slots), 0)
+    }
+    pub fn quote(&self, id: u32, used: bool) -> Option<(f64, &'static str)> {
+        self.source.quote_with(id, used, &self.rules)
     }
     pub fn price(&self, id: u32, used: bool) -> Option<f64> {
-        self.source.price_with(id, used, &self.rules)
+        self.quote(id, used).map(|q| q.0)
     }
     pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
         self.source.gear_with(p, &self.rules)
@@ -112,7 +121,7 @@ impl Book {
     pub(crate) fn ground_price(&self, id: u32, gear: Option<&crate::gear::Piece>) -> Option<f64> {
         gear.and_then(|p| self.estimate_gear(p))
             .map(|v| v.0)
-            .or_else(|| self.base_price(id, false, false))
+            .or_else(|| self.base_quote(id, false, false).map(|q| q.0))
     }
     pub(crate) fn default_sell(id: u32) -> Option<f64> {
         if id == 2020027 {
@@ -170,61 +179,46 @@ impl Book {
                 ..Self::default()
             })
     }
-    pub fn basis(&self, id: u32) -> &'static str {
-        if id == 2020027 {
-            return "固定价";
-        }
-        let quote = self.items.get(&id);
-        let npc = quote.and_then(|q| q.npc_sell).or_else(|| {
-            NPC.binary_search_by_key(&id, |x| x.0)
-                .ok()
-                .map(|i| NPC[i].1 as f64)
-        });
-        if self.rules.price_basis != "npc"
-            && quote
-                .and_then(|q| q.typical)
-                .is_some_and(|p| p > 0. && (id / 10000 != 400 || npc.is_none_or(|n| p > n * 1.3)))
-        {
-            return "成交中位";
-        }
-        if npc.is_some() {
-            "NPC 回收价"
-        } else {
-            "无价格"
-        }
-    }
     pub fn price(&self, id: u32, cost: bool) -> Option<f64> {
         self.price_with(id, cost, &self.rules)
     }
     fn price_with(&self, id: u32, cost: bool, rules: &crate::settings::Settings) -> Option<f64> {
-        if cost && matches!(id / 10000, 207 | 233) {
-            return Some(0.);
-        }
-        if let Some((value, _)) = rules.override_for(id, cost) {
-            return Some(value);
-        }
-        self.base_price(id, cost, rules.price_basis == "npc")
+        self.quote_with(id, cost, rules).map(|q| q.0)
     }
-    fn base_price(&self, id: u32, cost: bool, npc_only: bool) -> Option<f64> {
+    fn quote_with(
+        &self,
+        id: u32,
+        cost: bool,
+        rules: &crate::settings::Settings,
+    ) -> Option<(f64, &'static str)> {
+        if cost && matches!(id / 10000, 207 | 233) {
+            return Some((0., "飞镖子弹不计"));
+        }
+        rules
+            .override_for(id, cost)
+            .or_else(|| self.base_quote(id, cost, rules.price_basis == "npc"))
+    }
+    fn base_quote(&self, id: u32, cost: bool, npc_only: bool) -> Option<(f64, &'static str)> {
         if id == 2020027 {
-            return Some(750.);
+            return Some((750., "按回复量"));
         }
         let row = self.items.get(&id);
         let typical = row.and_then(|r| r.typical).filter(|p| *p > 0.);
-        let known = row.map(|_| 0.);
+        let known = row.map(|_| (0., "无价格"));
         if cost {
-            return typical.or_else(|| row?.npc_shop).or(known);
+            return typical
+                .map(|v| (v, "成交中位"))
+                .or_else(|| row?.npc_shop.map(|v| (v, "商店价")))
+                .or(known);
         }
         let npc = row
             .and_then(|r| r.npc_sell)
             .filter(|&n| n > 0.)
             .or_else(|| Self::default_sell(id));
-        if npc_only {
-            return npc.or(known);
-        }
         typical
-            .filter(|p| id / 10000 != 400 || npc.is_none_or(|sell| *p > sell * 1.3))
-            .or(npc)
+            .filter(|p| !npc_only && (id / 10000 != 400 || npc.is_none_or(|sell| *p > sell * 1.3)))
+            .map(|v| (v, "成交中位"))
+            .or_else(|| npc.map(|v| (v, "NPC 回收价")))
             .or(known)
     }
     pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
@@ -239,9 +233,7 @@ impl Book {
             return Some(v);
         }
         if rules.price_basis == "npc" {
-            return self
-                .price_with(p.id, false, rules)
-                .map(|n| (n, "NPC 回收价"));
+            return self.quote_with(p.id, false, rules);
         }
         self.estimate_gear(p)
     }
@@ -254,21 +246,46 @@ impl Book {
             .collect();
         quote.estimate(stats, p.remaining_upgrades, (p.mask >> 8) & 1)
     }
-    pub fn value(&self, s: &Segment) -> (u64, u64, usize) {
-        self.value_with(s, &self.for_record(s).rules)
-    }
-    // Tracker.queue_upload values map statistics at full amounts even
-    // when this account hides particular loot or consumables.
-    pub(crate) fn map_value(&self, s: &Segment) -> (u64, u64, usize) {
-        if !self.rules.exclude_enabled {
-            return self.value_with(s, &self.rules);
+    // The local ledger preserves fractional medians. Pending prices count
+    // transactions, not units or distinct kinds. Runs reference their
+    // segments, which own the pickup and use timestamps.
+    pub fn value(&self, s: &Segment, stats: &Stats) -> (f64, f64, usize) {
+        let (loot, cost, mut missing) = self.value_with(s, &self.for_record(s).rules);
+        if !missing.is_empty() {
+            let mut parts = s
+                .indices
+                .iter()
+                .filter_map(|&i| stats.segments.get(i))
+                .peekable();
+            let fallback = parts.peek().is_none().then_some(s);
+            for part in parts.chain(fallback) {
+                for (id, qty) in part.track.item_events() {
+                    if let Some(events) = missing.get_mut(&(id, qty < 0)) {
+                        *events += 1;
+                    }
+                }
+            }
         }
-        let mut rules = (*self.rules).clone();
-        rules.exclude_enabled = false;
-        self.value_with(s, &rules)
+        // Old snapshots without individual events still report each
+        // distinct unknown item and direction at least once.
+        (loot, cost, missing.values().map(|&n| n.max(1)).sum())
     }
-    fn value_with(&self, s: &Segment, rules: &crate::settings::Settings) -> (u64, u64, usize) {
-        let mut missing = 0;
+    // Only Tracker.queue_upload rounds the two totals, once per public
+    // map segment, even when this account hides particular items.
+    pub(crate) fn map_value(&self, s: &Segment) -> (u64, u64, usize) {
+        let mut rules = self.rules.clone();
+        if rules.exclude_enabled {
+            std::sync::Arc::make_mut(&mut rules).exclude_enabled = false;
+        }
+        let (loot, cost, missing) = self.value_with(s, &rules);
+        (
+            loot.round_ties_even() as u64,
+            cost.round_ties_even() as u64,
+            missing.len(),
+        )
+    }
+    fn value_with(&self, s: &Segment, rules: &crate::settings::Settings) -> (f64, f64, Pending) {
+        let mut missing = BTreeMap::new();
         let mut remaining = s.loot.clone();
         let mut by_piece = 0.;
         for p in &s.gear {
@@ -286,7 +303,7 @@ impl Book {
                     self.price_with(id, cost, rules)
                         .filter(|v| *v >= 0. && *v <= 1e13)
                         .unwrap_or_else(|| {
-                            missing += 1;
+                            missing.insert((id, cost), 0);
                             0.
                         })
                         * n as f64
@@ -294,8 +311,8 @@ impl Book {
                 .sum::<f64>()
         };
         (
-            (by_piece + total(&remaining, false)).round_ties_even() as u64,
-            total(&s.consumption, true).round_ties_even() as u64,
+            by_piece + total(&remaining, false),
+            total(&s.consumption, true),
             missing,
         )
     }
@@ -308,11 +325,11 @@ impl Book {
             .sum()
     }
     pub fn summary(&self, stats: &Stats) -> String {
-        let (mut loot, mut cost, mut pending) = (0u128, 0u128, 0);
+        let (mut loot, mut cost, mut pending) = (0., 0., 0);
         for s in &stats.runs {
-            let (l, c, m) = self.value(s);
-            loot += l as u128;
-            cost += c as u128;
+            let (l, c, m) = self.value(s, stats);
+            loot += l;
+            cost += c;
             pending += m;
         }
         let mut details = String::new();
@@ -332,23 +349,25 @@ impl Book {
         if self.rules.performance.enabled {
             let basic = stats.runs.iter().map(|s| self.basic(s)).sum();
             let points = self.rules.performance.points(
-                stats.exp,
+                stats
+                    .runs
+                    .iter()
+                    .map(Segment::net_exp)
+                    .fold(0i64, i64::saturating_add),
                 stats.mesos,
-                loot as f64,
+                loot,
                 basic,
-                cost as f64,
+                cost,
                 stats.runs.iter().map(|s| s.active).sum(),
             );
             details.insert_str(0, &format!("\r\n绩效积分 {points:.2}"));
         }
-        let spent = if self.rules.count_mesos_spent {
-            stats.mesos_spent
-        } else {
-            0
-        };
+        // The capture-time setting already controls Event::Spent. A later
+        // preference change cannot erase an existing ledger debit.
+        let spent = stats.mesos_spent;
         format!(
             "拾取估值 {loot}    消耗成本 {cost}    估算净收益 {}    缺价 {pending} 项{details}",
-            stats.mesos as i128 + loot as i128 - cost as i128 - spent as i128
+            stats.mesos as f64 + loot - cost - spent as f64
         )
     }
     pub fn refresh(stats: &Stats, member: &Path) -> Result<String> {
@@ -453,6 +472,63 @@ impl Book {
         Ok(book)
     }
 }
+#[test]
+fn fractional_prices_stay_exact_until_the_public_map_upload() {
+    use crate::ledger::Event::*;
+    let mut s = Stats::default();
+    let mut book = Book::default();
+    for (id, value) in [(4010000, 5.25), (2000000, 3.5)] {
+        book.items.insert(
+            id,
+            Quote {
+                typical: Some(value),
+                ..Default::default()
+            },
+        );
+    }
+    for t in 1..=3 {
+        s.account(Some(1), t as f64, Gain(10));
+    }
+    s.account(Some(1), 4., Item(4010000, 1));
+    s.account(Some(1), 5., Item(4010000, 1));
+    s.account(Some(1), 6., Used(2000000, 1, false));
+    let run = s.current_run(61.).unwrap();
+    let local = crate::details::row(&run, &s, &book, "active", None, 61.);
+    assert_eq!(local["item_value"], 10.5);
+    assert_eq!(local["consume_cost"], 3.5);
+    assert_eq!(local["net"], 7.);
+    assert_eq!(local["net_per_hour"], 7. * 3600. / run.active);
+    assert_eq!(book.map_value(&run), (10, 4, 0));
+    assert_eq!(local["loot"][0]["basis"], "成交中位");
+}
+
+#[test]
+fn pending_is_per_event_and_distinguishes_unknown_from_confirmed_unpriced() {
+    use crate::ledger::Event::*;
+    let mut s = Stats::default();
+    let mut book = Book::default();
+    let item = 2999999;
+    for t in 1..=3 {
+        s.account(Some(1), t as f64, Gain(10));
+    }
+    s.account(Some(1), 4., Item(item, 50));
+    s.account(Some(1), 5., Item(item, 2));
+    s.account(Some(1), 6., Used(item, 3, false));
+    s.account(Some(1), 7., Used(item, 1, true));
+    let run = s.current_run(10.).unwrap();
+    assert_eq!(book.value(&run, &s), (0., 0., 4));
+    let rules = std::sync::Arc::make_mut(&mut book.rules);
+    rules.exclude_enabled = true;
+    rules.exclude_used.insert(item);
+    assert_eq!(book.value(&run, &s), (0., 0., 2));
+    book.items.insert(item, Quote::default());
+    assert_eq!(book.value(&run, &s), (0., 0., 0));
+    assert_eq!(
+        book.for_record(&run).quote(item, false),
+        Some((0., "无价格"))
+    );
+}
+
 #[test]
 fn cutoff_and_cost() {
     let mut b = Book::default();

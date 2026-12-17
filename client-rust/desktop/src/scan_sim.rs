@@ -378,7 +378,7 @@ fn run_tour(from_entrance: bool) -> Result<()> {
     let (field, w, h) = crate::scanner::decode_png(&root.join("field.png"))?;
     assert_eq!((w, h), (1366, 768));
     let view = Rgba::new(&field, w, h)?;
-    let targets = scan_stalls::Detector::new()?.inspect(&view, true)?;
+    let targets = scan_stalls::Detector::for_client(NATIVE)?.inspect(&view, true)?;
     let mut reader = Session::default();
     reader.push(&view, 1000.);
     reader.push(&view, 2000.);

@@ -45,8 +45,7 @@ fn item(
 ) -> Value {
     let price = piece
         .and_then(|p| book.gear(p))
-        .or_else(|| book.rules.override_for(id, false))
-        .or_else(|| book.price(id, false).map(|v| (v, book.basis(id))));
+        .or_else(|| book.quote(id, false));
     let unit = price.map(|x| x.0);
     let excluded = book.rules.exclude_enabled && book.rules.exclude_loot.contains(&id);
     let tiers = book.rules.drop_tiers;
@@ -90,7 +89,15 @@ fn goods(
     let mut remaining = s.loot.clone();
     let mut last = BTreeMap::new();
     let mut largest = BTreeMap::<u32, u64>::new();
+    let mut first = BTreeMap::new();
     for (p, _) in parts {
+        if !book.rules.drop_tiers {
+            for (id, qty) in p.track.item_events() {
+                if qty > 0 {
+                    first.entry(id).or_insert(qty);
+                }
+            }
+        }
         for (&id, &(at, n)) in &p.track.pickups {
             let val = last.entry(id).or_insert(at);
             *val = at.max(*val);
@@ -155,6 +162,15 @@ fn goods(
                     let notable = row["excluded"] != true
                         && row["unit"].as_f64().unwrap_or_default() * (*peak as f64) >= 500_000.;
                     row["notable"] = json!(notable);
+                }
+                // Tracker.summarize combines stacks by copying the first
+                // event and OR-ing only notable. A large total must not
+                // create a pickup notification that never fired.
+                if let Some(&count) = first.get(&id) {
+                    let amount = row["unit"].as_f64().map(|unit| unit * count as f64);
+                    row["alert"] = json!(
+                        row["excluded"] != true && crate::alerts::tier(id, amount, false) >= 2
+                    );
                 }
             }
             loot.push(row)
@@ -344,6 +360,7 @@ pub fn holdings(s: &State) -> Value {
     value
 }
 fn level_info(v: &mut Value, level: Option<u8>, xp: Option<u64>) {
+    v["exp_now"] = json!(xp);
     let Some(limit) = level
         .and_then(|n| n.checked_sub(1))
         .and_then(|n| crate::profile::EXP.get(n as usize))
@@ -352,16 +369,30 @@ fn level_info(v: &mut Value, level: Option<u8>, xp: Option<u64>) {
     else {
         return;
     };
-    let avg = v["exp_per_hour"].as_f64();
-    v["percent_per_hour"] = json!(avg.map(|a| a * 100. / limit as f64));
-    if let Some(x) = xp.filter(|&n| n <= limit) {
-        v["exp_now"] = x.into();
-        v["exp_percent"] = json!(x as f64 * 100. / limit as f64);
-        let rate = v["exp_per_hour_5m"].as_f64().filter(|a| *a > 0.).or(avg);
-        v["eta_seconds"] = json!(rate
-            .filter(|a| *a > 0.)
-            .map(|a| (limit - x) as f64 * 3600. / a))
+    let avg = v["exp_per_hour"].as_f64().filter(|a| *a != 0.);
+    v["percent_per_hour"] = json!(avg.map(|a| a / limit as f64 * 100.));
+    if let Some(x) = xp {
+        v["exp_percent"] = json!(x as f64 / limit as f64 * 100.);
+        // Tracker.summarize falls back only for a zero or absent recent
+        // rate. The desktop renders a negative ETA as unknown after death.
+        let rate = v["exp_per_hour_5m"].as_f64().filter(|a| *a != 0.).or(avg);
+        v["eta_seconds"] = json!(rate.map(|a| (limit as f64 - x as f64) / a * 3600.))
     }
+}
+
+#[test]
+fn death_does_not_show_a_positive_eta_from_an_older_average() {
+    let mut v = json!({"exp_per_hour":200., "exp_per_hour_5m":-10.});
+    level_info(&mut v, Some(1), Some(1));
+    assert!(v["eta_seconds"].as_f64().unwrap() < 0.);
+    v["exp_per_hour_5m"] = json!(0.);
+    level_info(&mut v, Some(1), Some(1));
+    assert!(v["eta_seconds"].as_f64().unwrap() > 0.);
+    v["exp_per_hour"] = json!(0.);
+    level_info(&mut v, Some(1), Some(1));
+    assert!(v["eta_seconds"].is_null() && v["percent_per_hour"].is_null());
+    level_info(&mut v, None, Some(42));
+    assert_eq!(v["exp_now"], 42);
 }
 fn segment_row(p: &Segment, d: f64, book: &Book) -> Value {
     let buffs = p
@@ -415,8 +446,8 @@ pub fn row(
             .find(|(k, _)| *k == id)
             .map_or_else(|| format!("职业 {id}"), |(_, name)| name.to_string())
     });
-    let (loot, cost, pending) = book.value(s);
-    let net = s.mesos as f64 + loot as f64 - cost as f64 - s.mesos_spent as f64;
+    let (loot, cost, pending) = book.value(s, summary);
+    let net = s.mesos as f64 + loot - cost - s.mesos_spent as f64;
     let rate = |v: f64| (s.active > 0.).then(|| v * 3600. / s.active);
     let mut v = json!({"id":crate::services::run_id(s.start,s.indices.first().copied().unwrap_or_default()),"status":status,"character":{"key":key,"name":name,"level":level,"job":job},"level":level,"job_name":job_name,"level_start":parts[0].0.level,"map_id":s.map,"map_name":s.map.and_then(|k|book.map_name(k)),"started_at":s.start,"ended_at":(status=="ended").then_some(s.last),"active_seconds":s.active.round_ties_even(),"idle_seconds":(t-s.start-s.active).max(0.).round_ties_even(),"exp":s.net_exp(),"exp_per_hour":(s.active>=30.).then(||s.net_exp() as f64*3600./s.active),"exp_lost":s.lost,"deaths":s.deaths,"exp_bridged":s.bridged,"gaps":s.bag_gaps,"kills":s.kills,"kills_per_hour":rate(s.kills as f64),"kills_estimated":s.kills_estimated});
     let extra = json!({"mesos":s.mesos,"mesos_spent":s.mesos_spent,"item_value":loot,"basic_value":book.basic(s),"consume_cost":cost,"net":net,"net_per_hour":rate(net),"cash_per_hour":rate(s.mesos as f64),"pending_prices":pending,"hp_lost":s.combat.hp_lost,"hp_drops":s.hp_drops,"pet_used":s.pet_uses,"buffs":[],"pets":[],"recent":[],"segments":Segment::map_sections(parts.iter().copied()).iter().map(|p|segment_row(p,p.active,book)).collect::<Vec<_>>()});
@@ -530,6 +561,14 @@ fn repeated_equipment_and_unknown_rolls_keep_their_own_timestamps_and_attributes
     assert_eq!(stack["quantity"], 800);
     assert_eq!(stack["value"], 600000.);
     assert_eq!(stack["notable"], false);
+    assert_eq!(stack["alert"], false);
+    assert_eq!(stack["basis"], "按回复量");
+    s.account(Some(9), 11., Event::Item(2020027, 750));
+    let later = row(&s.current_run(12.).unwrap(), &s, &book, "active", None, 12.);
+    let stack = &later["loot"][0];
+    assert_eq!(stack["notable"], true);
+    assert_eq!(stack["alert"], false);
+    assert_eq!(later["recent"][0]["alert"], true);
     let gear = loot
         .iter()
         .filter(|r| r["item_id"] == id)
@@ -567,8 +606,8 @@ fn closing_exclusions_are_local_and_not_retroactive_or_used_for_public_map_value
         assert_eq!(local["loot"][0]["excluded"], on);
         assert_eq!(local["consumables"][0]["excluded"], on);
         assert_eq!(local["recent"][0]["excluded"], on);
-        assert_eq!(local["item_value"], if on { 0 } else { 1500 });
-        assert_eq!(local["consume_cost"], if on { 0 } else { 750 });
+        assert_eq!(local["item_value"], if on { 0. } else { 1500. });
+        assert_eq!(local["consume_cost"], if on { 0. } else { 750. });
         assert_eq!(local["timeline"]["net"][0], if on { 0 } else { 750 });
         assert_eq!(book.map_value(&saved), (1500, 750, 0));
         assert_eq!(book.rules.exclude_enabled, !on);
@@ -594,9 +633,9 @@ fn map_split_keeps_the_previous_maps_exclusions() {
     std::sync::Arc::make_mut(&mut s.rules).exclude_enabled = false;
     let book = Book::default();
     let (live, prior) = s.live_records(90.);
-    assert_eq!(book.value(&live[0]).0, 750);
-    assert_eq!(book.value(&prior[0]).0, 0);
+    assert_eq!(book.value(&live[0], &s).0, 750.);
+    assert_eq!(book.value(&prior[0], &s).0, 0.);
     s.control("end", 150.);
-    assert_eq!(book.value(&s.runs[0]).0, 0);
-    assert_eq!(book.value(&s.runs[1]).0, 750);
+    assert_eq!(book.value(&s.runs[0], &s).0, 0.);
+    assert_eq!(book.value(&s.runs[1], &s).0, 750.);
 }

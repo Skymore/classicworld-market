@@ -21,6 +21,7 @@ pub(super) struct Http {
     pub status: u32,
     pub date: Option<f64>,
     pub retry_after: Option<u32>,
+    pub conflict: Option<&'static str>,
 }
 impl std::fmt::Display for Http {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,6 +35,7 @@ impl Http {
             status,
             date: None,
             retry_after: None,
+            conflict: None,
         }
     }
     pub fn parse(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
@@ -371,6 +373,77 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn fresh_market_records_precede_eligible_retries() -> Result<()> {
+        let temp = Scratch::new()?;
+        for n in 1..=4 {
+            let path = temp.stage(n)?;
+            if n % 2 != 0 {
+                save(
+                    &sidecar(&path, "retries"),
+                    Retry {
+                        attempts: 1,
+                        after: 999.,
+                    },
+                )?;
+            }
+        }
+        let mut order = vec![];
+        assert_eq!(
+            drain(&temp.market(), 1000., |route, body| {
+                assert_eq!(route, BATCH);
+                let items: Value = serde_json::from_slice(body)?;
+                for item in items["observations"].as_array().unwrap() {
+                    order.push(item["shop_id"].as_u64().unwrap() % 2);
+                }
+                Ok(json!({"ok":true,"results":vec![json!({"status":201});4]}))
+            })?,
+            4
+        );
+        assert_eq!(order, [0, 0, 1, 1]);
+        Ok(())
+    }
+    #[test]
+    fn collector_wide_refusals_beat_earlier_temporary_batch_failures() -> Result<()> {
+        for code in [401, 403, 429] {
+            let temp = Scratch::new()?;
+            let paths = (1..=3).map(|n| temp.stage(n)).collect::<Result<Vec<_>>>()?;
+            let result = drain(&temp.market(), 1000., |route, _| {
+                assert_eq!(route, BATCH);
+                Ok(json!({"ok":true,"results":[{"status":503},{"status":code},{"status":200}]}))
+            });
+            let error = result.unwrap_err();
+            assert!(!temporary(error.as_ref()));
+            assert_eq!(Http::parse(error.as_ref()).unwrap().status, code);
+            assert_eq!(paths.iter().filter(|p| p.exists()).count(), 2);
+        }
+        Ok(())
+    }
+    #[test]
+    fn only_an_unsupported_batch_route_persists_across_upload_passes() -> Result<()> {
+        for code in [400, 404, 405, 413] {
+            let temp = Scratch::new()?;
+            let disabled = std::sync::atomic::AtomicBool::new(false);
+            let mut probes = 0;
+            for n in [1, 3] {
+                temp.stage(n)?;
+                temp.stage(n + 1)?;
+                assert_eq!(
+                    crate::sync::drain_with(&temp.market(), 1000., &disabled, |route, _| {
+                        if route == BATCH {
+                            probes += 1;
+                            return Err(Http::status(code).into());
+                        }
+                        assert_eq!(route, MARKET);
+                        Ok(json!({"ok":true}))
+                    })?,
+                    2
+                );
+            }
+            assert_eq!(probes, if matches!(code, 404 | 405) { 1 } else { 2 });
+        }
+        Ok(())
+    }
     #[test]
     fn mixed_batch_preserves_per_record_outcomes() -> Result<()> {
         let temp = Scratch::new()?;

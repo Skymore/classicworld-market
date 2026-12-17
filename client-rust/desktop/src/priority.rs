@@ -9,9 +9,9 @@ const AGE: f64 = 12. * 3600.;
 #[derive(Default)]
 pub struct Targets {
     sources: [Vec<Hint>; 2],
-    done: HashMap<Key, f64>,
+    done: HashMap<Key, (Key, f64)>,
     order: VecDeque<Key>,
-    pending: Option<(Place, Vec<Key>)>,
+    pending: Option<(Place, Vec<(Key, Key)>)>,
     recent_only: bool,
 }
 struct Hint {
@@ -20,6 +20,7 @@ struct Hint {
     expires: f64,
     owner: String,
     key: Key,
+    identity: Key,
 }
 #[derive(Default)]
 struct Shop {
@@ -143,15 +144,21 @@ impl Targets {
             shop.offers.sort_unstable();
             let mut hash = Sha256::new();
             hash.update(json!([place, owner]).to_string());
+            let identity: Key = hash.clone().finalize().into();
             for offer in shop.offers {
                 hash.update(offer);
             }
+            let key: Key = hash.finalize().into();
             hints.push(Hint {
                 place,
                 owner: owner.into(),
                 observed: shop.observed,
                 expires: shop.observed + max_age,
-                key: hash.finalize().into(),
+                key,
+                // run_recent remembers only the last offers per owner.
+                // Live priority deliberately remembers every completed
+                // fingerprint over the full 12-hour window.
+                identity: if self.recent_only { identity } else { key },
             });
         }
         hints.sort_unstable_by(|a, b| {
@@ -166,20 +173,31 @@ impl Targets {
     fn next(&mut self, now: f64) -> Option<Place> {
         self.take_hint(now, false)
     }
+    fn at_checkpoint(&mut self, now: f64) -> Option<Place> {
+        // A late initial response can arrive after the ordinary route has
+        // started. Accept it at a safe boundary without outranking live hits.
+        self.take_hint(now, true).or_else(|| self.next(now))
+    }
     fn take_hint(&mut self, now: f64, live_only: bool) -> Option<Place> {
         if self.pending.is_some() {
             return None;
         }
         let cooldown = if self.recent_only { 300. } else { AGE };
         while let Some(&k) = self.order.front() {
-            if self.done[&k] > now - cooldown {
+            if self.done[&k].1 > now - cooldown {
                 break;
             }
             self.order.pop_front();
             self.done.remove(&k);
         }
-        let eligible =
-            |h: &&Hint| h.observed <= now && now <= h.expires && !self.done.contains_key(&h.key);
+        let eligible = |h: &&Hint| {
+            h.observed <= now
+                && now <= h.expires
+                && self
+                    .done
+                    .get(&h.identity)
+                    .is_none_or(|(key, _)| *key != h.key)
+        };
         let place = self.sources[usize::from(live_only)..]
             .iter()
             .flatten()
@@ -191,7 +209,7 @@ impl Targets {
             .flatten()
             .filter(eligible)
             .filter(|h| h.place == place)
-            .map(|h| h.key)
+            .map(|h| (h.identity, h.key))
             .collect();
         self.pending = Some((place, keys));
         Some(place)
@@ -205,12 +223,15 @@ impl Targets {
         if expected != place {
             return;
         }
-        for key in keys {
-            if self.done.contains_key(&key) {
-                continue;
+        for (identity, key) in keys {
+            if let Some((previous, _)) = self.done.get(&identity) {
+                if *previous == key {
+                    continue;
+                }
+                self.order.retain(|k| *k != identity);
             }
-            self.done.insert(key, now);
-            self.order.push_back(key);
+            self.done.insert(identity, (key, now));
+            self.order.push_back(identity);
             if self.order.len() > 4096 {
                 self.done.remove(&self.order.pop_front().unwrap());
             }
@@ -302,10 +323,15 @@ impl Navigation {
             self.current.checkpoint(size, visited)?;
             self.current.save()?;
         }
-        if trade.plan["scan"]["mode"] != "priority" {
+        // Full-market runs also yield to an authenticated live hit. The
+        // one-shot historical pass is only populated for priority runs.
+        if !matches!(
+            trade.plan["scan"]["mode"].as_str(),
+            Some("priority" | "market")
+        ) {
             return Ok(false);
         }
-        let hint = trade.targets.lock().unwrap().take_hint(crate::now(), true);
+        let hint = trade.targets.lock().unwrap().at_checkpoint(crate::now());
         let Some(p) = hint else {
             return Ok(false);
         };
@@ -434,6 +460,29 @@ fn invitation_refresh_cannot_keep_an_old_run_version_or_live_scope() {
     assert!(!t.has_recent(12.));
 }
 #[test]
+fn recent_price_reversal_is_new_but_live_priority_keeps_both_fingerprints() {
+    for mode in ["recent", "priority"] {
+        let mut t = Targets::default();
+        let plan = json!({"scan":{"mode":mode,"recent_minutes":10},"watches":[{"item_id":2000001,"limit":0,"groups":[{"cap":90,"buy":true}]}]});
+        let update = |t: &mut Targets, price: u64, at: f64| {
+            t.refresh(mode=="priority",&json!({"listings":[{
+                "owner_name":"test","location":{"channel":2,"room":7},
+                "observed":at,"item_id":2000001,"stock":2,"source":"packet","price":price,"bundle":1
+            }]}),&plan,at);
+        };
+        for (price, at) in [(20, 11.), (21, 12.)] {
+            update(&mut t, price, at);
+            assert_eq!(t.next(at), Some((2, 7)));
+            t.finished((2, 7), at);
+            assert_eq!(t.next(at), None);
+        }
+        update(&mut t, 20, 13.);
+        assert_eq!(t.next(13.), (mode == "recent").then_some((2, 7)));
+        assert_eq!(t.done.len(), if mode == "recent" { 1 } else { 2 });
+        assert_eq!(t.order.len(), t.done.len());
+    }
+}
+#[test]
 fn recent_only_revisits_unchanged_offers_after_five_minutes() {
     let mut t = Targets::default();
     let plan = json!({"scan":{"mode":"recent","recent_minutes":10},"watches":[{"item_id":2000001,"limit":0,"groups":[{"cap":90,"buy":true}]}]});
@@ -461,10 +510,10 @@ fn hints_are_fresh_scoped_and_deduplicated() {
         10.,
     );
     t.refresh(true, &json!({"listings":[row(8,10)]}), &plan, 11.);
-    assert_eq!(t.take_hint(12., true), Some((2, 8)));
-    assert_eq!(t.take_hint(12., true), None);
+    assert_eq!(t.at_checkpoint(12.), Some((2, 8)));
+    assert_eq!(t.at_checkpoint(12.), None);
     t.finished((2, 8), 12.);
-    assert_eq!(t.next(12.), Some((2, 4)));
+    assert_eq!(t.at_checkpoint(12.), Some((2, 4)));
     t.finished((2, 4), 12.);
     t.refresh(true, &json!({"listings":[row(8,10)]}), &plan, 13.);
     assert_eq!(t.next(14.), None);

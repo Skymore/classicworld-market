@@ -885,16 +885,50 @@ struct Window {
 }
 const NATIVE: (i32, i32) = (1366, 768);
 const FULL: (i32, i32) = (1920, 1080);
-fn check_size((w, h): (i32, i32), buying: bool) -> Result<()> {
-    if (w, h) == FULL || (!buying && (w, h) == NATIVE) {
+fn scan_size((w, h): Point) -> bool {
+    (1024..=8192).contains(&w) && (600..=4320).contains(&h)
+}
+fn check_size((w, h): Point, buying: bool) -> Result<()> {
+    if (w, h) == FULL || (!buying && scan_size((w, h))) {
         return Ok(());
     }
     let supported = if buying {
         "1920 × 1080"
     } else {
-        "1366 × 768 或 1920 × 1080"
+        "1024 × 600 至 8192 × 4320"
     };
     Err(format!("游戏窗口为 {w} × {h}，请调整为 {supported}").into())
+}
+// Preserve native control templates. Other sizes use a single reference
+// image shared by menu, stall, field and visitor detection for this frame.
+fn frame_size(size: Point) -> Point {
+    if size == NATIVE {
+        NATIVE
+    } else {
+        FULL
+    }
+}
+fn scan_frame(data: Vec<u8>, w: usize, h: usize) -> Result<(Vec<u8>, usize, usize)> {
+    let size = (w as i32, h as i32);
+    check_size(size, false)?;
+    if size == frame_size(size) {
+        return Ok((data, w, h));
+    }
+    let pixels = stall_match::reference(&Rgba::new(&data, w, h)?, 0.);
+    Ok((pixels, 1920, 1080))
+}
+fn client_point((x, y): Point, size: Point) -> Point {
+    let (w, h) = frame_size(size);
+    let scale = |v: i32, n: i32, d: i32| {
+        (f64::from(v) * (f64::from(n) / f64::from(d))).round_ties_even() as i32
+    };
+    (scale(x, size.0, w), scale(y, size.1, h))
+}
+fn visitor_region(button: Point, (w, h): Point, size: Point) -> [i32; 4] {
+    // Legacy _map_state rounds origin and extent separately.
+    let (x, y) = client_point((button.0 - w / 2, button.1 - h / 2), size);
+    let (dx, dy) = client_point((w, h), size);
+    [x, y, x + dx.max(1), y + dy.max(1)]
 }
 impl Window {
     fn current(target: Option<Target>, buying: bool) -> Result<Self> {
@@ -951,7 +985,7 @@ impl Window {
         latest: &mut Vec<u8>,
     ) -> Result<Option<(Point, Point)>> {
         let expected = queue.selected()?;
-        let size = self.size;
+        let size = frame_size(self.size);
         let verify = |pixels: &[u8],
                       queue: &mut scan_stalls::Queue,
                       detector: &mut scan_stalls::Detector|
@@ -1026,8 +1060,7 @@ impl Window {
             return Err("离店按钮已改变，已保留进度".into());
         }
         let (w, h) = (vision.leave.w as i32, vision.leave.h as i32);
-        let (x, y) = (button.0 - w / 2, button.1 - h / 2);
-        self.leave_shop([x, y, x + w, y + h])
+        self.leave_shop(visitor_region(button, (w, h), self.size))
     }
     fn act(&self, a: Action) -> Result<()> {
         self.check()?;
@@ -1064,6 +1097,7 @@ impl Window {
                 post(WM_KEYUP, v.into(), param | 0xc0000000)?;
             }
             Action::Open((x, y)) | Action::Leave((x, y)) | Action::Scroll((x, y)) => {
+                let (x, y) = client_point((x, y), self.size);
                 if !(1..self.size.0 - 1).contains(&x) || !(1..self.size.1 - 1).contains(&y) {
                     return Err("坐标越界".into());
                 }
@@ -1178,7 +1212,9 @@ fn scan(
         window.check()?;
     }
     let mut vision = Vision::new(window.size == NATIVE)?;
-    let mut detector = recoverable.then(scan_stalls::Detector::new).transpose()?;
+    let mut detector = recoverable
+        .then(|| scan_stalls::Detector::for_client(window.size))
+        .transpose()?;
     let mut queue = scan_stalls::Queue::default();
     let mut recovery = recovery::Recovery::default();
     let mut interrupted = false;
@@ -1326,7 +1362,9 @@ fn scan(
             field = scan_field::Field::default();
             if vision.native != (window.size == NATIVE) {
                 vision = Vision::new(window.size == NATIVE)?;
-                detector = Some(scan_stalls::Detector::new()?);
+            }
+            if let Some(d) = &mut detector {
+                d.set_size(window.size)?;
             }
             plan = Plan::new(false);
             reader = Session::default();
@@ -2125,6 +2163,7 @@ fn scan(
                 if recoverable || trade.is_some() {
                     plan.seen
                         .extend_from_slice(tour.current.visited(window.size));
+                    crate::desktop::room_progress((ch, room), plan.seen.len());
                 }
                 reader = Session::default();
                 since = Instant::now();
@@ -2184,7 +2223,7 @@ fn scan(
                         && view.channel.is_none()
                         && leave.len() == 1
                         && saved.is_some()
-                        && buyer.visit(&window, feed, shops, epoch, &f, p)?
+                        && buyer.visit(&window, feed, shops, epoch, (&f, &vision), p)?
                     {
                         plan.phase = Phase::Reading(p);
                         since = Instant::now();
@@ -2250,6 +2289,7 @@ fn scan(
             ticket = None;
             tour.current.checkpoint(window.size, &plan.seen)?;
             tour.save()?;
+            crate::desktop::room_progress((tour.current.channel, target), plan.seen.len());
             if crate::ui::scan_update_pending() {
                 return Ok("已保存扫描进度，准备更新".into());
             }
@@ -2432,11 +2472,12 @@ mod tests {
         let mut checked = 0;
         let mut stalls = 0;
         let mut leaves = 0;
-        let mut detector = scan_stalls::Detector::new()?;
+        let mut detector = scan_stalls::Detector::for_client(FULL)?;
         for path in std::fs::read_to_string(list)?.lines() {
             let (rgba, w, h) = crate::scanner::decode_png(std::path::Path::new(path))?;
             let size = (w as i32, h as i32);
-            check_size(size, false)?;
+            detector.set_size(size)?;
+            let (rgba, w, h) = scan_frame(rgba, w, h)?;
             let f = Rgba::new(&rgba, w, h)?;
             let v = Vision::new(size == NATIVE)?;
             // Optional comparison of the previous repeated detector and
@@ -2523,7 +2564,12 @@ mod tests {
                     .map(|s| s.click)
                     .collect()
             };
-            let exit = v.leave.locate(&f);
+            let exit: Vec<_> = v
+                .leave
+                .locate(&f)
+                .into_iter()
+                .map(|p| client_point(p, size))
+                .collect();
             for &(x, y) in hits.iter().chain(&exit) {
                 assert!((1..size.0 - 1).contains(&x) && (1..size.1 - 1).contains(&y));
             }
@@ -2571,10 +2617,25 @@ mod tests {
         assert!(check_size(NATIVE, false).is_ok());
         assert!(check_size(FULL, true).is_ok());
         assert!(check_size(NATIVE, true).is_err());
-        assert!(check_size((1280, 720), false)
-            .unwrap_err()
-            .to_string()
-            .contains("1280 × 720"));
+        for size in [
+            (1024, 600),
+            (1280, 720),
+            (1600, 900),
+            (2560, 1440),
+            (8192, 4320),
+        ] {
+            assert!(check_size(size, false).is_ok());
+            assert!(check_size(size, true).is_err());
+            assert_eq!(client_point((960, 540), size), (size.0 / 2, size.1 / 2));
+        }
+        for size in [(1023, 768), (1280, 599), (8193, 1080), (1920, 4321)] {
+            assert!(check_size(size, false).is_err());
+        }
+        assert_eq!(
+            visitor_region((960, 540), (61, 25), (1280, 720)),
+            [620, 352, 661, 369]
+        );
+        assert_eq!(client_point((500, 521), NATIVE), (500, 521));
         let v = Vision::new(true)?;
         let mut f = market_core::reader::RgbaBuf::filled(1366, 768, [0; 3]);
         let draw = |f: &mut market_core::reader::RgbaBuf, p: &Patch, x: usize, y: usize| {

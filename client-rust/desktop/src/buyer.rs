@@ -35,6 +35,7 @@ pub struct Trade {
     device: String,
     pub budget: u64,
     remaining: AtomicU64,
+    spent_here: AtomicU64,
     pub limits: crate::settings::SweepLimits,
     pub recent_only: bool,
     pub recent: Mutex<VecDeque<Value>>,
@@ -149,6 +150,7 @@ impl Trade {
             .as_u64()
             .filter(|v| *v <= budget)
             .ok_or("云端剩余预算无效")?;
+        let spent_here = device_spend(r, budget).ok_or("设备支出无效")?;
         let recent_only = r["plan"]["scan"]["mode"] == "recent";
         let ends_at = r["ends_at"]
             .as_str()
@@ -194,6 +196,7 @@ impl Trade {
             checked: AtomicU64::new(0),
             budget,
             remaining: AtomicU64::new(remaining),
+            spent_here: AtomicU64::new(spent_here),
             limits,
             recent_only,
             recent: Mutex::new(VecDeque::new()),
@@ -222,8 +225,29 @@ impl Trade {
     }
     pub fn funds(&self, spent: u64) -> u64 {
         self.limits
-            .order(self.budget, spent)
+            .order(
+                self.budget,
+                spent.max(self.spent_here.load(Ordering::Acquire)),
+            )
             .min(self.remaining.load(Ordering::Acquire))
+    }
+    // The run snapshot includes earlier participation by the same device.
+    // Never add it to this process's overlapping local purchase counter.
+    pub(crate) fn sync_funds(&self, r: &Value) -> bool {
+        let Some(spent) = device_spend(r, self.budget) else {
+            self.stop();
+            return false;
+        };
+        let Some(left) = r["remaining"].as_u64().filter(|n| *n <= self.budget) else {
+            self.stop();
+            return false;
+        };
+        if !self.accepts(r) {
+            return false;
+        }
+        self.spent_here.store(spent, Ordering::Release);
+        self.remaining.store(left, Ordering::Release);
+        true
     }
     pub fn beat(&self) -> Result<()> {
         if !self.valid() {
@@ -269,9 +293,9 @@ impl Trade {
         }
         let price = row["price"].as_u64().filter(|p| *p > 0).ok_or("缺少价格")?;
         let stock = row["stock"].as_u64().ok_or("缺少库存")?;
-        let qty = qty
-            .min(stock)
-            .min(self.remaining.load(Ordering::Acquire) / price);
+        // A device snapshot may have arrived since the visible row was
+        // checked. Intersect the caller's local cap with the latest totals.
+        let qty = qty.min(stock).min(self.funds(0) / price);
         if qty == 0 {
             return Ok(None);
         }
@@ -342,6 +366,65 @@ pub struct Order {
 fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
+fn device_spend(r: &Value, budget: u64) -> Option<u64> {
+    match r.get("spent_here") {
+        None => Some(0),
+        Some(v) => v.as_u64().filter(|n| *n <= budget),
+    }
+}
+fn valid_group(group: &Value) -> bool {
+    if group["buy"] != true
+        || group["unpriced"] == true
+        || !group["cap"]
+            .as_f64()
+            .is_some_and(|x| (0.000001..=1e15).contains(&x))
+    {
+        return false;
+    }
+    let f = &group["reminder"];
+    if f.is_null() {
+        return true;
+    }
+    if !f.is_object()
+        || f.get("percentile").is_some_and(|x| x != "all")
+        || f.get("stock")
+            .is_some_and(|x| !matches!(x.as_str(), Some("all" | "known" | "unknown")))
+        || f.get("equipment")
+            .is_some_and(|x| !matches!(x.as_str(), Some("all" | "captured" | "bonus")))
+        || !f["minPrice"].is_null()
+            && !f["minPrice"]
+                .as_f64()
+                .is_some_and(|x| (0.0..=1e15).contains(&x))
+        || !f["minStock"].is_null()
+            && !f["minStock"]
+                .as_u64()
+                .is_some_and(|x| (1..=1_000_000_000).contains(&x))
+        || ["minUpgrades", "maxUpgrades"]
+            .iter()
+            .any(|k| !f[*k].is_null() && f[*k].as_u64().is_none_or(|n| n > 15))
+        || f["minUpgrades"]
+            .as_u64()
+            .zip(f["maxUpgrades"].as_u64())
+            .is_some_and(|(l, r)| l > r)
+    {
+        return false;
+    }
+    f.get("stats").is_none_or(|stats| {
+        stats.as_array().is_some_and(|s| {
+            s.len()
+                <= crate::gear::KEYS
+                    .iter()
+                    .filter(|key| !key.is_empty())
+                    .count()
+                && s.iter().all(|d| {
+                    d["stat"]
+                        .as_str()
+                        .is_some_and(|key| !key.is_empty() && crate::gear::KEYS.contains(&key))
+                        && (d["min"].is_null() || d["min"].as_u64().is_some_and(|n| n <= 65535))
+                })
+        })
+    })
+}
 pub(crate) fn valid_plan(v: &Value) -> bool {
     let mut ids = std::collections::HashSet::new();
     let w = rows(&v["watches"]);
@@ -353,9 +436,7 @@ pub(crate) fn valid_plan(v: &Value) -> bool {
                 .is_some_and(|id| (1_000_000..=5_999_999).contains(&id) && ids.insert(id))
                 && r["limit"].as_u64().is_some_and(|n| n <= 9999)
                 && (1..=12).contains(&groups.len())
-                && groups
-                    .iter()
-                    .all(|g| g["cap"].as_f64().is_some_and(|n| n > 0. && n <= 1e15))
+                && groups.iter().all(valid_group)
         })
 }
 fn enrich(plan: &Value, fetch: impl FnOnce(&str) -> Result<Value>) -> Result<Value> {
@@ -579,6 +660,39 @@ mod tests {
         json!({"location":{"channel":1,"room":2},"owner":{"character_id":123,"name":"test"},"shop_id":4})
     }
     #[test]
+    fn reject_invalid_filters_before_join_or_reservation() {
+        let mut valid = plan();
+        valid["watches"][0]["groups"][0]["reminder"] = json!({
+            "equipment":"bonus","stock":"known","minPrice":0,"percentile":"all",
+            "minUpgrades":0,"maxUpgrades":15,"minStock":1,"stats":[{"stat":"dex","min":1}]
+        });
+        assert!(valid_plan(&valid));
+        for (field, bad) in [
+            ("minUpgrades", json!(-1)),
+            ("maxUpgrades", json!(16)),
+            ("minPrice", json!(-1)),
+            ("minStock", json!(0)),
+            ("minStock", json!(1_000_000_001)),
+            ("stock", json!("invalid")),
+            ("percentile", json!("25")),
+            ("equipment", json!("missing")),
+            ("stats", json!([{"stat":"invalid"}])),
+            ("stats", json!([{"stat":"dex","min":65536}])),
+            ("stats", json!([{"stat":"","min":1}])),
+            ("stats", Value::Null),
+        ] {
+            let mut bad_plan = valid.clone();
+            bad_plan["watches"][0]["groups"][0]["reminder"][field] = bad;
+            assert!(!valid_plan(&bad_plan), "{field}");
+        }
+        let g = &mut valid["watches"][0]["groups"][0];
+        g["reminder"]["minUpgrades"] = 6.into();
+        g["reminder"]["maxUpgrades"] = 5.into();
+        assert!(!valid_plan(&valid));
+        assert!(!valid_group(&json!({"cap":10,"buy":false})));
+        assert!(!valid_group(&json!({"cap":0.0000001,"buy":true})));
+    }
+    #[test]
     fn listing_matches_old_client_and_caps() {
         let mut r = row();
         let mut p = plan();
@@ -675,6 +789,19 @@ mod tests {
         let mut t = Trade::join(&v, &r, 300, mock)?;
         v["participant"]["state"] = "active".into();
         assert!(t.accepts(&v));
+        v["spent_here"] = 220.into();
+        v["remaining"] = 80.into();
+        assert!(t.sync_funds(&v));
+        assert_eq!(t.funds(20), 80);
+        assert_eq!(t.funds(240), 60);
+        let mut other = v.clone();
+        other["id"] = "other".into();
+        other["spent_here"] = 1.into();
+        assert!(!t.sync_funds(&other));
+        assert_eq!(t.funds(20), 80);
+        v["spent_here"] = 0.into();
+        v["remaining"] = 300.into();
+        assert!(t.sync_funds(&v));
         for (key, value) in [
             ("plan_stale", json!(true)),
             ("plan_stale", Value::Null),
@@ -693,6 +820,9 @@ mod tests {
         assert!(t.reserve(&packet(), &row(), "test", 2)?.is_none());
         t.beat()?;
         let k = key(&packet(), &row());
+        t.spent_here.store(220, Ordering::Release);
+        assert!(t.reserve(&packet(), &row(), &k, 3)?.is_none());
+        t.spent_here.store(0, Ordering::Release);
         let mut changed = row();
         changed["price"] = 99.into();
         assert!(t.reserve(&packet(), &changed, &k, 3).is_err());

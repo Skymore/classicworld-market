@@ -315,23 +315,18 @@ impl Fragments {
                         continue;
                     }
                     let bounds = rect((x, y), sample.bounds);
-                    let center = (bounds[0] + bounds[2]) as f64 / 2.;
-                    let exclusion = f64::from(bounds[2] - bounds[0]) * 0.22;
                     let left = px + 5;
                     let right = px + pattern.patch.w as i32 - 5;
-                    let Some((a, b)) = [
-                        (left, right.min((center - exclusion).floor() as i32)),
-                        (left.max((center + exclusion).ceil() as i32), right),
-                    ]
-                    .into_iter()
-                    .find(|(a, b)| b - a >= 3) else {
-                        continue;
-                    };
-                    let mut stall =
-                        Stall::new(anchor, bounds, ((a + b) / 2, y + 12), true, false, true)
-                            .area([a, y + 5, b, y + 19]);
+                    let mut stall = Stall::new(
+                        anchor,
+                        bounds,
+                        ((left + right) / 2, y + 12),
+                        true,
+                        false,
+                        true,
+                    )
+                    .area([left, y + 5, right, y + 19]);
                     stall.base = true;
-                    stall.position = ((left + right) / 2, y + 12);
                     add(out, stall);
                 }
             }

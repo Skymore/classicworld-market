@@ -89,6 +89,14 @@ fn money(s: &str) -> Option<u64> {
     }
     s.replace(',', "").parse().ok()
 }
+// The editable quantity field has no thousands separator; it is not a
+// currency label. Match sweep_screen.Reader.dialog's 1–4 ASCII digits.
+fn quantity(s: &str) -> Option<u64> {
+    if !(1..=4).contains(&s.len()) || s.starts_with('0') || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
 #[derive(Debug, PartialEq)]
 pub(super) enum Dialog {
     Quantity(Option<u64>),
@@ -167,8 +175,7 @@ impl Reader {
             let n = self
                 .input
                 .decode(&mask, false, true)
-                .and_then(|s| money(&s))
-                .filter(|v| (1..=9999).contains(v));
+                .and_then(|s| quantity(&s));
             return Some(Dialog::Quantity(n));
         }
         if yes("confirm-prompt", 611, 369) && yes("cancel", 763, 414) {
@@ -391,6 +398,11 @@ mod tests {
         let reader = Reader::new()?;
         assert!(reader.name(2000000).is_some());
         assert_eq!(money("1,010,101"), Some(1010101));
+        assert_eq!(quantity("1"), Some(1));
+        assert_eq!(quantity("9999"), Some(9999));
+        for s in ["0", "01", "0100", "1,000", "10000", " 10", "+2", ""] {
+            assert!(quantity(s).is_none());
+        }
         for s in ["1,2", " 100", "12,,000", "0,000", "+20", "-1", "", ",123"] {
             assert!(money(s).is_none())
         }

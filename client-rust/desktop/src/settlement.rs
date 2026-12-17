@@ -68,7 +68,7 @@ impl Pending {
         }
         let journal = Journal::open(home, device)?;
         let path = journal.dir.join(format!("{}.json", order.id));
-        if path.try_exists()? {
+        if path.try_exists()? || path.with_extension("review").try_exists()? {
             return Err("已有待核对的交易".into());
         }
         let unknown = json!({"reservation":order.id,"status":"unknown","quantity":0,"spent":0,"reason":"receipt_unverified"});
@@ -155,6 +155,13 @@ pub fn retry(
             failed = true;
             continue;
         };
+        let review = path.with_extension("review");
+        if review.try_exists()? {
+            // Preserve both files for review. A local duplicate must not
+            // repeatedly consume a delivery slot or overwrite evidence.
+            failed = true;
+            continue;
+        }
         if attempted >= 8 {
             failed = true;
             break;
@@ -162,11 +169,7 @@ pub fn retry(
         attempted += 1;
         if let Err(e) = deliver(&path, body, &mut send) {
             // Do not let one permanently conflicting receipt starve all others.
-            if matches!(
-                e.to_string().as_str(),
-                "HTTP 400" | "HTTP 404" | "HTTP 409" | "HTTP 422"
-            ) {
-                let review = path.with_extension("review");
+            if permanent_failure(&e.to_string()) {
                 if !review.try_exists()? {
                     fs::rename(&path, review)?;
                 }
@@ -181,9 +184,26 @@ pub fn retry(
     }
     Ok(())
 }
+fn permanent_failure(message: &str) -> bool {
+    message
+        .strip_prefix("HTTP ")
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|s| (400..500).contains(&s) && !matches!(s, 401 | 408 | 425 | 429))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permanent_conflicts_are_separate_from_retryable_statuses() {
+        for status in [400, 403, 404, 409, 410, 422] {
+            assert!(permanent_failure(&format!("HTTP {status}")));
+        }
+        for message in [
+            "HTTP 401", "HTTP 429", "HTTP 408", "HTTP 425", "HTTP 500", "offline",
+        ] {
+            assert!(!permanent_failure(message));
+        }
+    }
     #[test]
     fn crash_recovery_is_locked_and_does_not_repeat_input() -> Result<()> {
         let home = std::env::temp_dir().join(account::random()?);
@@ -259,6 +279,14 @@ mod tests {
         })
         .is_err());
         assert_eq!(sent, 2);
+        let blocked = Order {
+            id: "a".into(),
+            qty: 1,
+            units: 1,
+            total: 12,
+            deadline: std::time::Instant::now(),
+        };
+        assert!(Pending::begin(&home, "local", &blocked).is_err());
         assert!(retry(&home, "local", |_| panic!("already reviewed")).is_err());
         fs::remove_file(dir.join("a.review"))?;
         retry(&home, "local", |_| panic!("no pending entries"))?;

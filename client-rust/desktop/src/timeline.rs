@@ -35,6 +35,11 @@ impl Sample {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     points: VecDeque<Sample>,
+    // The per-player damage table is intentionally transient. Only the
+    // first measured local attack (including a miss) is needed to retain
+    // the observed DPS denominator when reopening an anonymous history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_measured: Option<f64>,
     // Cumulative uses each actual transaction time, even for older parts
     // of a run. Store just the wall time, item (zero for cash), and signed
     // quantity. Extremely long sessions fall back to the aggregate buckets.
@@ -51,6 +56,15 @@ pub struct Track {
     pub equipment: Vec<(f64, u32, Option<usize>)>,
 }
 impl Track {
+    // Historical sessions may only have compact samples. Newer sessions
+    // store transactions separately until the bounded log fills.
+    pub(crate) fn item_events(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
+        self.transactions
+            .iter()
+            .filter_map(|&(_, id, qty)| (id != 0).then_some((id, qty)))
+            .chain(self.points.iter().flat_map(|p| p.3.iter().copied()))
+    }
+
     pub fn push(&mut self, at: f64, event: Event) {
         let mut p = Sample(at, 0, 0, vec![], 0, 0);
         match event {
@@ -70,7 +84,15 @@ impl Track {
                 }
             }
             Event::Used(id, n, _) => p.item(id, -(n as i64)),
-            Event::Action(_, m) if m.damage > 0 => p.4 = m.damage,
+            Event::Action(_, m)
+                if m.source.is_none() && (m.measured || m.hits > 0 || m.damage > 0) =>
+            {
+                self.first_measured.get_or_insert(at);
+                if m.damage == 0 {
+                    return;
+                }
+                p.4 = m.damage;
+            }
             Event::Kill(_) => p.5 = 1,
             _ => return,
         }
@@ -129,7 +151,7 @@ impl Track {
         self.points.push_back(p)
     }
 }
-const N: usize = 8;
+const N: usize = 6;
 // Cumulative in grind_tracker.py. Interpolate each gain over at most the
 // preceding minute. Sparse drops do not ramp up for hours, and combat events
 // cannot change the slope of the unrelated EXP or income curves.
@@ -177,7 +199,7 @@ struct Index {
 }
 impl Index {
     fn window(&self, t: f64, span: f64) -> [f64; N] {
-        std::array::from_fn(|i| self.curves[i].window(t, span, i < 6))
+        std::array::from_fn(|i| self.curves[i].window(t, span, true))
     }
     fn wall(&self, t: f64) -> f64 {
         let n = self.walls.partition_point(|&(a, _)| a <= t);
@@ -209,6 +231,12 @@ pub fn fill(
     let book = &prices;
     let mut index = Index::default();
     let mut recent_exp = 0.;
+    let mut recent_gains = 0u64;
+    let mut recent_kills = 0u64;
+    let mut recent_damage = 0u64;
+    let mut minute_damage = 0u64;
+    let mut measured_at = None;
+    let mut exp_seen = false;
     let mut offset = 0.;
     let mut slots = BTreeMap::<i64, f64>::new();
     for &(s, duration) in parts {
@@ -216,6 +244,9 @@ pub fn fill(
         offset += duration;
     }
     for &(s, _) in parts {
+        if measured_at.is_none() {
+            measured_at = s.track.first_measured;
+        }
         let mut gear = BTreeMap::<u32, VecDeque<_>>::new();
         if s.track.equipment.is_empty() {
             // Older checkpoints have only the decoded pieces.
@@ -268,20 +299,21 @@ pub fn fill(
             // only the chart and its one-minute rate remove pauses.
             if *t >= now - 300. {
                 recent_exp += *exp as f64;
+                recent_gains = recent_gains.saturating_add((*exp).max(0) as u64);
+                recent_kills = recent_kills.saturating_add(*kills);
+                recent_damage = recent_damage.saturating_add(*damage);
+                if *t >= now - 60. {
+                    minute_damage = minute_damage.saturating_add(*damage);
+                }
             }
             let at = index.active(*t);
             if *exp != 0 {
+                exp_seen = true;
                 index.curves[0].push(at, *exp as f64);
                 *slots.entry((*t / 10.).floor() as i64).or_default() += *exp as f64;
             }
             if *cash != 0 {
                 transfer(&mut index, at, 0, *cash);
-            }
-            if *damage > 0 {
-                index.curves[6].push(at, *damage as f64);
-            }
-            if *kills > 0 {
-                index.curves[7].push(at, *kills as f64);
             }
             for &(id, n) in items {
                 transfer(&mut index, at, id, n);
@@ -312,22 +344,32 @@ pub fn fill(
             json!({"t":run.start+end,"clock":index.wall(end),"exp":v[0]*scale,"net":v[1]*scale}),
         );
     }
-    let window = index.window(length, 300.);
     if active && length >= 30. {
-        data["exp_per_hour_5m"] = json!(recent_exp * 3600. / length.min(300.));
+        if exp_seen {
+            data["exp_per_hour_5m"] = json!(recent_exp * 3600. / length.min(300.));
+        }
         if let Some(last) = history.last() {
             data["net_per_hour_1m"] = last["net"].clone();
             data["exp_per_hour_1m"] = last["exp"].clone();
         }
     }
-    if active {
-        let dps = index.window(length, 60.)[6] / length.min(60.);
-        data["dps"] = json!(dps);
-        data["combat"][0]["dps"] = json!(dps)
-    }
+    // Combat.rows uses wall-clock windows, unlike the XP and income
+    // graphs. Only the local anonymous trajectory survives serialization.
+    // Do not turn incomplete capture into a zero-damage reading.
     if let Some(me) = data["combat"].get_mut(0) {
-        me["dps_5m"] = json!(window[6] / length.min(300.));
-        me["kills_5m"] = json!(window[7] as u64);
+        let known = me["damage"].as_u64().is_some() && me["partial"] != true;
+        let age = now - measured_at.unwrap_or(run.start);
+        me["dps"] = json!((active && known).then(|| minute_damage as f64 / age.clamp(1., 60.)));
+        me["dps_5m"] =
+            json!(known.then(|| recent_damage as f64 / (now - run.start).clamp(1., 300.)));
+        me["kills_5m"] = json!(recent_kills);
+        if exp_seen {
+            me["exp_received_5m"] = json!(recent_gains);
+        }
+        if let Some(first) = measured_at.filter(|_| known) {
+            me["average_dps"] =
+                json!(run.combat.damage as f64 / (length - index.active(first).max(0.)).max(1.));
+        }
     }
     data["rate_history"] = Value::Array(history);
     let length = if active {
@@ -371,6 +413,88 @@ pub fn fill(
             .collect::<Vec<_>>())
     }
     data["timeline"] = chart
+}
+
+#[test]
+fn anonymous_history_uses_observed_damage_and_wall_clock_windows() {
+    use crate::combat::Meter;
+    let mut old = Segment {
+        start: 10.,
+        last: 60.,
+        active: 50.,
+        ..Default::default()
+    };
+    let mut new = Segment {
+        start: 610.,
+        last: 660.,
+        active: 50.,
+        ..Default::default()
+    };
+    for (s, at, damage) in [(&mut old, 50., 800), (&mut new, 650., 600)] {
+        let hit = Meter {
+            damage,
+            hits: 1,
+            measured: true,
+            ..Default::default()
+        };
+        s.track.push(at, Event::Action(0, hit));
+        s.track.push(at, Event::Gain(100));
+        s.track.push(at, Event::Kill(1));
+        s.combat = hit;
+        s.kills = 1;
+        s.exp = 100;
+        s.mobs.insert(1, 1);
+    }
+    new.track.push(655., Event::Loss(20));
+    let mut s = crate::business::Stats::default();
+    let mut combined = Segment {
+        start: old.start,
+        indices: vec![0, 1],
+        ..Default::default()
+    };
+    combined.absorb(&old);
+    combined.absorb(&new);
+    combined.lost = 20;
+    let bytes = serde_json::to_vec(&[old, new]).unwrap();
+    s.segments = serde_json::from_slice(&bytes).unwrap();
+    let book = Book::default();
+    let row = crate::details::row(&combined, &s, &book, "ended", None, 660.);
+    let own = &row["combat"][0];
+    assert_eq!(own["exp_received_5m"], 100);
+    assert_eq!(own["kills_5m"], 1);
+    assert!(own["kill_exp_5m"].is_null());
+    assert_eq!(own["kill_exp"], 2);
+    assert_eq!(own["dps_5m"], 2.);
+    assert!(own["dps"].is_null());
+    assert_eq!(row["average_dps"], 1400. / 60.);
+    // A restored run receives new team data for only its post-restart tail.
+    combined.team.push(650., Event::Gain(1));
+    let row = crate::details::row(&combined, &s, &book, "active", None, 660.);
+    assert_eq!(row["dps"], 10.);
+    assert_eq!(row["exp_per_hour_5m"], 80. * 3600. / 100.);
+    assert_eq!(row["combat"][0]["exp_received_5m"], 100);
+    assert_eq!(row["combat"][0]["kill_exp"], 2);
+}
+
+#[test]
+fn missing_or_incomplete_damage_is_not_a_measured_zero() {
+    let mut run = Segment {
+        start: 1.,
+        active: 60.,
+        ..Default::default()
+    };
+    let s = crate::business::Stats::default();
+    let book = Book::default();
+    for (measured, partial) in [(false, 0), (true, 1), (true, 0)] {
+        run.combat.measured = measured;
+        run.combat.partial = partial;
+        let row = crate::details::row(&run, &s, &book, "active", None, 61.);
+        let expected = (measured && partial == 0).then_some(0.);
+        assert_eq!(row["dps"].as_f64(), expected);
+        assert_eq!(row["combat"][0]["dps_5m"].as_f64(), expected);
+        assert_eq!(row["average_dps"].as_f64(), expected);
+        assert!(row["exp_per_hour_5m"].is_null());
+    }
 }
 
 #[test]

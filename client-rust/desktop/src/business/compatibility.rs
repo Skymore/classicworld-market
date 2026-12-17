@@ -92,6 +92,89 @@ fn snapshot_fields_are_local_to_one_actor_even_after_manual_resume() {
     assert!(!local.contains("alpha") && !local.contains("beta"));
 }
 
+// The ordinary bag layout is the same synthetic fixture used by
+// test_market_inventory.record, with no variable-length book list.
+fn bag_snapshot(actor: u32, map: u32, potions: u16, balance: u64) -> Vec<u8> {
+    let mut d = snapshot(actor, b"demo", map, 10, 100, 40);
+    d[336..344].copy_from_slice(&balance.to_le_bytes());
+    for cap in d[348..360].as_chunks_mut::<2>().0 {
+        cap.copy_from_slice(&48u16.to_le_bytes());
+    }
+    let mut row = [0u8; 43];
+    row[0] = 2;
+    row[2] = 2;
+    row[3..7].copy_from_slice(&2000001u32.to_le_bytes());
+    row[16..20].fill(255);
+    row[20] = 1;
+    row[21..23].copy_from_slice(&potions.to_le_bytes());
+    d.extend(row);
+    d.extend([0; 13]);
+    d
+}
+fn blind_inventory() -> (State, Stats) {
+    let mut st = State::default();
+    let mut s = Stats::default();
+    st.server(&mut s, "test", 1., &bag_snapshot(7, 5, 100, 1000));
+    assert_eq!(st.bag.as_ref().unwrap().uses(2, 2000001), 100);
+    for i in 1..=3 {
+        gain(&mut st, &mut s, 1. + i as f64, 40 + 10 * i);
+    }
+    assert_eq!(s.phase(st.ledger_id()), Some(true));
+    st.server(&mut s, "test", 5., &[0x72, 0, 0xff]);
+    assert!(st.bag.is_none());
+    (st, s)
+}
+fn money(st: &mut State, s: &mut Stats, t: f64, n: u64) {
+    let mut d = vec![0x7e, 0, 0, 0, 1];
+    d.extend((1u32 << 18).to_le_bytes());
+    d.extend(n.to_le_bytes());
+    d.extend([0, 0]);
+    st.server(s, "test", t, &d);
+}
+#[test]
+fn full_snapshot_recovers_a_same_socket_bag_gap_once_without_rearming_xp() {
+    let (mut st, mut s) = blind_inventory();
+    let restored = bag_snapshot(7, 5, 88, 1900);
+    st.server(&mut s, "test", 6., &restored);
+    st.server(&mut s, "test", 7., &restored);
+    assert_eq!((s.used, s.mesos, s.estimated_changes), (12, 900, 2));
+    assert_eq!((s.exp, s.exp_bridged, s.pet_used), (30, 0, 0));
+    assert_eq!(s.phase(st.ledger_id()), Some(true));
+    assert_eq!(s.current_run(7.).unwrap().consumption[&2000001], 12);
+    let (mut st, mut s) = blind_inventory();
+    money(&mut st, &mut s, 5.5, 1900);
+    st.server(&mut s, "test", 6., &restored);
+    assert_eq!((s.used, s.mesos, s.estimated_changes), (12, 900, 1));
+}
+#[test]
+fn balance_only_does_not_extend_the_one_hour_bag_gap_limit() {
+    for (at, expected) in [(3604., 12), (3604.01, 0)] {
+        let (mut st, mut s) = blind_inventory();
+        std::sync::Arc::make_mut(&mut s.rules).end_after_seconds = 7200;
+        money(&mut st, &mut s, 3603., 1000);
+        st.server(&mut s, "test", at, &bag_snapshot(7, 5, 88, 1000));
+        assert_eq!(s.used, expected);
+        assert_eq!(s.exp_bridged, 0);
+    }
+}
+#[test]
+fn replacement_bags_do_not_cross_a_role_map_or_manual_boundary() {
+    for (actor, map, manual) in [(8, 5, false), (7, 6, false), (7, 5, true)] {
+        let (mut st, mut s) = blind_inventory();
+        if manual {
+            s.control("pause", 5.5);
+        }
+        st.server(&mut s, "test", 6., &bag_snapshot(actor, map, 88, 1900));
+        // A second snapshot on the new map still belongs to that map.
+        st.server(&mut s, "test", 7., &bag_snapshot(actor, map, 90, 2000));
+        assert_eq!(
+            (s.used, s.items, s.mesos, s.estimated_changes),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((s.exp, s.exp_bridged), (30, 0));
+    }
+}
+
 #[test]
 fn same_connection_does_not_bridge_twice_or_pause_same_map() {
     let mut s = Stats::default();

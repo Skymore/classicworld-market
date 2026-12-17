@@ -74,7 +74,7 @@ fn extract(data: &[u8], tag: &str, dir: &Path) -> Result<PathBuf> {
     let mut names = std::collections::HashSet::new();
     let mut total = 0;
     fs::create_dir_all(dir)?;
-    let stage = dir.join(format!("{tag}-{}.part", std::process::id()));
+    let stage = dir.join(format!("{tag}-{}.part", crate::account::random()?));
     fs::create_dir(&stage)?;
     let mut pending = Pending {
         path: stage.clone(),
@@ -240,6 +240,7 @@ impl Candidate {
     fn handoff(
         &self,
         testing: bool,
+        started: impl FnOnce(),
         mut proceed: impl FnMut() -> bool,
     ) -> Result<Option<std::process::Child>> {
         use std::{
@@ -257,6 +258,7 @@ impl Candidate {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        started();
         let out = child.stdout.take().ok_or("没有启动管道")?;
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -303,7 +305,7 @@ impl Candidate {
         Ok((!testing).then_some(child))
     }
 }
-fn fetch(dir: &Path) -> Result<(String, Option<Candidate>)> {
+fn fetch(dir: &Path, staged: Option<[u32; 3]>) -> Result<(String, Option<Candidate>)> {
     let info: Value = serde_json::from_slice(&request(
         "mxd.ruit.me",
         "/web/releases/stable.json",
@@ -311,6 +313,13 @@ fn fetch(dir: &Path) -> Result<(String, Option<Candidate>)> {
         &[],
         1024 * 1024,
     )?)?;
+    // The old checker keeps a usable package available while checking for
+    // newer pushes. Compare versions before spending bandwidth on the zip.
+    if let (Some(current), Some(tag)) = (staged, info["version"].as_str()) {
+        if version(tag).is_some_and(|v| v <= current) {
+            return Ok((tag.to_string(), None));
+        }
+    }
     let candidate = stage(dir, &info, |path| {
         request("download.ruit.me", path, None, &[], LIMIT)
     })?;
@@ -320,7 +329,7 @@ fn fetch(dir: &Path) -> Result<(String, Option<Candidate>)> {
     ))
 }
 pub fn check(dir: &Path) -> Result<String> {
-    let (tag, next) = fetch(dir)?;
+    let (tag, next) = fetch(dir, None)?;
     Ok(match next {
         Some(c) => format!("已验证 {tag}。目录 {}", c.path.display()),
         None => format!("官网正式版 {tag}，没有更高的兼容 Rust 版本"),
@@ -514,24 +523,36 @@ impl Checker {
         (self.state, self.ready.as_ref().map(|c| c.version.as_str()))
     }
     pub fn check(&mut self) {
-        self.start(|| Ok(fetch(&crate::home()?.join("updates"))?.1));
+        let staged = self.ready.as_ref().and_then(|c| version(&c.version));
+        self.start(move || Ok(fetch(&crate::home()?.join("updates"), staged)?.1));
     }
     fn start(&mut self, f: impl FnOnce() -> Result<Option<Candidate>> + Send + 'static) {
-        if self.rx.is_some() || self.ready.is_some() || self.state == "restarting" {
+        if self.rx.is_some() || self.queued || self.state == "restarting" {
             return;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.rx = Some(rx);
-        self.state = "checking";
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
+        if self.ready.is_none() {
+            self.state = "checking";
+        }
+        // On thread creation failure the disconnected receiver is handled
+        // like a failed check without losing the last verified candidate.
+        let _ = std::thread::Builder::new()
+            .name("release-check".into())
+            .spawn(move || {
+                let _ = tx.send(f());
+            });
     }
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.rx else { return false };
         self.state = match rx.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Ok(Ok(Some(c))) => {
+            Ok(Ok(Some(c)))
+                if self
+                    .ready
+                    .as_ref()
+                    .is_none_or(|old| version(&c.version) > version(&old.version)) =>
+            {
                 // Restore only an already installed build, re-verified against
                 // the current official manifest. A new release still needs a click.
                 self.queued = c
@@ -545,6 +566,7 @@ impl Checker {
                     "ready_to_update"
                 }
             }
+            _ if self.ready.is_some() => "ready_to_update",
             Ok(Ok(None)) => "checked",
             _ => "retry_later",
         };
@@ -563,6 +585,9 @@ impl Checker {
             self.state = "ready_to_update";
             return None;
         }
+        // A click applies to the version the user saw. A concurrent check
+        // must not replace the queued candidate, even if the UI is busy.
+        self.rx = None;
         self.queued = true;
         self.state = "queued";
         self.take_idle(busy)
@@ -589,14 +614,21 @@ pub fn upgrade(
         return Err("取消更新".into());
     }
     let mut cancelled = false;
-    let mut child = match candidate.handoff(false, || {
-        cancelled = !progress("正在确认新版窗口".into());
-        !cancelled
-    }) {
+    let mut started = false;
+    let mut child = match candidate.handoff(
+        false,
+        || started = true,
+        || {
+            cancelled = !progress("正在确认新版窗口".into());
+            !cancelled
+        },
+    ) {
         Ok(Some(c)) => c,
         Ok(None) => return Err("更新进程不存在".into()),
         Err(e) => {
-            if !cancelled {
+            // A lock or a local permission failure before process creation
+            // says nothing about the release. Only a failed trial can block it.
+            if started && !cancelled {
                 quarantine(dir, &candidate)?;
             }
             return Err(e);
@@ -646,6 +678,68 @@ mod tests {
         assert!(check.request(true).is_none());
         assert_eq!(check.take_idle(false).unwrap().version, "v0.8.45");
         assert!(check.take_idle(false).is_none());
+    }
+    #[test]
+    fn locked_before_handoff_does_not_quarantine_a_verified_build() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("locked-{}", crate::account::random()?));
+        fs::create_dir(&dir)?;
+        let exe = dir.join("OneBanana.exe");
+        let data = b"test fixture only";
+        fs::write(&exe, data)?;
+        let candidate = Candidate {
+            path: dir.clone(),
+            hash: digest(data),
+            archive: digest(b"test archive"),
+            version: "v1.2.3".into(),
+        };
+        let lock = File::options().read(true).share_mode(0).open(&exe)?;
+        assert!(upgrade(&dir, candidate, |_| true).is_err());
+        drop(lock);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read(&exe)?, data);
+        fs::remove_file(exe)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn staged_build_survives_refresh_and_a_click_pins_the_shown_version() -> Result<()> {
+        fn build(version: &str) -> Candidate {
+            Candidate {
+                path: PathBuf::new(),
+                hash: String::new(),
+                archive: String::new(),
+                version: version.into(),
+            }
+        }
+        let mut check = Checker {
+            state: "ready_to_update",
+            ready: Some(build("v1.1.9")),
+            ..Checker::default()
+        };
+        for (response, expected) in [
+            (Err("network unavailable".into()), "v1.1.9"),
+            (Ok(None), "v1.1.9"),
+            (Ok(Some(build("v1.1.8"))), "v1.1.9"),
+            (Ok(Some(build("v1.1.10"))), "v1.1.10"),
+        ] {
+            check.start(move || response);
+            assert_eq!(check.status().0, "ready_to_update");
+            for _ in 0..200 {
+                if check.poll() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(check.rx.is_none());
+            assert_eq!(check.status(), ("ready_to_update", Some(expected)));
+        }
+        check.start(|| Ok(Some(build("v1.2.0"))));
+        assert!(check.request(true).is_none());
+        assert!(!check.poll());
+        assert_eq!(check.status(), ("queued", Some("v1.1.10")));
+        assert_eq!(check.take_idle(false).unwrap().version, "v1.1.10");
+        Ok(())
     }
     #[test]
     fn reject_cross_channel_and_corruption() -> Result<()> {
@@ -796,7 +890,7 @@ fn verify_local_package() -> Result<()> {
         path: out.clone(),
         version: concat!("v", env!("CARGO_PKG_VERSION")).into(),
     };
-    candidate.handoff(true, || true)?;
+    candidate.handoff(true, || {}, || true)?;
     // A delayed failure after READY must restore the old UI and prevent
     // another automatic attempt with identical program bytes.
     let launch = |mode: &str| {
@@ -813,7 +907,7 @@ fn verify_local_package() -> Result<()> {
     fs::remove_file(marker)?;
     fs::remove_file(root.join(format!("blocked-{}", candidate.archive)))?;
     candidate.version = "v0.0.0".into();
-    assert!(candidate.handoff(true, || true).is_err());
+    assert!(candidate.handoff(true, || {}, || true).is_err());
     let files = fs::read_dir(&out)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(
         files.len(),

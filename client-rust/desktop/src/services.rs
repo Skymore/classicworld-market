@@ -307,18 +307,104 @@ pub fn valid_code(s: &str) -> bool {
         && s.bytes()
             .all(|x| b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789".contains(&x))
 }
+// The desktop canvas already decodes the selected PNG/JPEG/WebP, draws it
+// onto a blank background and re-encodes a baseline RGB JPEG. Accept only
+// that bounded structure across the WebView bridge. Drop optional display
+// profiles and reject thumbnails, EXIF/XMP, comments and appended data.
+fn screenshot(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > 1_048_576 || !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut clean = Vec::with_capacity(data.len());
+    clean.extend_from_slice(&data[..2]);
+    let mut rest = &data[2..];
+    let (mut frame, mut quantization, mut huffman) = (false, false, false);
+    loop {
+        let [0xff, marker, hi, lo, ..] = rest else {
+            return None;
+        };
+        let end = usize::from(u16::from_be_bytes([*hi, *lo])) + 2;
+        let body = rest.get(4..end)?;
+        let mut keep = true;
+        match *marker {
+            0xe0 if body.len() == 14 && body.starts_with(b"JFIF\0") && body[12..] == [0, 0] => (),
+            0xe2 if body.starts_with(b"ICC_PROFILE\0") => keep = false,
+            0xdb if body.len() >= 65 => quantization = true,
+            0xc4 if body.len() >= 18 => huffman = true,
+            0xdd if body.len() == 2 => (),
+            0xc0 if !frame && body.len() == 15 && body[0] == 8 && body[5] == 3 => {
+                let h = u32::from(u16::from_be_bytes([body[1], body[2]]));
+                let w = u32::from(u16::from_be_bytes([body[3], body[4]]));
+                if !(1..=4_000_000).contains(&(w * h)) {
+                    return None;
+                }
+                frame = true;
+            }
+            0xda if frame
+                && quantization
+                && huffman
+                && body.len() == 10
+                && body[0] == 3
+                && body[7..] == [0, 63, 0] =>
+            {
+                let scan = rest.get(end..)?.strip_suffix(&[0xff, 0xd9])?;
+                if scan.is_empty() {
+                    return None;
+                }
+                // Only byte stuffing and restart markers can interrupt the
+                // entropy stream of the canvas' single baseline scan.
+                let mut iter = scan.iter();
+                while let Some(&b) = iter.next() {
+                    if b == 0xff && !matches!(iter.next(), Some(0 | 0xd0..=0xd7)) {
+                        return None;
+                    }
+                }
+                clean.extend_from_slice(rest);
+                return Some(clean);
+            }
+            _ => return None,
+        }
+        if keep {
+            clean.extend_from_slice(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+}
+
+#[test]
+fn manual_report_only_accepts_a_bounded_canvas_jpeg() -> Result<()> {
+    // A synthetic, solid-color 2x2 RGB test image.
+    let bytes = STANDARD.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdQFmEf//Z")?;
+    assert_eq!(screenshot(&bytes).as_deref(), Some(bytes.as_slice()));
+    let insert = |extra: &[u8]| [&bytes[..2], extra, &bytes[2..]].concat();
+    for forbidden in [0xe1, 0xed, 0xfe] {
+        assert!(screenshot(&insert(&[0xff, forbidden, 0, 3, 1])).is_none());
+    }
+    let profile = insert(b"\xff\xe2\x00\x10ICC_PROFILE\0\x01\x01");
+    assert_eq!(screenshot(&profile).as_deref(), Some(bytes.as_slice()));
+    let mut oversized = bytes.clone();
+    let pos = oversized
+        .windows(2)
+        .position(|w| w == [0xff, 0xc0])
+        .unwrap();
+    oversized[pos + 5..pos + 9].fill(255);
+    assert!(screenshot(&oversized).is_none());
+    assert!(screenshot(&[255, 216, 255, 217]).is_none());
+    for n in 0..bytes.len() {
+        assert!(screenshot(&bytes[..n]).is_none());
+    }
+    let mut trailing = bytes;
+    trailing.extend_from_slice(b"private\xff\xd9");
+    assert!(screenshot(&trailing).is_none());
+    Ok(())
+}
 fn report(v: &Value) -> Result<Value> {
     let image = v
         .as_str()
         .filter(|s| s.len() <= 1400000)
         .ok_or("截图过大")?;
     let bytes = STANDARD.decode(image).map_err(|_| "截图无效")?;
-    if bytes.len() > 1048576
-        || !bytes.starts_with(&[255, 216, 255])
-        || !bytes.ends_with(&[255, 217])
-    {
-        return Err("截图格式无效".into());
-    }
+    let image = STANDARD.encode(screenshot(&bytes).ok_or("截图格式无效")?);
     let id = hex::encode(&Sha256::digest(account::random()?)[..16]);
     let b = json!({"schema":1,"id":id,"version":env!("CARGO_PKG_VERSION"),"created_at":crate::now(),"kind":"manual","screenshot":image,"files":{"summary.json":desktop::counters().to_string()},"state":{"capture":desktop::connected()}});
     let answer = cloud::api(REPORT, Some(&member()?), Some(b))?;

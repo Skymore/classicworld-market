@@ -140,7 +140,7 @@ fn run(path: &Path, exe: &Path, testing: bool) -> Result<()> {
     }
     preserve(&install.join(BACKUP), &old)?;
     replace(&install, &old_hash, &bytes)?;
-    let result = c.handoff(testing, || true).and_then(|child| {
+    let result = c.handoff(testing, || {}, || true).and_then(|child| {
         if let Some(mut child) = child {
             if !child.wait()?.success() {
                 return Err("OneBanana 异常退出".into());

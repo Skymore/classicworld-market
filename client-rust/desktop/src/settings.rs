@@ -69,7 +69,7 @@ impl Default for Performance {
 impl Performance {
     pub fn points(
         &self,
-        exp: u64,
+        exp: i64,
         mesos: u64,
         loot: f64,
         basic: f64,

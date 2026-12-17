@@ -21,9 +21,21 @@ struct Hour {
     #[serde(default)]
     totals: BTreeMap<i32, f64>,
 }
+// One cursor for the currently credited segment of each actor. Nothing
+// here goes to disk: the persisted format remains anonymous hour buckets.
+#[derive(Default)]
+struct Credit {
+    index: usize,
+    map: u32,
+    active: f64,
+    loss: [u32; 2],
+    on: BTreeMap<i32, f64>,
+}
+
 #[derive(Default)]
 pub struct Memory {
     rows: Vec<Hour>,
+    cursors: BTreeMap<u32, Credit>,
     // Legacy aliases are kept only for this capture. Only the live hourly
     // aggregates go to buff-memory.json, so restarting never doubles them.
     legacy: Vec<Hour>,
@@ -121,6 +133,7 @@ impl Memory {
             rows,
             loading,
             legacy: Vec::new(),
+            cursors: BTreeMap::new(),
             ..Default::default()
         }
     }
@@ -161,12 +174,101 @@ impl Memory {
             totals,
         )
     }
+    // Use the same credited intervals as Tracker.pinned_buffs. Sampling
+    // the current icon on every UI tick counted idle tails, missed a buff
+    // that ended between polls and lost time across slow packet delivery.
+    fn account(&mut self, s: &Stats, actor: u32, map: u32, key: &str, hour: u64) {
+        let owner = Some(u64::from(actor));
+        let open = s.active_index(owner);
+        if self
+            .cursors
+            .get(&actor)
+            .is_some_and(|c| Some(c.index) != open)
+        {
+            let mut prior = self.cursors.remove(&actor).unwrap();
+            if let Some(part) = s.segments.get(prior.index) {
+                // A pause or a channel change may have credited the last
+                // part since the previous poll. Charge its own map only.
+                self.dirty |= Self::credit(&mut self.rows, &mut prior, part, part.last, key, hour);
+            }
+        }
+        let Some(index) = open else { return };
+        let part = &s.segments[index];
+        let Some(until) = s.last_gain(owner) else {
+            return;
+        };
+        if self.cursors.len() >= 128 && !self.cursors.contains_key(&actor) {
+            self.cursors
+                .retain(|&id, c| s.active_index(Some(u64::from(id))) == Some(c.index));
+            if self.cursors.len() >= 128 {
+                return;
+            }
+        }
+        let cursor = self.cursors.entry(actor).or_insert_with(|| Credit {
+            index,
+            map: part.map.unwrap_or(map),
+            ..Default::default()
+        });
+        self.dirty |= Self::credit(&mut self.rows, cursor, part, until, key, hour);
+    }
+
+    fn credit(
+        rows: &mut Vec<Hour>,
+        cursor: &mut Credit,
+        part: &crate::ledger::Segment,
+        until: f64,
+        key: &str,
+        hour: u64,
+    ) -> bool {
+        let active = ((until - part.start).max(0.) * 10.).round_ties_even() / 10.;
+        let loss = [part.max_hit, part.mp_cost];
+        if active <= cursor.active && loss == cursor.loss {
+            return false;
+        }
+        let map = cursor.map;
+        let i = if let Some(i) = rows
+            .iter()
+            .rposition(|h| h.key == key && h.map == map && h.hour == hour)
+        {
+            i
+        } else {
+            if rows.len() >= 4096 {
+                rows.remove(0);
+            }
+            rows.push(Hour {
+                key: key.to_owned(),
+                map,
+                hour,
+                ..Default::default()
+            });
+            rows.len() - 1
+        };
+        let h = &mut rows[i];
+        h.active += (active - cursor.active).max(0.);
+        cursor.active = cursor.active.max(active);
+        for (&id, &seconds) in &part.buffs {
+            if seconds < 1. {
+                continue;
+            }
+            let elapsed = (seconds * 10.).round_ties_even() / 10.;
+            let old = cursor.on.entry(id).or_default();
+            *h.on.entry(id).or_default() += (elapsed - *old).max(0.);
+            *old = elapsed;
+        }
+        h.totals.extend(&part.buff_totals);
+        for (value, current) in h.loss.iter_mut().zip(loss) {
+            *value = (*value).max(current);
+        }
+        cursor.loss = loss;
+        true
+    }
     pub fn observe(&mut self, s: &Stats, st: &mut State, t: f64) {
         let (Some(actor), Some((_, map))) = (st.actor, st.location) else {
             return;
         };
         let hour = t as u64 / 3600;
         let key = hex::encode(Sha256::digest(actor.to_le_bytes()));
+        self.account(s, actor, map, &key, hour);
         // Timestamp and cache age belong to a single connection. Polling
         // a different actor must not steal time or resurrect old map pins.
         let last = st.assist.pin_last.replace((actor, map, t));
@@ -190,38 +292,6 @@ impl Memory {
             st.assist.pinned = pins;
             st.assist.pin_imported = self.loading.is_none();
             st.assist.pin_refresh = t + 60.;
-        }
-        if dt > 0. && dt <= 2. && s.phase(st.ledger_id()) == Some(true) {
-            let i = if let Some(i) = self
-                .rows
-                .iter()
-                .rposition(|h| h.key == key && h.map == map && h.hour == hour)
-            {
-                i
-            } else {
-                if self.rows.len() >= 4096 {
-                    self.rows.remove(0);
-                }
-                self.rows.push(Hour {
-                    key,
-                    map,
-                    hour,
-                    ..Default::default()
-                });
-                self.rows.len() - 1
-            };
-            let h = &mut self.rows[i];
-            h.active += dt;
-            for id in st.active_buffs(t) {
-                *h.on.entry(id).or_default() += dt;
-                if let Some(total) = st.durations.get(&id) {
-                    h.totals.insert(id, *total);
-                }
-            }
-            for k in 0..2 {
-                h.loss[k] = h.loss[k].max(st.assist.max_loss[k]);
-            }
-            self.dirty = true;
         }
         if self.dirty && t - self.saved > 60. {
             let _ = self.save();
@@ -305,6 +375,53 @@ fn old_pins_include_potions_for_same_character_map_and_last_three_days() {
     assert!(m.history("other", Some(&key), 41, 100).1.is_empty());
     assert!(m.history("other", Some(&key), 42, 172).1.is_empty());
     assert!(m.rows.is_empty());
+}
+
+#[test]
+fn recommendation_uses_credited_overlap_not_the_last_visible_icons() {
+    use crate::ledger::Event;
+    let mut s = Stats::default();
+    let mut st = State::default();
+    st.actor = Some(8);
+    st.location = Some((1, 10));
+    let key = st.ledger_id();
+    s.account(key, 1., Event::Map(10, true));
+    for i in 2..=604 {
+        s.account(key, i as f64, Event::Gain(1));
+    }
+    let part = &mut s.segments[0];
+    part.buffs = [(2001002, 302.), (2001003, 301.), (-2000001, 0.8)].into();
+    part.buff_totals = [(2001002, 900.), (2001003, 60.)].into();
+    part.max_hit = 199;
+    part.mp_cost = 30;
+    let mut mem = Memory::default();
+    mem.saved = 610.;
+    // First poll after a long interval. Neither buff is currently visible.
+    mem.observe(&s, &mut st, 610.);
+    mem.observe(&s, &mut st, 611.);
+    mem.observe(&s, &mut st, 612.);
+    mem.dirty = false;
+    assert_eq!(st.assist.pinned, [2001002].into());
+    assert_eq!(st.assist.pin_totals[&2001002], 900.);
+    assert_eq!(st.assist.history, [199, 30]);
+    assert_eq!(mem.rows[0].active, 602.);
+    assert_eq!(mem.rows[0].on.len(), 2);
+    // A fresh connection must not double the same credited interval.
+    let mut second = State::default();
+    second.actor = Some(8);
+    second.location = Some((1, 10));
+    mem.observe(&s, &mut second, 613.);
+    assert_eq!(mem.rows[0].active, 602.);
+    // Changing maps closes the previous segment even if there is no
+    // longer a current run on this map. MP cost is shared, HP is not.
+    s.account(key, 614., Event::Map(11, false));
+    second.assist.new_map();
+    second.location = Some((1, 11));
+    mem.observe(&s, &mut second, 614.);
+    mem.dirty = false;
+    assert_eq!(mem.rows[0].active, 612.);
+    assert_eq!(second.assist.history, [0, 30]);
+    assert!(second.assist.pinned.is_empty());
 }
 
 #[test]
