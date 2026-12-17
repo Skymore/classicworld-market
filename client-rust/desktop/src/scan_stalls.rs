@@ -445,12 +445,69 @@ impl Detector {
             partial: fragments::Fragments::new()?,
         })
     }
+    // At 1366x768 the thin right border can land between reference rows.
+    // Check two more sampling phases, equivalent to shifting the native
+    // image up one or down two rows and undoing the rounded displacement.
+    // Keep original hits (including preparing stalls) authoritative.
+    fn native_houses(&self, raw: &Rgba, out: &mut Vec<Stall>) -> Result<()> {
+        let phase = |dy| -> Result<Vec<Stall>> {
+            let pixels = stall_match::reference(raw, dy);
+            let frame = Rgba::new(&pixels, 1920, 1080)?;
+            let mut hits = Vec::new();
+            for c in &self.houses {
+                c.inspect(&frame, &self.coins, true, &mut hits);
+            }
+            Ok(hits)
+        };
+        let scale = raw.height as f64 / 1080.;
+        let first = phase(1. - scale)?;
+        if first.iter().any(|p| Self::missing_house(out, p)) {
+            let second = phase(3. * scale - 2.)?;
+            Self::merge_native_houses(out, &first, &second);
+        }
+        Ok(())
+    }
+    fn missing_house(out: &[Stall], p: &Stall) -> bool {
+        p.house
+            && !p.blocked
+            && p.bounds[1] > 0
+            && p.bounds[3] < 1079
+            && !out.iter().any(|q| {
+                q.matches(p)
+                    || (p.anchor.0.abs_diff(q.anchor.0) < 25
+                        && p.anchor.1.abs_diff(q.anchor.1) < 25)
+            })
+    }
+    fn merge_native_houses(out: &mut Vec<Stall>, first: &[Stall], second: &[Stall]) {
+        for &p in first {
+            if Self::missing_house(out, &p)
+                && second.iter().any(|q| {
+                    q.house
+                        && !q.blocked
+                        && q.anchor.0.abs_diff(p.anchor.0) <= 2
+                        && q.anchor.1.abs_diff(p.anchor.1) <= 2
+                        && q.click.0.abs_diff(p.click.0) <= 2
+                        && q.click.1.abs_diff(p.click.1) <= 2
+                })
+            {
+                add(out, p);
+            }
+        }
+    }
     pub fn inspect(&mut self, raw: &Rgba, learn: bool) -> Result<Vec<Stall>> {
+        self.inspect_for(raw, learn, None)
+    }
+    fn inspect_for(
+        &mut self,
+        raw: &Rgba,
+        learn: bool,
+        expected: Option<Stall>,
+    ) -> Result<Vec<Stall>> {
         let resized = (raw.width, raw.height) == (1366, 768);
         let data;
         let reference;
         let f = if resized {
-            data = stall_match::reference(raw);
+            data = stall_match::reference(raw, 0.);
             reference = Rgba::new(&data, 1920, 1080)?;
             &reference
         } else if (raw.width, raw.height) == (1920, 1080) {
@@ -482,6 +539,18 @@ impl Detector {
                 (t2 - t1).as_micros(),
                 (t.elapsed() - t2).as_micros()
             );
+        }
+        // When rechecking one target, a fresh exact match already takes
+        // precedence over both additional phases. They can only add houses.
+        if resized
+            && expected.is_none_or(|s| {
+                s.house
+                    && !out
+                        .iter()
+                        .any(|p| p.house && p.anchor == s.anchor && p.bounds == s.bounds)
+            })
+        {
+            self.native_houses(raw, &mut out)?;
         }
         let crowded: Vec<_> = out
             .iter()
@@ -528,7 +597,7 @@ impl Detector {
                 return Ok((!one.blocked).then_some(**one));
             }
         }
-        let all = self.inspect(f, false)?;
+        let all = self.inspect_for(f, false, Some(expected))?;
         let mut valid = all.into_iter().filter(|p| p.matches(&expected));
         Ok(valid
             .next()
@@ -642,6 +711,27 @@ mod tests {
             false,
             single,
         )
+    }
+    #[test]
+    fn native_house_requires_two_hits_and_respects_preparing() {
+        let p = house(500, 400, false);
+        let near = house(500, 401, false);
+        let closed = Stall {
+            blocked: true,
+            ..near
+        };
+        let mut out = Vec::new();
+        for second in [house(500, 405, false), closed] {
+            Detector::merge_native_houses(&mut out, &[p], &[second]);
+            assert!(out.is_empty());
+        }
+        out.push(closed);
+        Detector::merge_native_houses(&mut out, &[p], &[near]);
+        assert_eq!(out, [closed]);
+        out.clear();
+        Detector::merge_native_houses(&mut out, &[p], &[near]);
+        Detector::merge_native_houses(&mut out, &[near], &[p]);
+        assert_eq!(out, [p]);
     }
     #[test]
     fn retries_are_per_stall_and_never_hide_unvisited_neighbours() {

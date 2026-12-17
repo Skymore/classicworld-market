@@ -366,7 +366,12 @@ pub fn read_channel(img: &Rgba, bx: &MenuBox) -> Result<(ChannelRead, MenuBox), 
 
 /// The channel menu in a frame (with its height scale), or why not.
 pub fn find_channel_menu(img: &Rgba) -> Result<(ChannelRead, MenuBox), String> {
-    let cands = candidates(img);
+    let mut cands = candidates(img);
+    // On a row crossing the world name, the blue run may begin one
+    // column late. Its cropped grid can still pass the colour tests,
+    // hiding the dark CH1 and reporting the blue CH2 as CH1. Prefer a
+    // full-width bar before testing shorter fragments of the same bar.
+    cands.sort_by_key(|c| std::cmp::Reverse(c.x1 - c.x0));
     if cands.is_empty() {
         return Err("no bar of the menu's shape".into());
     }

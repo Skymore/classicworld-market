@@ -197,12 +197,12 @@ impl Pattern {
 // Two-pass cubic interpolation, using pixel-centre coordinates like the
 // original scanner's Image.Resampling.BICUBIC. Only the proven native client
 // size needs conversion. No interpolation is performed on purchase frames.
-fn axis<const N: usize>(from: usize, to: usize) -> Vec<[(usize, i32); N]> {
+fn axis<const N: usize>(from: usize, to: usize, offset: f64) -> Vec<[(usize, i32); N]> {
     let scale = (from as f64 / to as f64).max(1.);
     debug_assert!(N as f64 >= 4. * scale);
     (0..to)
         .map(|i| {
-            let x = (i as f64 + 0.5) * from as f64 / to as f64 - 0.5;
+            let x = (i as f64 + 0.5) * from as f64 / to as f64 - 0.5 + offset;
             let mut weights = [(0usize, 0.); N];
             for (j, slot) in weights.iter_mut().enumerate() {
                 let p = x.floor() as i32 - (N as i32 / 2 - 1) + j as i32;
@@ -225,16 +225,16 @@ fn axis<const N: usize>(from: usize, to: usize) -> Vec<[(usize, i32); N]> {
         })
         .collect()
 }
-pub(super) fn reference(f: &Rgba) -> Vec<u8> {
+pub(super) fn reference(f: &Rgba, dy: f64) -> Vec<u8> {
     debug_assert_eq!((f.width, f.height), (1366, 768));
-    resize::<4, 1920>(f, 1080)
+    resize::<4, 1920>(f, 1080, dy)
 }
 pub(super) fn field(f: &Rgba) -> Vec<u8> {
-    resize::<8, 960>(f, 540)
+    resize::<8, 960>(f, 540, 0.)
 }
-fn resize<const N: usize, const W: usize>(f: &Rgba, height: usize) -> Vec<u8> {
-    let x = axis::<N>(f.width, W);
-    let y = axis::<N>(f.height, height);
+fn resize<const N: usize, const W: usize>(f: &Rgba, height: usize, dy: f64) -> Vec<u8> {
+    let x = axis::<N>(f.width, W, 0.);
+    let y = axis::<N>(f.height, height, dy);
     let clamp = |v: i32| ((v + 32768) >> 16).clamp(0, 255) as u8;
     let mut rows = vec![[0u8; 3]; W * f.height];
     for (j, line) in rows.as_chunks_mut::<W>().0.iter_mut().enumerate() {

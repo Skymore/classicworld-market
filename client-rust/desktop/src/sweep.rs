@@ -2070,6 +2070,33 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn selected_channel_survives_a_split_world_header() {
+        use market_core::reader::RgbaBuf;
+        let mut frame = RgbaBuf::filled(1366, 768, [255; 3]);
+        let mut rect = |x, y, w, h, rgb| {
+            for row in y..y + h {
+                for col in x..x + w {
+                    frame.set(col, row, rgb);
+                }
+            }
+        };
+        // A shorter run starts on the top scanline, followed by the full bar.
+        rect(478, 303, 483, 1, [54, 129, 185]);
+        rect(405, 304, 556, 28, [54, 129, 185]);
+        for i in 0..40 {
+            let rgb = match i {
+                0 => [106; 3],
+                1 => [54, 170, 221],
+                _ => [177; 3],
+            };
+            rect(405 + 70 * (i % 8), 343 + 22 * (i / 8), 68, 20, rgb);
+        }
+        rect(895, 464, 68, 20, [230, 141, 45]);
+        let (read, bar) = find_channel_menu(&frame.view()).unwrap();
+        assert_eq!((read.channel, read.picked, read.buttons), (1, Some(2), 40));
+        assert_eq!(bar.x0, 405);
+    }
+    #[test]
     fn offline_scan_samples() -> Result<()> {
         let Some(list) = std::env::var_os("ONEBANANA_SCAN_SAMPLES") else {
             return Ok(());

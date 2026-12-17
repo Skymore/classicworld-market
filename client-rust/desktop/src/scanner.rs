@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::*,
     UI::WindowsAndMessaging::*,
 };
@@ -132,20 +132,40 @@ pub fn foreground() -> Result<HWND> {
     }
     Ok(h)
 }
+// The game's window DC can keep a stale frame after a menu opens.
+// Read the visible client rectangle from the composited desktop, like
+// the original region grabber. Never reuse an origin after a drag.
+fn visible_client(h: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: both output structs are stack-owned. Reject stale handles.
+    unsafe {
+        if h.is_null()
+            || GetForegroundWindow() != h
+            || IsIconic(h) != 0
+            || GetClientRect(h, &mut r) == 0
+            || ClientToScreen(h, &mut origin) == 0
+            || !(1..=8192).contains(&r.right)
+            || !(1..=4320).contains(&r.bottom)
+        {
+            return None;
+        }
+    }
+    Some((origin.x, origin.y, r.right, r.bottom))
+}
 pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
     // SAFETY: W/H derive from the verified client rectangle. Use a top-down
     // BGRA bitmap. Unselect before GetDIBits; release all GDI handles.
     unsafe {
-        let mut r: RECT = std::mem::zeroed();
-        if GetClientRect(h, &mut r) == 0
-            || !(1..=8192).contains(&r.right)
-            || !(1..=4320).contains(&r.bottom)
-        {
-            return Err("游戏窗口尺寸无效".into());
-        }
-        let (w, y) = (r.right, r.bottom);
+        let bounds = visible_client(h).ok_or("请将游戏窗口切到前台")?;
+        let (x, top, w, y) = bounds;
         let mut buf = vec![0u8; w as usize * y as usize * 4];
-        let dc = GetDC(h);
+        let dc = GetDC(std::ptr::null_mut());
         if dc.is_null() {
             return Err(io::Error::last_os_error().into());
         }
@@ -155,7 +175,7 @@ pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
         if !mem.is_null() && !bitmap.is_null() {
             let prev = SelectObject(mem, bitmap);
             if !prev.is_null() {
-                let copied = BitBlt(mem, 0, 0, w, y, dc, 0, 0, SRCCOPY);
+                let copied = BitBlt(mem, 0, 0, w, y, dc, x, top, SRCCOPY | CAPTUREBLT);
                 SelectObject(mem, prev);
                 let mut info: BITMAPINFO = std::mem::zeroed();
                 info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -181,8 +201,8 @@ pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
         if !mem.is_null() {
             DeleteDC(mem);
         }
-        ReleaseDC(h, dc);
-        if !ok || GetForegroundWindow() != h {
+        ReleaseDC(std::ptr::null_mut(), dc);
+        if !ok || visible_client(h) != Some(bounds) {
             return Err(io::Error::other("无法读取前台游戏画面").into());
         }
         for px in buf.as_chunks_mut::<4>().0 {
