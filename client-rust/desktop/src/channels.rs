@@ -2,7 +2,7 @@
 //! empty channel. Checkpoints only describe the next unit of work.
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs};
+use std::{collections::VecDeque, fs, path::Path};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Tour {
@@ -35,6 +35,31 @@ struct Visits {
     key: (u32, u8, u8),
     size: (i32, i32),
     points: Vec<(i32, i32)>,
+}
+/// Older checkpoints store client-pixel click centres, without the original
+/// sign's anchor or type. Only use this approximate distance to recover those
+/// identities on a matching viewport. Live visits use the detector's records.
+pub(crate) fn visit_distance(
+    size: (i32, i32),
+    saved: (i32, i32),
+    current: (i32, i32),
+) -> Option<u64> {
+    let (w, h) = size;
+    if !(1024..=8192).contains(&w) || !(600..=4320).contains(&h) {
+        return None;
+    }
+    let (dx, dy) = (
+        u64::from(saved.0.abs_diff(current.0)),
+        u64::from(saved.1.abs_diff(current.1)),
+    );
+    let (w, h) = (w as u64, h as u64);
+    // Compare in the 1920 x 1080 reference space. Do not round a small
+    // window's distance down, and do not truncate a larger window's radius.
+    if dx * 1920 >= 25 * w || dy * 1080 >= 26 * h {
+        return None;
+    }
+    // Squared distance up to a common scale. Reduce 1920:1080 to 16:9.
+    Some((dx * 16 * h).pow(2) + (dy * 9 * w).pow(2))
 }
 impl Default for Tour {
     fn default() -> Self {
@@ -110,8 +135,14 @@ impl Tour {
     }
     pub fn load() -> Result<Option<Self>> {
         let path = Self::path()?;
-        if crate::settings::current().scan_resume && path.try_exists()? {
-            let t: Self = serde_json::from_value(crate::sync::read(&path)?)?;
+        if !crate::settings::current().scan_resume {
+            return Ok(None);
+        }
+        Self::load_from(&path)
+    }
+    fn load_from(path: &Path) -> Result<Option<Self>> {
+        if path.try_exists()? {
+            let t: Self = serde_json::from_value(crate::sync::read(path)?)?;
             if !t.valid() {
                 return Err("进度无效，请在设置中关闭续扫".into());
             }
@@ -122,8 +153,20 @@ impl Tour {
         Ok(None)
     }
     pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
-        let tmp = path.with_extension(format!("{}.part", std::process::id()));
+        self.save_to(&Self::path()?)
+    }
+    fn pending_path(path: &Path) -> std::path::PathBuf {
+        // An unclean shutdown may leave a partial file and Windows can
+        // recycle the PID. Keep one create_new guard per process instance.
+        use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::LazyLock};
+        static INSTANCE: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(()));
+        path.with_extension(format!("{}-{:016x}.part", std::process::id(), *INSTANCE))
+    }
+    fn save_to(&self, path: &Path) -> Result<()> {
+        if !self.valid() {
+            return Err("当前扫描进度无效，已保留上次进度".into());
+        }
+        let tmp = Self::pending_path(path);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut f = fs::File::create_new(&tmp)?;
         let result = (|| -> Result<()> {
@@ -214,6 +257,131 @@ impl Tour {
             ..Default::default()
         };
     }
+}
+#[cfg(test)]
+struct Snapshot(std::path::PathBuf);
+#[cfg(test)]
+impl Snapshot {
+    fn isolated() -> Result<Self> {
+        use std::{collections::hash_map::RandomState, hash::BuildHasher};
+        let dir = std::env::temp_dir().join(format!(
+            "ob-tour-{}-{:016x}",
+            std::process::id(),
+            RandomState::new().hash_one(())
+        ));
+        fs::create_dir(&dir)?;
+        Ok(Self(dir.join("tour.json")))
+    }
+}
+#[cfg(test)]
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(Tour::pending_path(&self.0));
+        let _ = fs::remove_file(
+            self.0
+                .with_extension(format!("{}.part", std::process::id())),
+        );
+        let _ = fs::remove_dir(self.0.parent().unwrap());
+    }
+}
+#[cfg(test)]
+impl Tour {
+    pub(crate) fn test_restart(&self) -> Result<Self> {
+        let path = Snapshot::isolated()?;
+        self.save_to(&path.0)?;
+        Self::load_from(&path.0)?.ok_or_else(|| "未恢复测试进度".into())
+    }
+}
+#[test]
+fn interrupted_write_and_recycled_pid_preserve_last_good_visits() -> Result<()> {
+    let file = Snapshot::isolated()?;
+    let path = &file.0;
+    let size = (1366, 768);
+    assert!(Tour::load_from(path)?.is_none());
+    // Actual legacy schema, without round_id, visits or process-local state.
+    fs::write(path, br#"{"room":4,"channel":11,"cycle":2,"back":false,"boundary":0,"empty":0,"refused":0,"later":[],"retry":false,"returning":false,"complete":false}"#)?;
+    let mut tour = Tour::load_from(path)?.unwrap();
+    assert!(tour.round_id.is_none() && tour.visited(size).is_empty());
+    let stale = path.with_extension(format!("{}.part", std::process::id()));
+    fs::write(&stale, b"interrupted")?;
+    tour.round_id = Some("27".into());
+    tour.checkpoint(size, &[(800, 320), (818, 320)])?;
+    tour.save_to(path)?;
+    assert_eq!(fs::read(stale)?, b"interrupted");
+    assert_eq!(Tour::load_from(path)?, Some(tour.clone()));
+    let saved = fs::read(path)?;
+    let tmp = Tour::pending_path(path);
+    fs::write(&tmp, b"busy")?;
+    let mut next = tour.clone();
+    next.advance(false, false)?;
+    assert!(next.save_to(path).is_err());
+    assert_eq!(fs::read(path)?, saved);
+    assert_eq!(fs::read(&tmp)?, b"busy");
+    fs::remove_file(&tmp)?;
+    let mut broken = tour;
+    broken.room = 5;
+    assert!(broken.save_to(path).is_err());
+    assert_eq!(fs::read(path)?, saved);
+    next.save_to(path)?;
+    let reopened = Tour::load_from(path)?.unwrap();
+    assert_eq!((reopened.room, reopened.channel), (4, 12));
+    assert!(reopened.visited(size).is_empty());
+    assert!(!tmp.try_exists()?);
+    Ok(())
+}
+#[test]
+fn disk_resume_keeps_both_scan_directions_deferred_and_return_boundaries() -> Result<()> {
+    let mut tour = Tour::default();
+    let mut order = Vec::new();
+    let size = (1920, 1080);
+    // One occupied channel, one refused, then three empty channels at each end.
+    for (empty, unavailable) in [(false, false), (false, true)]
+        .into_iter()
+        .chain([(true, false); 6])
+    {
+        order.push(tour.channel);
+        if !empty && !unavailable {
+            tour.checkpoint(size, &[(333, 220)])?;
+            assert_eq!(tour.test_restart()?.visited(size), [(333, 220)]);
+        }
+        tour.advance(empty, unavailable)?;
+        tour = tour.test_restart()?;
+        assert!(tour.visited(size).is_empty());
+    }
+    assert_eq!(order, [1, 2, 3, 4, 5, 40, 39, 38]);
+    assert!(tour.deferred() && tour.channel == 2);
+    tour.checkpoint(size, &[(340, 220)])?;
+    tour = tour.test_restart()?;
+    assert_eq!(tour.visited(size), [(340, 220)]);
+    tour.advance(false, false)?;
+    tour = tour.test_restart()?;
+    assert!(tour.returning && tour.channel == 1 && tour.visited(size).is_empty());
+    tour.advance(false, true)?;
+    tour = tour.test_restart()?;
+    assert!(tour.returning && tour.channel == 2);
+    tour.depart(1);
+    let next = tour.test_restart()?;
+    assert_eq!((next.room, next.channel, next.cycle), (2, 1, 1));
+    let snapshot = Snapshot::isolated()?;
+    tour.complete = true;
+    tour.save_to(&snapshot.0)?;
+    assert!(Tour::load_from(&snapshot.0)?.is_none());
+    Ok(())
+}
+#[test]
+fn saved_click_distance_respects_viewport_and_original_strict_boundaries() {
+    let p = (350, 250);
+    assert_eq!(visit_distance((1920, 1080), p, p), Some(0));
+    assert!(visit_distance((1920, 1080), p, (374, 275)).is_some());
+    assert!(visit_distance((1920, 1080), p, (375, 250)).is_none());
+    assert!(visit_distance((1920, 1080), p, (350, 276)).is_none());
+    assert!(visit_distance((1366, 768), p, (371, 250)).is_none());
+    assert!(visit_distance((1024, 600), p, (372, 250)).is_none());
+    assert!(visit_distance((3840, 2160), p, (398, 300)).is_some());
+    assert!(visit_distance((3840, 2160), p, (400, 250)).is_none());
+    assert!(visit_distance((0, 0), p, p).is_none());
+    assert!(visit_distance((8192, 4320), p, (i32::MIN, i32::MAX)).is_none());
 }
 #[test]
 fn visits_are_scoped_and_old_checkpoints_still_load() -> Result<()> {

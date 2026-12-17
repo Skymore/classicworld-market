@@ -12,6 +12,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+mod rechart;
 pub(crate) const JOBS: &[(u16, &str)] = include!(concat!(env!("OUT_DIR"), "/jobs.rs"));
 #[derive(Default)]
 pub struct Index {
@@ -369,6 +370,11 @@ struct Report {
     estimated_kill_notes: usize,
     bridge_notes: usize,
     inventory_notes: usize,
+    charts_rebuilt: usize,
+    charts_verified: usize,
+    pet_controls: usize,
+    clock_controls: usize,
+    chart_review: BTreeMap<&'static str, usize>,
 }
 fn item_id(v: &Value) -> Option<u32> {
     u32::try_from(v["item_id"].as_u64()?).ok()
@@ -670,6 +676,11 @@ fn reconcile(rows: &mut [Value], index: &Index, s: &Stats, book: &Book, report: 
         reprice(r, book, report);
     }
     align_and_explain(rows, index, s, report);
+    if s.history_charts || !s.totals_only {
+        for row in rows.iter_mut().filter(|r| r["rebuilt"].is_object()) {
+            rechart::project(row, s, book, report);
+        }
+    }
     report.uncovered = rows.len() - report.rebuilt;
 }
 fn difference(row: &Value, report: &mut Report) -> (Option<Value>, Vec<&'static str>) {
@@ -810,7 +821,9 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
                     report.aligned_segments += 1;
                     report.rebuilt += 1;
                     report.equal_totals += usize::from(equal);
-                    row["rebuilt"] = json!(p);
+                    let mut summary = p.clone();
+                    summary.track = Default::default();
+                    row["rebuilt"] = json!(summary);
                     row["rebuilt"]["active"] = json!(p.duration());
                     row["rebuilt"]["indices"] = json!([k]);
                     row["rebuilt"]["exp_net"] = p.net_exp().into();
@@ -952,6 +965,7 @@ pub(crate) fn process_at(
     };
     let paths = files(&base.join("frames"))?;
     let mut stats = Stats::totals();
+    stats.history_charts = rows.iter().any(|r| r["timeline"].is_object());
     stats.towns = book.towns();
     stats.priced_finds = book.priced_finds();
     stats.saved_clock = true;
@@ -967,6 +981,11 @@ pub(crate) fn process_at(
         ..Default::default()
     };
     reconcile(&mut rows, &index, &stats, &book, &mut report);
+    // Only derived charts belong in the historical report. Do not
+    // serialize the full replay's transient transaction logs.
+    for part in &mut stats.segments {
+        part.track = Default::default();
+    }
     if !save {
         return Ok(serde_json::to_string(&report)?);
     }
@@ -1012,8 +1031,8 @@ pub(crate) fn process_at(
     drop(f);
     let _ = fs::remove_file(temp);
     result?;
-    Ok(format!("历史 {} 场    起点匹配 {}    补全 {}    有候选 {}    三项一致 {}    差异中仅供核对 {}    无完整候选 {}\r\n装备按属性估价 {} 行    录像 {} 份    跳过 {} 条\r\n已保存 {}",
-        rows.len(),report.matched,report.restored,report.rebuilt,report.equal_totals,report.review_only,report.uncovered,report.gear_rows,report.files,report.rejected,dest.display()))
+    Ok(format!("历史 {} 场    起点匹配 {}    补全 {}    有候选 {}    三项一致 {}    差异中仅供核对 {}    无完整候选 {}\r\n装备按属性估价 {} 行    录像 {} 份    跳过 {} 条\r\n重绘收益曲线 {} 场    保留旧曲线另列核对 {} 场\r\n已保存 {}",
+        rows.len(),report.matched,report.restored,report.rebuilt,report.equal_totals,report.review_only,report.uncovered,report.gear_rows,report.files,report.rejected,report.charts_verified,report.charts_rebuilt-report.charts_verified,dest.display()))
 }
 
 #[cfg(test)]

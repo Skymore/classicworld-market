@@ -654,11 +654,16 @@ impl Stats {
         }
         part.exp = part.exp.saturating_add(gap);
         part.bridged = part.bridged.saturating_add(gap);
-        if !self.totals_only {
+        if !self.totals_only || self.history_charts {
             // Tracker.bridge_exp timestamps the new reading, even while
             // disconnected. The clock removes the pause for chart time;
             // five-minute EXP and party rates still need its wall time.
             part.track.push(t, Event::Gain(gap));
+            if self.history_charts {
+                part.track.replay_bridges.push((t, gap));
+            }
+        }
+        if !self.totals_only {
             part.team.push(t, Event::Gain(gap));
         }
         self.exp = self.exp.saturating_add(gap);
@@ -991,8 +996,10 @@ impl Stats {
     }
     fn record(&mut self, n: usize, when: f64, e: Event) {
         let seg = &mut self.segments[n];
-        if !self.totals_only {
+        if !self.totals_only || self.history_charts {
             seg.track.push(when, e);
+        }
+        if !self.totals_only {
             seg.team.record(when, e, (when - seg.start).max(0.));
         }
         match e {

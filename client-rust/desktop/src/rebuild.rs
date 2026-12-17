@@ -8,6 +8,47 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+// Scanning takes priority over the automatic replay. The worker only
+// acquires the write lock at a checkpoint and immediately releases it.
+// It never holds the lock across I/O, decoding, or a UI operation.
+use std::sync::{RwLock, RwLockReadGuard};
+static FOREGROUND: RwLock<()> = RwLock::new(());
+
+pub(crate) fn foreground_scan() -> RwLockReadGuard<'static, ()> {
+    FOREGROUND.read().unwrap_or_else(|e| e.into_inner())
+}
+fn checkpoint(lock: &RwLock<()>) {
+    drop(lock.write().unwrap_or_else(|e| e.into_inner()));
+}
+fn background_progress(_: String) -> bool {
+    checkpoint(&FOREGROUND);
+    true
+}
+
+#[test]
+fn replay_waits_for_all_foreground_tasks_and_resumes() {
+    use std::{sync::mpsc, time::Duration};
+    let lock = RwLock::new(());
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = lock.read().unwrap();
+        let second = lock.read().unwrap();
+        scope.spawn(|| {
+            tx.send(0).unwrap();
+            checkpoint(&lock);
+            tx.send(1).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 0);
+        drop(first);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(second);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    });
+}
+
 pub(crate) fn start() {
     let _ = std::thread::Builder::new()
         .name("grind-rebuild".into())
@@ -100,7 +141,8 @@ fn run(root: &Path, legacy: &Path) -> Result<()> {
     let tag = crate::account::random()?;
     let pending = work.join(format!("legacy-{tag}.json"));
     let result = (|| -> Result<()> {
-        repair::process_at(&db, true, Some(&pending), |_| true)?;
+        checkpoint(&FOREGROUND);
+        repair::process_at(&db, true, Some(&pending), background_progress)?;
         // The SQLite handle is immutable, but a different program may have
         // started a capture while the volume replay was running.
         if fingerprint != legacy_key(legacy)? {
@@ -195,7 +237,7 @@ fn native(source: &Path, frames: &Path) -> Result<()> {
         stamp(p, &mut digest)?;
     }
     let mut current = Stats::configured();
-    crate::replay::run_files(&volumes, &mut current, &mut |_| true, None)?;
+    crate::replay::run_files(&volumes, &mut current, &mut background_progress, None)?;
     if !compatible(&s.stats, &current) {
         return Ok(());
     }

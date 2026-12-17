@@ -323,7 +323,18 @@ pub fn repaired(path: &Path) -> Result<Vec<serde_json::Value>> {
         serde_json::from_reader(std::io::BufReader::new(file.take(64 * 1024 * 1024)))?;
     for row in &mut rows.repaired {
         if let Some(o) = row.as_object_mut() {
-            o.remove("rebuilt");
+            if let Some(mut chart) = o
+                .remove("rebuilt")
+                .and_then(|mut replay| replay.get_mut("chart").map(serde_json::Value::take))
+            {
+                if chart["status"] == "verified" && chart["timeline"].is_object() {
+                    for key in ["timeline", "rate_history", "net_per_hour"] {
+                        if !chart[key].is_null() {
+                            o.insert(key.into(), chart[key].take());
+                        }
+                    }
+                }
+            }
             o.remove("rebuilt_parts");
         }
     }
@@ -341,6 +352,7 @@ const READABLE_VERSIONS: &[&str] = &[
     "r30-2026-12-15",
     "r31-2026-12-16",
     "r32-2026-12-16",
+    "r33-2026-12-16",
 ];
 pub(crate) fn read_saved(path: &Path) -> Result<Saved> {
     let mut buf = Vec::new();
@@ -406,6 +418,33 @@ pub fn load(path: &Path) -> Result<(Stats, String)> {
                 "重算有差异"
             };
             let _=write!(text,"{name}    {job}    {name_map}    {state}\r\n原场次    经验 {}    金币 {}    击杀 {}    重估净收益 {}\r\n",row["exp"],row["mesos"],row["kills"],row["net"]);
+            if let Some(status) = candidate["chart"]["status"].as_str() {
+                let reason = match status {
+                    "verified" => "按录像和本次估价重绘",
+                    "accounting" => "统计口径不同，保留旧曲线",
+                    "clock" | "segments" => "有效时长或分段不同，保留旧曲线",
+                    "drops" | "loot" => "掉落明细不同，保留旧曲线",
+                    "consumables" => "消耗明细不同，保留旧曲线",
+                    _ => "估价明细待核对，保留旧曲线",
+                };
+                let _ = write!(
+                    text,
+                    "收益曲线    {reason}    录像重算净收益 {}（单独核对）\r\n",
+                    candidate["chart"]["net"]
+                );
+                if let Some(active) = candidate["chart"]["pre_r7_clock"]["active"].as_f64() {
+                    let _ = write!(
+                        text,
+                        "按 r7 之前的暂停时钟核对，有效时长 {active:.3} 秒\r\n"
+                    );
+                }
+                if let Some(n) = candidate["chart"]["r5_pet_control"]["matched"].as_u64() {
+                    let _ = write!(
+                        text,
+                        "按 r5 旧映射核对消耗一致，新映射另确认宠物用药 {n} 次\r\n"
+                    );
+                }
+            }
             if let Some(notes) = row["replay_notes"].as_array() {
                 let _ = write!(
                     text,

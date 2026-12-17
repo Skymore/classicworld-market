@@ -217,6 +217,16 @@ struct ArchiveGroup {
 #[test]
 #[ignore = "requires an explicitly supplied idle private history and recordings"]
 fn legacy_chart_comparison() -> Result<()> {
+    compare_charts(false)
+}
+
+#[test]
+#[ignore = "historical single-equipment control, requires private offline recordings"]
+fn legacy_chart_comparison_single_equipment() -> Result<()> {
+    compare_charts(true)
+}
+
+fn compare_charts(single: bool) -> Result<()> {
     let db = PathBuf::from(
         std::env::var_os("ONEBANANA_GRIND_REFERENCE").ok_or("missing offline reference")?,
     );
@@ -228,6 +238,9 @@ fn legacy_chart_comparison() -> Result<()> {
     let mut book: Book = serde_json::from_value(crate::sync::read(&base.join("prices.json"))?)?;
     let paths = files(&base.join("frames"))?;
     let mut s = Stats {
+        totals_only: true,
+        history_charts: true,
+        legacy_single_equipment: single,
         saved_clock: true,
         towns: book.towns(),
         priced_finds: book.priced_finds(),
@@ -239,6 +252,10 @@ fn legacy_chart_comparison() -> Result<()> {
     // must read the original units, before that transformation.
     let original_rows = rows.clone();
     reconcile(&mut rows, &index, &s, &book, &mut report);
+    println!(
+        "rebuilt_charts={} verified_charts={} review={:?}",
+        report.charts_rebuilt, report.charts_verified, report.chart_review
+    );
     let mut tested = 0;
     let mut count = BTreeMap::new();
     let mut samples = BTreeMap::<&str, (usize, usize)>::new();
@@ -246,6 +263,8 @@ fn legacy_chart_comparison() -> Result<()> {
     let mut changed_runs = BTreeMap::<&str, (usize, usize)>::new();
     let mut archived = BTreeMap::<&str, (usize, usize, usize)>::new();
     let mut groups = BTreeMap::<&str, ArchiveGroup>::new();
+    let mut chart_audit = BTreeMap::<&str, (usize, usize)>::new();
+    let mut prior_exp = (0usize, 0usize, 0usize);
     for (i, row) in rows
         .iter()
         .enumerate()
@@ -354,6 +373,14 @@ fn legacy_chart_comparison() -> Result<()> {
                     .count()
             };
             entry.1 += matched(new);
+            if key == "exp" {
+                let candidate = row["rebuilt"]["chart"]["pre_r7_clock"]["exp"]
+                    .as_array()
+                    .unwrap_or(new);
+                prior_exp.0 += old.len().max(candidate.len());
+                prior_exp.1 += matched(candidate);
+                prior_exp.2 += usize::from(matched(candidate) != old.len().max(candidate.len()));
+            }
             let same_prices = control["timeline"][key].as_array().ok_or("missing chart")?;
             let comparison = recorded.entry(key).or_default();
             comparison.0 += old.len().max(same_prices.len());
@@ -369,6 +396,12 @@ fn legacy_chart_comparison() -> Result<()> {
             entry.1 += matched(with_gear);
             entry.2 += usize::from(matched(with_gear) != old.len().max(with_gear.len()));
             if key == "net" {
+                let status = row["rebuilt"]["chart"]["status"]
+                    .as_str()
+                    .ok_or("missing projection")?;
+                let audit = chart_audit.entry(status).or_default();
+                audit.0 += 1;
+                audit.1 += usize::from(matched(with_gear) != old.len().max(with_gear.len()));
                 group.runs += 1;
                 group.gear += gear.len();
                 for (count, line) in group
@@ -383,10 +416,79 @@ fn legacy_chart_comparison() -> Result<()> {
     }
     assert!(hash()? == original, "source database changed during replay");
     assert!(tested > 0);
+    println!("single_equipment={single} reconciled=(runs,changed_archived_net) {chart_audit:?}");
+    println!(
+        "historical_clock_controls={} exp=(points,equal,changed_runs) {prior_exp:?}",
+        report.clock_controls
+    );
     println!("archived_gear=(points,equal,changed_runs) {archived:?} net_changes=(current,saved,archived_gear) {groups:?}");
     println!(
         "frames={} matched={tested} segments={count:?} chart={samples:?} saved_unit_prices={recorded:?} changed_runs=(current,saved) {changed_runs:?}",
         s.frames
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires explicitly supplied private offline recordings"]
+fn legacy_chart_repair_roundtrip() -> Result<()> {
+    let db = PathBuf::from(
+        std::env::var_os("ONEBANANA_GRIND_REFERENCE").ok_or("missing offline reference")?,
+    );
+    let before = Sha256::digest(fs::read(&db)?);
+    let dir = std::env::temp_dir().join(format!(
+        "chart-check-{}-{}",
+        std::process::id(),
+        crate::now()
+    ));
+    fs::create_dir(&dir)?;
+    let path = dir.join("report.json");
+    let result = (|| -> Result<_> {
+        process_at(&db, true, Some(&path), |_| true)?;
+        let bytes = fs::read(&path)?;
+        let report: Value = serde_json::from_slice(&bytes)?;
+        let rows = report["repaired"].as_array().ok_or("missing rows")?;
+        let original = crate::legacy::rows(&db)?;
+        let shown = crate::history::repaired(&path)?;
+        let mut verified = 0;
+        let mut reviewed = 0;
+        let mut refreshed = 0;
+        if rows.len() != original.len() || shown.len() != rows.len() {
+            return Err("row count changed".into());
+        }
+        for ((row, old), view) in rows.iter().zip(&original).zip(&shown) {
+            if row["timeline"] != old["timeline"] || view.get("rebuilt").is_some() {
+                return Err("archive changed or internal data disclosed".into());
+            }
+            let c = &row["rebuilt"]["chart"];
+            let expect = if c["status"] == "verified" {
+                verified += 1;
+                refreshed += usize::from(old["timeline"]["net"] != c["timeline"]["net"]);
+                c
+            } else {
+                reviewed += usize::from(c.is_object());
+                old
+            };
+            if view["timeline"] != expect["timeline"]
+                || view["rate_history"] != expect["rate_history"]
+            {
+                return Err("wrong view selected".into());
+            }
+        }
+        let counts = &report["report"];
+        println!("files={} frames={} bytes={} rows={} verified={verified} refreshed_net={refreshed} review={reviewed} reasons={} r5_pet_controls={}",counts["files"],counts["frames"],bytes.len(),rows.len(),counts["chart_review"],counts["pet_controls"]);
+        if verified == 0
+            || counts["charts_verified"] != verified
+            || counts["charts_rebuilt"] != verified + reviewed
+        {
+            return Err("chart verification incomplete".into());
+        }
+        Ok(())
+    })();
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(dir)?;
+    assert!(before == Sha256::digest(fs::read(&db)?));
+    result
 }

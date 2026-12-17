@@ -71,37 +71,90 @@ struct Filter {
     changed: bool,
     dropped: u64,
     probe: Option<[bool; 2]>,
+    marker_types: [Option<u16>; 2],
 }
 static FILTER: Mutex<Option<Filter>> = Mutex::new(None);
 static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-fn view(d: &[u8]) -> Option<(&[u8], Endpoints, bool)> {
-    for at in [0, 4, 14, 18, 22] {
-        let Some(raw) = d.get(at..) else { break };
-        // A null loopback link uses a four-byte address family rather
-        // than an Ethernet header. Validate both it and the IP version.
-        if at == 4
-            && !matches!(
-                (&d[..4], raw.first().map(|v| v >> 4)),
-                ([2, 0, 0, 0], Some(4)) | ([23, 0, 0, 0], Some(6))
-            )
-        {
-            continue;
-        }
-        if at > 4 && !matches!(d[at - 2..at], [8, 0] | [0x86, 0xdd]) {
-            continue;
-        }
-        if let Some((a, p, b, q, _, flags, _, end)) = crate::ip::tcp_view(raw) {
-            return Some((
-                &raw[..end],
-                (
-                    SocketAddr::new(a.to_canonical(), p),
-                    SocketAddr::new(b.to_canonical(), q),
-                ),
-                flags & 2 != 0,
-            ));
+// PacketMonitor's PACKETMONITOR_STREAM_METADATA begins with a u64
+// packet group, three u16 fields and the u16 PKTMON_PACKET_TYPE.
+const ETHERNET: u16 = 1;
+const WIFI: u16 = 2;
+const IP: u16 = 3;
+fn packet_type(data: &[u8], offset: usize, packet: std::ops::Range<usize>) -> Option<u16> {
+    let end = offset.checked_add(16)?;
+    if packet.start < end && offset < packet.end {
+        return None;
+    }
+    Some(u16::from_le_bytes(data.get(end - 2..end)?.try_into().ok()?))
+}
+
+fn canonical(a: SocketAddr) -> SocketAddr {
+    // A transport header never carries an IPv6 flow label or scope id.
+    SocketAddr::new(a.ip().to_canonical(), a.port())
+}
+
+fn tcp(raw: &[u8]) -> Option<(&[u8], Endpoints, bool)> {
+    let (a, p, b, q, _, flags, _, end) = crate::ip::tcp_view(raw)?;
+    Some((
+        &raw[..end],
+        (
+            SocketAddr::new(a.to_canonical(), p),
+            SocketAddr::new(b.to_canonical(), q),
+        ),
+        flags & 2 != 0,
+    ))
+}
+
+// Ethernet and SNAP share an EtherType followed by optional 802.1Q/QinQ
+// tags. Never scan arbitrary offsets or treat an inner tunnel as our flow.
+fn link_ip(mut header: &[u8]) -> Option<&[u8]> {
+    for _ in 0..=2 {
+        match header.get(..2)? {
+            [0x81, 0] | [0x88, 0xa8] => header = header.get(4..)?,
+            [8, 0] if header.get(2)? >> 4 == 4 => return Some(&header[2..]),
+            [0x86, 0xdd] if header.get(2)? >> 4 == 6 => return Some(&header[2..]),
+            _ => return None,
         }
     }
     None
+}
+
+fn wifi_ip(frame: &[u8]) -> Option<&[u8]> {
+    // 802.11 Data or QoS Data, LLC/SNAP, no encryption, fragments or A-MSDU.
+    // Other subtypes and protected payloads must never be interpreted as IP.
+    let [subtype @ (0x08 | 0x88), flags, ..] = frame else {
+        return None;
+    };
+    if flags & 0x44 != 0 || frame.get(22)? & 15 != 0 {
+        return None;
+    }
+    let mut at = if flags & 3 == 3 { 30 } else { 24 };
+    if *subtype == 0x88 {
+        if frame.get(at)? & 0x80 != 0 {
+            return None;
+        }
+        at += if flags & 0x80 != 0 { 6 } else { 2 };
+    }
+    link_ip(frame.get(at..)?.strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0])?)
+}
+
+fn view_as(d: &[u8], kind: Option<u16>) -> Option<(&[u8], Endpoints, bool)> {
+    match kind {
+        Some(WIFI) => return tcp(wifi_ip(d)?),
+        Some(ETHERNET) => return tcp(link_ip(d.get(12..)?)?),
+        Some(IP | 0) | None => (),
+        // Transport-only captures do not contain both endpoint addresses.
+        // A TCP port coincidence alone cannot prove ownership.
+        _ => return None,
+    }
+    tcp(d).or_else(|| {
+        let raw = d.get(4..)?;
+        match (&d[..4], raw.first()? >> 4) {
+            ([2, 0, 0, 0], 4) | ([23, 0, 0, 0], 6) => tcp(raw),
+            _ if kind != Some(IP) => tcp(link_ip(d.get(12..)?)?),
+            _ => None,
+        }
+    })
 }
 unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
     // SAFETY: the OS provides a descriptor and its backing data for the
@@ -114,11 +167,18 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
     {
         return;
     }
-    let bytes = std::slice::from_raw_parts(d.data.add(d.offset as usize), d.len as usize);
-    ingest(&FILTER, id, bytes);
+    let data = std::slice::from_raw_parts(d.data, d.size as usize);
+    let packet = d.offset as usize..(d.offset + d.len) as usize;
+    let kind = packet_type(data, d.meta as usize, packet.clone());
+    ingest_as(&FILTER, id, &data[packet], kind);
 }
 
+#[cfg(test)]
 fn ingest(slot: &Mutex<Option<Filter>>, id: usize, bytes: &[u8]) {
+    ingest_as(slot, id, bytes, None);
+}
+
+fn ingest_as(slot: &Mutex<Option<Filter>>, id: usize, bytes: &[u8], kind: Option<u16>) {
     let Ok(mut lock) = slot.try_lock() else {
         return;
     };
@@ -140,15 +200,25 @@ fn ingest(slot: &Mutex<Option<Filter>>, id: usize, bytes: &[u8]) {
             .enumerate()
             {
                 if !seen[i] && test_marker(bytes, src.port(), dst.port(), *marker) {
-                    seen[i] = true
+                    seen[i] = true;
+                    f.marker_types[i] = kind
                 }
             }
         }
     }
-    let Some((raw, (a, b), syn)) = view(bytes) else {
+    let Some((raw, (a, b), syn)) = view_as(bytes, kind) else {
         return;
     };
-    let known = f.flows.contains(&(a, b)) || f.flows.contains(&(b, a));
+    // One to three confirmed flows are common for a game client. Scanning
+    // the first small table is cheaper than hashing both directions. Bound by
+    // capacity rather than length: iteration also visits empty buckets.
+    let known = if f.flows.capacity() <= 3 {
+        f.flows
+            .iter()
+            .any(|&(src, dst)| (a == src && b == dst) || (b == src && a == dst))
+    } else {
+        f.flows.contains(&(a, b)) || f.flows.contains(&(b, a))
+    };
     if !known && syn && f.discover {
         // A local proxy can finish its handshake before the polling thread
         // wakes. Only a SYN on loopback may prompt a synchronous PID lookup.
@@ -258,7 +328,17 @@ impl Monitor {
         if let Ok(mut g) = FILTER.lock() {
             if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
                 f.probe = None;
-                f.flows = flows
+                f.flows = if flows
+                    .iter()
+                    .all(|&(a, b)| (canonical(a), canonical(b)) == (a, b))
+                {
+                    flows
+                } else {
+                    flows
+                        .into_iter()
+                        .map(|(a, b)| (canonical(a), canonical(b)))
+                        .collect()
+                }
             }
         }
     }
@@ -267,18 +347,19 @@ impl Monitor {
         client: &std::net::TcpStream,
         server: &std::net::TcpStream,
     ) -> std::io::Result<()> {
-        let a = client.local_addr()?;
-        let b = server.local_addr()?;
+        let a = canonical(client.local_addr()?);
+        let b = canonical(server.local_addr()?);
         if !a.ip().is_loopback()
             || a.ip() != b.ip()
-            || client.peer_addr()? != b
-            || server.peer_addr()? != a
+            || canonical(client.peer_addr()?) != b
+            || canonical(server.peer_addr()?) != a
         {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         if let Ok(mut g) = FILTER.lock() {
             if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
                 f.flows = [(a, b)].into();
+                f.marker_types = [None; 2];
                 f.probe = Some([false; 2])
             }
         }
@@ -289,6 +370,14 @@ impl Monitor {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().filter(|f| f.id == self.id).and_then(|f| f.probe))
+    }
+    /// Only data-source type tags of the fixed, local TCP probe markers.
+    pub fn probe_types(&self) -> Option<[Option<u16>; 2]> {
+        FILTER.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|f| f.id == self.id && f.probe.is_some())
+                .map(|f| f.marker_types)
+        })
     }
     pub fn watch_connections(&self, pids: &HashSet<u32>, lookup: Lookup) {
         if let Ok(mut g) = FILTER.lock() {
@@ -319,6 +408,14 @@ impl Monitor {
         self.rx.try_recv().ok()
     }
     pub fn open() -> Result<Self, String> {
+        Self::open_with_sources(false).map(|(monitor, _, _)| monitor)
+    }
+    /// Only the local transport diagnostic requests duplicate component IDs.
+    /// Keep production enumeration deduplicated to avoid extra traffic.
+    pub fn probe_sources() -> Result<(Self, usize, usize), String> {
+        Self::open_with_sources(true)
+    }
+    fn open_with_sources(hidden: bool) -> Result<(Self, usize, usize), String> {
         let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: resolve only documented API functions from System32. All
         // calls are synchronous except the callback which uses an integer
@@ -372,6 +469,7 @@ impl Monitor {
                     changed: false,
                     dropped: 0,
                     probe: None,
+                    marker_types: [None; 2],
                 });
             }
             checked("initialize", init(0x10000, null_mut(), &mut m.handle))?;
@@ -380,14 +478,21 @@ impl Monitor {
                 .collect();
             checked("create", create(m.handle, name.as_ptr(), &mut m.session))?;
             let mut need = 0;
-            let _ = sources(m.handle, 0, 0, 0, &mut need, null_mut());
+            let _ = sources(m.handle, 0, hidden.into(), 0, &mut need, null_mut());
             if !(8..=16_777_216).contains(&need) {
                 return Err(format!("source buffer {need}"));
             }
             let mut list = vec![0usize; need.div_ceil(size_of::<usize>())];
             checked(
                 "sources",
-                sources(m.handle, 0, 0, need, &mut need, list.as_mut_ptr().cast()),
+                sources(
+                    m.handle,
+                    0,
+                    hidden.into(),
+                    need,
+                    &mut need,
+                    list.as_mut_ptr().cast(),
+                ),
             )?;
             let n = list[0] as u32 as usize;
             if n == 0 || n >= list.len() {
@@ -416,7 +521,7 @@ impl Monitor {
             checked("stream", stream(m.handle, &config, &mut m.stream))?;
             checked("attach", attach(m.session, m.stream))?;
             checked("activate", (m.active)(m.session, 1))?;
-            Ok(m)
+            Ok((m, n, count))
         }
     }
 }
@@ -462,6 +567,7 @@ fn fast_loopback_syn_requires_live_owner_before_forwarding_any_bytes() {
             changed: false,
             dropped: 0,
             probe: None,
+            marker_types: [None; 2],
         };
         f.watch(&[78].into(), check);
         let slot = Mutex::new(Some(f));
@@ -536,12 +642,137 @@ fn loopback_envelope_and_fixed_probe() {
     v[44..48].copy_from_slice(&[0, 50, 0, 51]);
     v[56] = 0x50;
     v[64..].copy_from_slice(b"cw-local-server-test");
-    assert_eq!(view(&v).unwrap().0.len(), 80);
+    assert_eq!(view_as(&v, None).unwrap().0.len(), 80);
     assert!(test_marker(&v, 50, 51, b"cw-local-server-test"));
     assert!(!test_marker(&v, 51, 50, b"cw-local-server-test"));
     v[0] = 2;
-    assert!(view(&v).is_none());
+    assert!(view_as(&v, None).is_none());
     for end in 0..v.len() {
-        assert!(view(&v[..end]).is_none())
+        assert!(view_as(&v[..end], None).is_none())
+    }
+}
+
+#[test]
+fn metadata_controls_frame_type_and_never_interprets_port_only_data() {
+    let mut raw = [0u8; 120];
+    raw[14..16].copy_from_slice(&WIFI.to_le_bytes());
+    assert_eq!(packet_type(&raw, 0, 48..120), Some(WIFI));
+    assert_eq!(packet_type(&raw, 0, 0..80), None);
+    assert_eq!(packet_type(&raw, 111, 0..80), None);
+    assert_eq!(packet_type(&raw, usize::MAX, 0..80), None);
+    assert_eq!(
+        canonical("[::ffff:127.0.0.1]:18000".parse().unwrap()),
+        "127.0.0.1:18000".parse().unwrap()
+    );
+}
+
+#[test]
+fn ipv6_on_wifi_qos_and_tagged_virtual_adapters() {
+    let mut raw = vec![0u8; 60];
+    raw[0] = 0x60;
+    raw[5] = 20;
+    raw[6] = 6;
+    raw[23] = 1;
+    raw[39] = 1;
+    raw[40..44].copy_from_slice(&[0, 50, 0, 51]);
+    raw[52] = 0x50;
+    let expected = view_as(&raw, Some(IP)).unwrap();
+    assert!(view_as(&raw, Some(5)).is_none());
+    assert!(view_as(&raw, Some(6)).is_none());
+    assert!(view_as(&raw, Some(WIFI)).is_none());
+    for (sub, flags, at) in [(8, 0, 24), (0x88, 0, 26), (0x88, 0x83, 36)] {
+        let mut frame = vec![0; at];
+        frame[0] = sub;
+        frame[1] = flags;
+        frame.extend([0xaa, 0xaa, 3, 0, 0, 0, 0x86, 0xdd]);
+        frame.extend(&raw);
+        assert_eq!(view_as(&frame, Some(WIFI)), Some(expected));
+        for n in 0..frame.len() {
+            assert!(view_as(&frame[..n], Some(WIFI)).is_none());
+        }
+        for bad in [0x04, 0x40] {
+            frame[1] = flags | bad;
+            assert!(view_as(&frame, Some(WIFI)).is_none());
+        }
+        frame[1] = flags;
+        frame[22] = 1;
+        assert!(view_as(&frame, Some(WIFI)).is_none());
+        frame[22] = 0;
+        if sub == 0x88 {
+            frame[if flags & 3 == 3 { 30 } else { 24 }] = 0x80;
+            assert!(view_as(&frame, Some(WIFI)).is_none());
+        }
+    }
+    for tags in [
+        vec![],
+        vec![0x81, 0, 0, 1],
+        vec![0x88, 0xa8, 0, 1, 0x81, 0, 0, 3],
+    ] {
+        let mut frame = vec![0; 12];
+        frame.extend(tags);
+        let pos = frame.len();
+        frame.extend([0x86, 0xdd]);
+        frame.extend(&raw);
+        assert_eq!(view_as(&frame, Some(ETHERNET)), Some(expected));
+        assert_eq!(view_as(&frame, None), Some(expected));
+        frame[pos..pos + 2].copy_from_slice(&[8, 0]);
+        assert!(view_as(&frame, Some(ETHERNET)).is_none());
+    }
+}
+
+#[test]
+fn proxy_adapter_copies_only_the_preverified_flow_in_both_directions() {
+    let client = canonical("[::ffff:127.0.0.1]:50011".parse().unwrap());
+    let proxy = "127.0.0.1:17890".parse().unwrap();
+    let (tx, rx) = mpsc::sync_channel(2);
+    let slot = Mutex::new(Some(Filter {
+        id: 13,
+        flows: [(client, proxy)].into(),
+        sender: tx,
+        discover: false,
+        loopback: None,
+        changed: false,
+        dropped: 0,
+        probe: None,
+        marker_types: [None; 2],
+    }));
+    for count in [1, 3, 4, 64] {
+        {
+            let mut state = slot.lock().unwrap();
+            let filter = state.as_mut().unwrap();
+            for n in 1..count {
+                filter
+                    .flows
+                    .insert((SocketAddr::new(client.ip(), 30_000 + n), proxy));
+            }
+            assert_eq!(filter.flows.len(), usize::from(count));
+        }
+        for (src, dst) in [(client, proxy), (proxy, client)] {
+            let mut raw = vec![0u8; 46];
+            raw[0] = 0x45;
+            raw[3] = 46;
+            raw[9] = 6;
+            raw[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+            raw[20..22].copy_from_slice(&src.port().to_be_bytes());
+            raw[22..24].copy_from_slice(&dst.port().to_be_bytes());
+            raw[32] = 0x50;
+            raw[33] = 0x18;
+            raw[40..].copy_from_slice(b"marker");
+            let mut vlan = vec![0; 12];
+            vlan.extend([0x88, 0xa8, 0, 4, 0x81, 0, 0, 5, 8, 0]);
+            let mut wifi = vec![0; 26];
+            wifi[0] = 0x88;
+            wifi.extend([0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
+            for (kind, mut frame) in [(ETHERNET, vlan), (WIFI, wifi)] {
+                let start = frame.len();
+                frame.extend(&raw);
+                frame[start + 19] = 2;
+                ingest_as(&slot, 13, &frame, Some(kind));
+                assert!(rx.try_recv().is_err());
+                frame[start + 19] = 1;
+                ingest_as(&slot, 13, &frame, Some(kind));
+                assert_eq!(rx.try_recv().unwrap(), raw);
+            }
+        }
     }
 }

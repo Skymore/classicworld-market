@@ -33,7 +33,7 @@ struct Loss {
 #[derive(Default)]
 pub(super) struct Matches {
     receipts: VecDeque<(f64, u32, u64)>,
-    requests: VecDeque<(f64, u16, u32, bool)>,
+    requests: VecDeque<(f64, u16, u32, bool, bool)>,
     gains: VecDeque<Gain>,
     losses: VecDeque<Loss>,
 }
@@ -64,7 +64,10 @@ impl State {
         {
             return;
         }
-        push(&mut self.items.requests, (t, slot, id, pet));
+        push(
+            &mut self.items.requests,
+            (t, slot, id, pet, pet && s.unmarked_pet_request),
+        );
         self.match_uses(s, t);
     }
     pub(super) fn bag_changed(&mut self, s: &mut Stats, t: f64, before: &Bag, after: &Bag) {
@@ -155,14 +158,14 @@ impl State {
     fn match_uses(&mut self, s: &mut Stats, t: f64) {
         let owner = self.ledger_id();
         let m = &mut self.items;
-        m.requests.retain(|&(at, _, _, _)| recent(t, at));
+        m.requests.retain(|&(at, ..)| recent(t, at));
         m.losses.retain_mut(|loss| {
             if !recent(t, loss.at) {
                 return false;
             }
             // Net loss caps the sum, but do not preassign the budget to a
             // particular slot. A simultaneous split can reduce several stacks.
-            m.requests.retain(|&(_, slot, id, pet)| {
+            m.requests.retain(|&(_, slot, id, pet, unmarked)| {
                 if id != loss.id || loss.left == 0 {
                     return true;
                 }
@@ -173,7 +176,17 @@ impl State {
                 *n -= 1;
                 loss.left -= 1;
                 if loss.eligible && s.item_eligible(owner) {
+                    let before = s.pet_used;
                     s.account(owner, loss.at, Event::Used(id, 1, pet));
+                    if unmarked && s.pet_used > before {
+                        if let Some(index) = s.active_index(owner) {
+                            *s.unmarked_pet_uses
+                                .entry(index)
+                                .or_default()
+                                .entry(id)
+                                .or_default() += 1;
+                        }
+                    }
                 }
                 false
             });
@@ -283,6 +296,24 @@ mod tests {
         update(&mut st, &mut s, 6.3, &[(2, 98)]);
         assert_eq!((s.used, s.pet_used), (2, 1));
         assert_eq!((s.manual_requests, s.pet_requests), (1, 1));
+    }
+    #[test]
+    fn legacy_comparison_tracks_only_accepted_unmarked_requests_in_either_order() {
+        let (mut st, mut s) = start();
+        s.unmarked_pet_request = true;
+        drink(&mut st, &mut s, 5., 2, POT, true);
+        s.unmarked_pet_request = false;
+        update(&mut st, &mut s, 5.1, &[(5, 89)]);
+        assert!(s.unmarked_pet_uses.is_empty());
+        update(&mut st, &mut s, 5.2, &[(2, 99)]);
+        update(&mut st, &mut s, 8., &[(2, 98)]);
+        s.unmarked_pet_request = true;
+        drink(&mut st, &mut s, 8.1, 2, POT, true);
+        s.unmarked_pet_request = false;
+        drink(&mut st, &mut s, 9., 2, POT, true);
+        update(&mut st, &mut s, 9.2, &[(2, 97)]);
+        assert_eq!(s.unmarked_pet_uses[&0][&POT], 2);
+        assert_eq!((s.pet_used, s.used), (3, 3));
     }
     #[test]
     fn pet_and_manual_require_exact_slot_and_support_server_first() {

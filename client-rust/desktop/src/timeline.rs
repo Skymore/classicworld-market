@@ -35,6 +35,10 @@ impl Sample {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     points: VecDeque<Sample>,
+    // SQLite-only, never serialized. Pre-r7 charts did not have these
+    // reconnect gains. Remove exact receipts only on a comparison copy.
+    #[serde(skip)]
+    pub(crate) replay_bridges: Vec<(f64, u64)>,
     // The per-player damage table is intentionally transient. Only the
     // first measured local attack (including a miss) is needed to retain
     // the observed DPS denominator when reopening an anonymous history.
@@ -63,6 +67,16 @@ impl Track {
             .iter()
             .filter_map(|&(_, id, qty)| (id != 0).then_some((id, qty)))
             .chain(self.points.iter().flat_map(|p| p.3.iter().copied()))
+    }
+
+    pub(crate) fn remove_legacy_bridges(&mut self) -> Option<u64> {
+        let mut removed = 0_u64;
+        for (at, n) in self.replay_bridges.drain(..) {
+            let gain = i64::try_from(n).ok()?;
+            self.points.iter_mut().find(|s| s.0 == at && s.1 == gain)?.1 = 0;
+            removed = removed.checked_add(n)?;
+        }
+        Some(removed)
     }
 
     pub fn push(&mut self, at: f64, event: Event) {
@@ -243,6 +257,12 @@ pub fn fill(
         index.walls.push((offset, s.start - offset));
         offset += duration;
     }
+    // Tracker.finish resumes a trailing pause up to the actual end.
+    // Ledger::end already discards the wait when it expired. A slot's
+    // midpoint may fall *after* the last gain, inside this last pause.
+    if !active && parts.last().is_some_and(|(p, _)| run.last > p.last) {
+        index.walls.push((offset, run.last - offset));
+    }
     for &(s, _) in parts {
         if measured_at.is_none() {
             measured_at = s.track.first_measured;
@@ -406,13 +426,38 @@ pub fn fill(
             .map(|v| v[i].round_ties_even() as i64)
             .collect::<Vec<_>>())
     }
-    if parts.len() > 1 {
+    if index.walls.len() > 1 {
         chart["times"] = json!(offsets
             .iter()
             .map(|&a| (index.wall(a) * 10.).round_ties_even() / 10.)
             .collect::<Vec<_>>())
     }
     data["timeline"] = chart
+}
+
+#[test]
+fn finished_pause_includes_final_slot_center_but_expired_wait_does_not() {
+    // The last 10-second slot is centered at 175, after gameplay stopped.
+    // Tracker.finish records a 171..180 pause only for the manual end.
+    let mut part = Segment {
+        start: 100.,
+        last: 171.,
+        active: 71.,
+        ..Default::default()
+    };
+    part.track.push(104., Event::Gain(10));
+    part.track.push(170.5, Event::Gain(60));
+    let book = Book::default();
+    let mut row = json!({});
+    let mut run = part.clone();
+    run.last = 180.;
+    fill(&mut row, &run, &[(&part, 71.)], &book, false, run.last);
+    assert_eq!(row["timeline"]["times"], json!([160., 170., 180.]));
+    assert_eq!(row["timeline"]["exp"], json!([59, 59, 60]));
+    run.last = 171.;
+    fill(&mut row, &run, &[(&part, 71.)], &book, false, run.last);
+    assert!(row["timeline"]["times"].is_null());
+    assert_eq!(row["timeline"]["exp"], json!([55, 55, 56]));
 }
 
 #[test]

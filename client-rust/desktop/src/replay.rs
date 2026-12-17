@@ -433,12 +433,15 @@ fn run_observed(
             let version = r.n.unwrap_or_default();
             let mut prior = None;
             if r.c.unwrap_or(0) != 0 {
-                st.client(
-                    s,
-                    r.t,
-                    st.replay_action(&d, r.i.map(|v| business::normalize(v, r.t, version, true))),
-                    &d,
-                );
+                let action =
+                    st.replay_action(&d, r.i.map(|v| business::normalize(v, r.t, version, true)));
+                // Before r6 the client replay read the saved index verbatim.
+                // Keep the old index only as evidence; always process the
+                // correctly normalized request in the current ledger.
+                s.unmarked_pet_request =
+                    s.history_charts && version == 0 && r.i == Some(319) && action == Some(321);
+                st.client(s, r.t, action, &d);
+                s.unmarked_pet_request = false;
             } else {
                 let op = business::normalize(short(&d, 0), r.t, version, false);
                 d[..2].copy_from_slice(&op.to_le_bytes());

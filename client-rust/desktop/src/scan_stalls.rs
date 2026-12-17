@@ -738,14 +738,81 @@ impl Detector {
     }
 }
 
+// market_channel_cycle starts each run_live with limit=300. Red signs
+// and dismissed notices refund the per-stall attempt, not this run budget.
+const SELECTION_LIMIT: usize = 300;
 #[derive(Default)]
 pub(super) struct Queue {
     pending: Vec<Stall>,
     attempts: Vec<(Stall, u8, bool)>,
     selected: Option<usize>,
+    // A moving sign updates the completed identity at recheck. The original
+    // approach point still ranks the pending list, as in ShopTargetQueue.
+    last_target: Option<Point>,
     learned: bool,
+    viewport: Point,
+    inherited: Vec<Point>,
+    selections: usize,
 }
 impl Queue {
+    pub(super) fn resume(&mut self, size: Point, seen: &[Point]) {
+        self.viewport = size;
+        self.inherited = seen.to_vec();
+        self.inherited.sort_unstable();
+        self.inherited.dedup();
+    }
+    // Bind each saved point to at most one uniquely nearest sign. Once
+    // recovered, the identity follows its anchor just like a live visit.
+    // Keep absent points for later frames. Ambiguous ties are not clicks.
+    fn restore(&mut self) {
+        if self.inherited.is_empty() || self.pending.is_empty() {
+            return;
+        }
+        let mut uncertain = vec![false; self.pending.len()];
+        let mut claimed = vec![None; self.pending.len()];
+        for (saved_index, &point) in self.inherited.iter().enumerate() {
+            let distances = || {
+                self.pending.iter().enumerate().filter_map(|(index, s)| {
+                    crate::channels::visit_distance(self.viewport, point, s.click)
+                        .map(|d| (index, d))
+                })
+            };
+            let Some((index, best)) = distances().min_by_key(|&(_, d)| d) else {
+                continue;
+            };
+            if distances().any(|(i, d)| i != index && d == best) {
+                for (i, d) in distances() {
+                    if d == best {
+                        uncertain[i] = true;
+                    }
+                }
+                continue;
+            }
+            if claimed[index].is_none_or(|(distance, _)| best < distance) {
+                claimed[index] = Some((best, saved_index));
+            }
+        }
+        let mut restored = vec![false; self.inherited.len()];
+        for (i, claim) in claimed.into_iter().enumerate() {
+            let Some((_, saved)) = claim else { continue };
+            let sign = self.pending[i];
+            match self.record(sign) {
+                Some(None) => self.attempts.push((sign, 0, true)),
+                Some(Some(idx)) if !self.attempts[idx].2 => self.attempts[idx].2 = true,
+                // A previously bound sign cannot consume a second saved
+                // point just because its neighbour was absent this frame.
+                _ => {
+                    uncertain[i] = true;
+                    continue;
+                }
+            }
+            restored[saved] = true;
+        }
+        let mut restored = restored.into_iter();
+        self.inherited.retain(|_| !restored.next().unwrap());
+        let mut uncertain = uncertain.into_iter();
+        self.pending.retain(|_| !uncertain.next().unwrap());
+    }
     // Exact (kind,x,y) wins over the non-transitive animation tolerance.
     // A sign between two former neighbours cannot inherit either record.
     fn record(&self, stall: Stall) -> Option<Option<usize>> {
@@ -767,14 +834,16 @@ impl Queue {
         let selected = near.next().map(|(i, _)| i);
         near.next().is_none().then_some(selected)
     }
-    fn take(&mut self, seen: &[Point]) -> Option<Point> {
-        let last = self.selected.map(|i| self.attempts[i].0.position);
-        let (idx, existing) = self
+    pub(super) fn take(&mut self, seen: &[Point]) -> Option<Point> {
+        if self.selections >= SELECTION_LIMIT {
+            return None;
+        }
+        let last = self.last_target;
+        let mut eligible: Vec<_> = self
             .pending
             .iter()
-            .enumerate()
-            .filter_map(|(i, &s)| {
-                if s.blocked || seen.iter().any(|&p| super::close(p, s.click)) {
+            .filter_map(|&s| {
+                if s.blocked || seen.contains(&s.click) {
                     return None;
                 }
                 let existing = self.record(s)?;
@@ -790,18 +859,25 @@ impl Queue {
                 let distance = last.map_or(0, |(x, y)| {
                     (s.position.0 - x).pow(2) + (s.position.1 - y).pow(2)
                 });
-                Some((i, existing, (tries, distance)))
+                Some(((tries, distance), existing, s))
             })
-            .min_by_key(|v| v.2)
-            .map(|(idx, ex, _)| (idx, ex))?;
-        let target = self.pending.remove(idx);
+            .collect();
+        // ShopTargetQueue sorts the remaining list in place. When two
+        // distances tie, preserve their order from the *previous* approach.
+        eligible.sort_by_key(|row| row.0);
+        let mut ordered = eligible.into_iter();
+        self.pending.clear();
+        let (_, existing, target) = ordered.next()?;
+        self.pending.extend(ordered.map(|(_, _, s)| s));
         let index = existing.unwrap_or_else(|| {
             self.attempts.push((target, 0, false));
             self.attempts.len() - 1
         });
         self.selected = Some(index);
+        self.last_target = Some(target.position);
         self.attempts[index].0 = target;
         self.attempts[index].1 += 1;
+        self.selections += 1;
         Some(target.click)
     }
     pub fn next(
@@ -810,6 +886,11 @@ impl Queue {
         f: &Rgba,
         seen: &[Point],
     ) -> Result<(Option<Point>, bool)> {
+        if self.selections >= SELECTION_LIMIT {
+            // Only cap selection, never interrupt a pending verification.
+            // An exhausted non-empty run must never count as an empty map.
+            return Ok((None, true));
+        }
         if let Some(p) = self.take(seen) {
             return Ok((Some(p), true));
         }
@@ -818,6 +899,7 @@ impl Queue {
         self.pending = detector.inspect(f, !self.learned)?;
         self.learned |= self.pending.iter().any(|s| s.coin && s.house && !s.blocked);
         let signs = !self.pending.is_empty() || !self.attempts.is_empty();
+        self.restore();
         Ok((self.take(seen), signs))
     }
     pub fn selected(&self) -> Result<Stall> {
@@ -831,20 +913,33 @@ impl Queue {
     }
     pub fn recheck(&mut self, detector: &mut Detector, f: &Rgba) -> Result<Option<Point>> {
         let i = self.selected.ok_or("缺少摊位定位")?;
-        if let Some(s) = detector.reacquire(f, self.attempts[i].0)? {
+        let observed = detector.reacquire(f, self.attempts[i].0)?;
+        Ok(self.confirm(i, observed))
+    }
+    fn confirm(&mut self, i: usize, observed: Option<Stall>) -> Option<Point> {
+        if let Some(s) = observed {
             if s.blocked {
                 self.defer();
-                return Ok(None);
+                return None;
             }
-            if s.region[0] >= s.region[2] || s.region[1] >= s.region[3] {
+            if s.region[0] >= s.region[2]
+                || s.region[1] >= s.region[3]
+                || self.attempts[i].2
+                || self.record(s) != Some(Some(i))
+                || self
+                    .attempts
+                    .iter()
+                    .any(|(old, _, done)| *done && old.click == s.click)
+                || self.inherited.contains(&s.click)
+            {
                 self.failed();
-                return Ok(None);
+                return None;
             }
             self.attempts[i].0 = s;
-            Ok(Some(s.click))
+            Some(s.click)
         } else {
             self.pending.clear();
-            Ok(None)
+            None
         }
     }
     pub fn failed(&mut self) {
@@ -901,6 +996,202 @@ mod tests {
         Detector::merge_native_houses(&mut out, &[p], &[near]);
         Detector::merge_native_houses(&mut out, &[near], &[p]);
         assert_eq!(out, [p]);
+    }
+    #[test]
+    fn bobbing_sign_updates_visit_identity_without_redirecting_the_next_approach() {
+        let a = house(200, 200, false);
+        let moved = house(200, 205, false);
+        let b = house(300, 200, false);
+        let c = house(200, 300, false);
+        let mut q = Queue {
+            pending: vec![a, b, c],
+            ..Default::default()
+        };
+        assert_eq!(q.take(&[]), Some(a.click));
+        assert_eq!(q.confirm(0, Some(moved)), Some(moved.click));
+        assert_eq!(q.selected().unwrap(), moved);
+        q.complete();
+        // B and C tied when A was approached. Its last five pixels of
+        // bobbing do not let C leapfrog B, or allow another visit to A.
+        assert_eq!(q.take(&[moved.click]), Some(b.click));
+        q.complete();
+        q.pending.push(a);
+        assert_eq!(q.take(&[moved.click, b.click]), Some(c.click));
+        q.complete();
+        assert!(q.take(&[moved.click, b.click, c.click]).is_none());
+    }
+    #[test]
+    fn equal_distance_keeps_the_previous_approach_order() {
+        let a = house(200, 200, false);
+        let b = house(300, 200, false);
+        let c = house(380, 200, false);
+        let d = house(300, 280, false);
+        let mut q = Queue {
+            pending: vec![a, b, c, d],
+            ..Default::default()
+        };
+        // After A, D outranks C. Both are 80 pixels from B, so taking
+        // the first minimum in discovery order would incorrectly select C.
+        let mut seen = Vec::new();
+        for sign in [a, b, d, c] {
+            assert_eq!(q.take(&seen), Some(sign.click));
+            seen.push(sign.click);
+            q.complete();
+        }
+        assert_eq!(q.take(&seen), None);
+    }
+    #[test]
+    fn notices_cannot_refund_the_channel_budget_or_cancel_the_final_visit() {
+        let mut q = Queue::default();
+        let a = house(530, 370, true);
+        let b = house(870, 370, true);
+        for _ in 0..299 {
+            q.pending.push(a);
+            assert_eq!(q.take(&[]), Some(a.click));
+            q.defer();
+        }
+        q.pending = vec![a, b];
+        assert_eq!(q.take(&[]), Some(a.click));
+        assert_eq!(q.confirm(0, Some(a)), Some(a.click));
+        assert_eq!(q.selected().unwrap(), a);
+        q.complete();
+        assert!(q.attempts[0].2);
+        assert_eq!(q.take(&[a.click]), None);
+        assert_eq!(q.selections, 300);
+    }
+    #[test]
+    fn resume_does_not_spend_new_attempts_on_previous_visits_or_empty_checks() -> Result<()> {
+        let size = (1920, 1080);
+        let mut tour = crate::channels::Tour::default();
+        let a = house(500, 400, false);
+        let b = house(880, 410, true);
+        tour.checkpoint(size, &[a.click])?;
+        let restored = tour.test_restart()?;
+        let seen = restored.visited(size);
+        let mut q = Queue::default();
+        q.resume(size, seen);
+        for _ in 0..3 {
+            q.pending = vec![a];
+            q.restore();
+            assert_eq!(q.take(seen), None);
+        }
+        assert_eq!(q.selections, 0);
+        for _ in 0..300 {
+            q.pending.push(b);
+            assert_eq!(q.take(seen), Some(b.click));
+            q.defer();
+        }
+        q.pending.push(b);
+        assert!(q.take(seen).is_none());
+        assert_eq!(restored.visited(size), [a.click]);
+        Ok(())
+    }
+    #[test]
+    fn a_completed_stall_does_not_hide_a_dense_neighbour_or_repeat_on_animation() {
+        for (size, dx, dy) in [
+            ((1920, 1080), 0, 25),
+            ((1366, 768), 30, 0),
+            ((1024, 600), 42, 0),
+        ] {
+            let a = house(500, 400, false);
+            let b = house(500 + dx, 400 + dy, false);
+            let crowded = a.matches(&b);
+            let project = |mut s: Stall| {
+                s.crowded = crowded;
+                s.coin = true;
+                s.map_to_client(size);
+                s
+            };
+            let (a, b) = (project(a), project(b));
+            assert!(a.click.0.abs_diff(b.click.0) < 25 && a.click.1.abs_diff(b.click.1) < 26);
+            assert!(!a.matches(&b));
+            let mut q = Queue {
+                pending: vec![a, b],
+                ..Default::default()
+            };
+            assert_eq!(q.take(&[]), Some(a.click));
+            assert_eq!(q.confirm(0, Some(a)), Some(a.click));
+            q.complete();
+            assert_eq!(q.take(&[a.click]), Some(b.click));
+            assert_eq!(q.confirm(1, Some(b)), Some(b.click));
+            q.complete();
+            q.pending = vec![
+                project(house(500, 405, false)),
+                project(house(500 + dx, 405 + dy, false)),
+            ];
+            assert_eq!(q.take(&[a.click, b.click]), None);
+        }
+    }
+    #[test]
+    fn old_points_bind_once_to_nearest_then_follow_stall_identity() -> Result<()> {
+        let mut tour = crate::channels::Tour::default();
+        let size = (1920, 1080);
+        let mut a = house(500, 400, false);
+        let mut b = house(500, 425, false);
+        a.crowded = true;
+        b.crowded = true;
+        let saved = (a.click.0, a.click.1 + 2);
+        tour.checkpoint(size, &[saved])?;
+        let encoded = serde_json::to_value(&tour)?;
+        assert_eq!(encoded["visits"].as_object().unwrap().len(), 3);
+        let tour = tour.test_restart()?;
+        let old = tour.visited(size);
+        let mut q = Queue::default();
+        q.resume(size, old);
+        q.pending = vec![b, a];
+        q.restore();
+        assert!(q.inherited.is_empty());
+        assert_eq!(q.take(old), Some(b.click));
+        let confirmed = q.selected.unwrap();
+        assert_eq!(q.confirm(confirmed, Some(a)), None);
+        assert_eq!(q.confirm(confirmed, Some(b)), Some(b.click));
+        q.complete();
+        q.pending = vec![a, b];
+        assert_eq!(q.take(old), None);
+        Ok(())
+    }
+    #[test]
+    fn absent_old_stall_cannot_be_consumed_by_its_completed_neighbour() {
+        let mut a = house(500, 400, false);
+        let mut b = house(500, 425, false);
+        a.crowded = true;
+        b.crowded = true;
+        let seen = [a.click, b.click];
+        let mut q = Queue::default();
+        q.resume((1920, 1080), &seen);
+        q.pending = vec![a];
+        q.restore();
+        assert_eq!(q.inherited, [b.click]);
+        assert_eq!(q.take(&seen), None);
+        // Re-reading the still visible first sign cannot take the other
+        // saved point. The missing one can reappear slightly displaced.
+        q.pending = vec![a];
+        q.restore();
+        assert_eq!(q.inherited, [b.click]);
+        let mut moved = house(500, 430, false);
+        moved.crowded = true;
+        q.pending = vec![a, moved];
+        q.restore();
+        assert!(q.inherited.is_empty());
+        assert_eq!(q.take(&seen), None);
+        assert_eq!(q.attempts.len(), 2);
+    }
+    #[test]
+    fn tied_resume_does_not_pick_a_neighbour_and_retries_on_a_fresh_frame() {
+        let a = house(500, 400, false);
+        let b = house(530, 400, false);
+        let seen = [(a.click.0 + 15, a.click.1)];
+        let mut q = Queue::default();
+        q.resume((1920, 1080), &seen);
+        q.pending = vec![a, b];
+        q.restore();
+        assert_eq!(q.take(&seen), None);
+        assert_eq!(q.inherited, seen);
+        let b = house(532, 400, false);
+        q.pending = vec![a, b];
+        q.restore();
+        assert_eq!(q.take(&seen), Some(b.click));
+        assert!(q.inherited.is_empty());
     }
     #[test]
     fn queue_does_not_charge_preparing_or_pick_ambiguous_neighbours() {

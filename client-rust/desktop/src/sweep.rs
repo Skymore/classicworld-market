@@ -504,6 +504,7 @@ enum Action {
 }
 #[derive(Default)]
 struct View {
+    queued: bool,
     stalls: Vec<Point>,
     shop: bool,
     leave: Option<Point>,
@@ -534,6 +535,22 @@ impl Plan {
             room: None,
         }
     }
+    fn closed(&mut self, p: Point) {
+        self.seen.push(p);
+        self.phase = Phase::Search;
+    }
+    fn save_visit(
+        &self,
+        queue: &mut scan_stalls::Queue,
+        tour: &mut crate::priority::Navigation,
+        size: Point,
+    ) -> Result<bool> {
+        tour.current.checkpoint(size, &self.seen)?;
+        tour.save()?;
+        queue.complete();
+        crate::desktop::room_progress((tour.current.channel, tour.current.room), self.seen.len());
+        Ok(crate::ui::scan_update_pending())
+    }
     fn decide(&mut self, v: View) -> Result<Action> {
         use Phase::*;
         match self.phase {
@@ -551,7 +568,7 @@ impl Plan {
                 if let Some(t) = v
                     .stalls
                     .into_iter()
-                    .find(|t| !self.seen.iter().any(|s| close(*s, *t)))
+                    .find(|t| v.queued || !self.seen.iter().any(|s| close(*s, *t)))
                 {
                     self.quiet = 0;
                     if self.candidate.replace(t).is_some_and(|p| close(t, p)) {
@@ -593,8 +610,7 @@ impl Plan {
                 }
             }
             Closing(p) if !v.shop && v.leave.is_none() && !v.menu && v.channel.is_none() => {
-                self.seen.push(p);
-                self.phase = Search;
+                self.closed(p);
             }
             Menu | Select | Confirm(_, _) | Changing(_) | Verify(_)
                 if v.shop
@@ -981,7 +997,6 @@ impl Window {
         vision: &Vision,
         detector: &mut scan_stalls::Detector,
         queue: &mut scan_stalls::Queue,
-        seen: &[Point],
         latest: &mut Vec<u8>,
     ) -> Result<Option<(Point, Point)>> {
         let expected = queue.selected()?;
@@ -999,9 +1014,7 @@ impl Window {
             {
                 return Ok(None);
             }
-            Ok(queue
-                .recheck(detector, &f)?
-                .filter(|&p| !seen.iter().any(|&s| close(s, p))))
+            queue.recheck(detector, &f)
         };
         let mut actual = std::thread::scope(|scope| -> Result<_> {
             let worker = scope.spawn(|| verify(latest, queue, detector));
@@ -1191,6 +1204,7 @@ fn scan(
     let mut plan = Plan::new(cycle);
     let dir = crate::sync::outbox()?;
     let mut reader = Session::default();
+    let _foreground = crate::rebuild::foreground_scan();
     let recoverable = selected.is_some() && trade.is_none() && route.is_some();
     if trade.is_some() && selected.is_none() {
         return Err("扫货需要确认唯一游戏窗口".into());
@@ -1261,6 +1275,7 @@ fn scan(
     let mut position_epoch = None;
     let mut last_shop = 0;
     let mut ticket = None;
+    let mut closed_epoch = None;
     let mut field = scan_field::Field::default();
     let mut reached = false;
     let mut portal_wait = None;
@@ -1351,6 +1366,7 @@ fn scan(
             })? || interrupted)
         {
             interrupted = false;
+            closed_epoch = None;
             motion.interrupted();
             pending_landing = None;
             if !leased {
@@ -1390,6 +1406,45 @@ fn scan(
             sleep(Duration::from_millis(200));
             continue;
         }
+        // During a regular channel change, poll the connection before paying
+        // for another frame. Never accept a change without checking the UI.
+        if let Some(feed) = route.filter(|_| recoverable) {
+            if let Some(change) = changing
+                .as_ref()
+                .filter(|c| matches!(c.phase, Phase::Changing(_)))
+            {
+                let waiting = {
+                    let state = feed.lock().unwrap();
+                    !state.fault
+                        && state.channel_epoch == change.epoch
+                        && change.at.elapsed() < Duration::from_secs(3)
+                        && state.place.is_none_or(|(_, r)| r == target)
+                };
+                if waiting {
+                    observed!(window.check());
+                    sleep(Duration::from_millis(50));
+                    continue;
+                }
+            }
+            if pending_landing.is_some() && Instant::now() < reset_until {
+                observed!(window.check());
+                sleep(
+                    reset_until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                );
+                continue;
+            }
+        }
+        // A close receipt can arrive before the field accepts another click.
+        // Wait before taking the next image, never on an already aimed target.
+        if closed_epoch.is_some() {
+            if let Some(delay) = Duration::from_millis(125).checked_sub(since.elapsed()) {
+                observed!(window.check());
+                sleep(delay.min(Duration::from_millis(25)));
+                continue;
+            }
+        }
         // Race the visitor receipt against rendering. The 300 ms interval
         // is a maximum wait for a receipt, never a minimum shop dwell.
         let ordinary_visit = match (route, ticket, plan.phase) {
@@ -1418,9 +1473,33 @@ fn scan(
                             continue;
                         }
                     }
-                    plan.phase = Phase::Closing(p);
+                    // Only an exact completed visitor transaction can skip
+                    // visual closing. Never commit a stale room or a newer visit.
+                    observed!(window.check());
+                    let same_visit = {
+                        let state = feed.lock().unwrap();
+                        !state.fault
+                            && state.listening
+                            && state.connected
+                            && !state.lost()
+                            && state.place == Some((tour.current.channel, target))
+                            && position_epoch == Some(state.epoch)
+                            && state.visitor(armed)? == Some(crate::route::Visitor::Closed)
+                    };
+                    if !same_visit {
+                        interrupted = true;
+                        continue;
+                    }
+                    closed_epoch = position_epoch;
+                    plan.closed(p);
+                    if plan.save_visit(&mut queue, &mut tour, window.size)? {
+                        return Ok("已保存扫描进度，准备更新".into());
+                    }
+                    field = scan_field::Field::default();
+                    opening_retries = 0;
                     ticket = None;
                     since = Instant::now();
+                    continue;
                 }
                 Fast::Capture => {}
             }
@@ -1532,6 +1611,20 @@ fn scan(
                 // refreshes even if another socket keeps the PID connected.
                 interrupted = true;
                 sleep(Duration::from_millis(160));
+                continue;
+            }
+            // The close receipt can beat the compositor. Wait read-only for
+            // that visitor to disappear, but never mask another map or menu.
+            if closed_epoch.take() == Some(epoch)
+                && recoverable
+                && place == Some((tour.current.channel, target))
+                && since.elapsed() < Duration::from_millis(500)
+                && (view.shop || !leave.is_empty())
+                && !view.menu
+                && view.channel.is_none()
+            {
+                closed_epoch = Some(epoch);
+                sleep(Duration::from_millis(25));
                 continue;
             }
             let previous_epoch = position_epoch.replace(epoch);
@@ -1791,7 +1884,16 @@ fn scan(
                             {
                                 queue.defer();
                             }
-                            observed!(window.menu_key(VK_ESCAPE));
+                            // Profile/notice overlays are dismissed with the
+                            // short close press, without moving the cursor.
+                            if matches!(
+                                overlay,
+                                Some(recovery::Overlay::Notice | recovery::Overlay::Profile(_))
+                            ) {
+                                observed!(window.press(&[1], 40));
+                            } else {
+                                observed!(window.menu_key(VK_ESCAPE));
+                            }
                             sleep(recovery.poll_delay());
                             continue;
                         }
@@ -1843,7 +1945,10 @@ fn scan(
                         continue;
                     }
                     ChangeStep::Key(key) => {
-                        observed!(window.selector_key(key, &mut selector_submitted))
+                        observed!(window.selector_key(key, &mut selector_submitted));
+                        if recoverable {
+                            continue;
+                        }
                     }
                     ChangeStep::Accepted => {
                         let (ch, _) = place.ok_or("未收到市场地图")?;
@@ -1907,7 +2012,10 @@ fn scan(
                         continue;
                     }
                     ChangeStep::Key(key) => {
-                        observed!(window.selector_key(key, &mut selector_submitted))
+                        observed!(window.selector_key(key, &mut selector_submitted));
+                        if recoverable {
+                            continue;
+                        }
                     }
                     ChangeStep::Wait => (),
                     result @ (ChangeStep::Accepted
@@ -2163,6 +2271,7 @@ fn scan(
                 if recoverable || trade.is_some() {
                     plan.seen
                         .extend_from_slice(tour.current.visited(window.size));
+                    queue.resume(window.size, &plan.seen);
                     crate::desktop::room_progress((ch, room), plan.seen.len());
                 }
                 reader = Session::default();
@@ -2232,13 +2341,20 @@ fn scan(
                 }
             }
         }
+        let mut use_current_frame = false;
         if let Some(ordinary) = detector.as_mut().filter(|_| plan.phase == Phase::Search) {
             if !vision.owner.locate(&f).is_empty() || !leave.is_empty() {
                 return Err("摊位窗口仍在显示，已保留进度".into());
             }
-            let (next, signs) = queue.next(ordinary, &f, &plan.seen)?;
-            // The queued selection is only a hint. A fresh capture below
-            // must identify exactly one corresponding control before input.
+            // For an existing queue the frame just captured is already the
+            // fresh pre-click check. Discovery itself still needs a second image.
+            let (next, signs) = if let Some(p) = queue.take(&plan.seen) {
+                use_current_frame = true;
+                (Some(p), true)
+            } else {
+                queue.next(ordinary, &f, &plan.seen)?
+            };
+            view.queued = true;
             plan.candidate = next;
             view.stalls = next.into_iter().collect();
             any_sign |= signs;
@@ -2284,13 +2400,9 @@ fn scan(
             }
         }
         if recoverable && matches!(phase, Phase::Closing(_)) && plan.phase == Phase::Search {
-            queue.complete();
             field = scan_field::Field::default();
             ticket = None;
-            tour.current.checkpoint(window.size, &plan.seen)?;
-            tour.save()?;
-            crate::desktop::room_progress((tour.current.channel, target), plan.seen.len());
-            if crate::ui::scan_update_pending() {
+            if plan.save_visit(&mut queue, &mut tour, window.size)? {
                 return Ok("已保存扫描进度，准备更新".into());
             }
         }
@@ -2318,13 +2430,18 @@ fn scan(
         if let Action::Open((x, y)) = a {
             // Detection and motion can span multiple rendered frames. Never
             // carry an old shop or a cropped base through a window drag.
-            let (mut latest, w, h) = observed!(window.capture());
+            let (mut latest, w, h) = if use_current_frame {
+                (data, w, h)
+            } else {
+                observed!(window.capture())
+            };
             let stable = if let Some(ordinary) = &mut detector {
-                observed!(window.aim_shop(&vision, ordinary, &mut queue, &plan.seen, &mut latest))
-                    .map(|(actual, at)| {
+                observed!(window.aim_shop(&vision, ordinary, &mut queue, &mut latest)).map(
+                    |(actual, at)| {
                         landing_point = Some(at);
                         actual
-                    })
+                    },
+                )
             } else {
                 let frame = Rgba::new(&latest, w, h)?;
                 (!menu(&frame)
@@ -2497,6 +2614,7 @@ mod tests {
                             v.stalls(&f)
                         };
                         match plan.decide(View {
+                            queued,
                             room: Some(1),
                             stalls,
                             ..View::default()
@@ -2506,7 +2624,7 @@ mod tests {
                             Action::Open((x, y)) => {
                                 if queued {
                                     if let Some(p) = queue.recheck(&mut detector, &f)? {
-                                        assert!(!plan.seen.iter().any(|&s| close(s, p)));
+                                        assert!(!plan.seen.contains(&p));
                                         plan.seen.push(p);
                                         queue.complete();
                                     }
@@ -2539,7 +2657,7 @@ mod tests {
                 let mut regions = Vec::new();
                 while let (Some(_), _) = queue.next(&mut detector, &f, &seen)? {
                     if let Some(p) = queue.recheck(&mut detector, &f)? {
-                        assert!(!seen.iter().any(|&s| close(s, p)));
+                        assert!(!seen.contains(&p));
                         let region = queue.selected()?.region;
                         assert!(
                             region[0] <= p.0
@@ -2613,6 +2731,31 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn dense_queue_retains_a_distinct_neighbour_while_unverified_points_stay_filtered() -> Result<()>
+    {
+        for queued in [true, false] {
+            let mut plan = Plan::new(false);
+            plan.seen.push((413, 248));
+            let p = (434, 248);
+            plan.candidate = Some(p);
+            let action = plan.decide(View {
+                queued,
+                room: Some(2),
+                stalls: vec![p],
+                ..View::default()
+            })?;
+            assert_eq!(
+                action,
+                if queued {
+                    Action::Open(p)
+                } else {
+                    Action::Wait
+                }
+            );
+        }
+        Ok(())
+    }
+    #[test]
     fn native_scan_geometry() -> Result<()> {
         assert!(check_size(NATIVE, false).is_ok());
         assert!(check_size(FULL, true).is_ok());
@@ -2681,6 +2824,35 @@ mod tests {
             }
         }
         assert!(v.stalls(&f.view()).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn receipt_closes_one_visit_and_queue_can_select_a_dense_neighbour() -> Result<()> {
+        let mut plan = Plan::new(false);
+        let first = (240, 200);
+        let second = (244, 201);
+        assert!(close(first, second));
+        plan.phase = Phase::Opening(first);
+        assert!(plan.seen.is_empty());
+        plan.closed(first);
+        let view = |queued| View {
+            room: Some(1),
+            stalls: vec![second],
+            queued,
+            ..Default::default()
+        };
+        assert_eq!(plan.decide(view(false))?, Action::Wait);
+        assert_eq!(plan.decide(view(true))?, Action::Wait);
+        assert_eq!(plan.decide(view(true))?, Action::Open(second));
+        assert_eq!(plan.seen, [first]);
+        plan.closed(second);
+        assert_eq!(plan.seen, [first, second]);
+        assert!(plan
+            .decide(View {
+                shop: true,
+                ..view(true)
+            })
+            .is_err());
         Ok(())
     }
     #[test]

@@ -64,9 +64,17 @@ pub struct Stats {
     pub(crate) priced_finds: BTreeMap<u32, f64>,
     #[serde(skip)]
     pub(crate) wanted_items: std::collections::BTreeSet<u32>,
-    // Totals-only consumers never render charts or individual party rates.
+    // Omit live party/market details on aggregate-only replays.
     #[serde(skip)]
     pub totals_only: bool,
+    // SQLite repair additionally needs just the anonymous transaction track.
+    #[serde(skip)]
+    pub(crate) history_charts: bool,
+    // Read-only r5 comparison. Only matched inventory receipts get counted.
+    #[serde(skip)]
+    pub(crate) unmarked_pet_request: bool,
+    #[serde(skip)]
+    pub(crate) unmarked_pet_uses: BTreeMap<usize, BTreeMap<u32, u64>>,
     // Offline A/B test only. No shipped configuration can turn off a
     // verified equipment layout or silently revert a live inventory.
     #[cfg(test)]

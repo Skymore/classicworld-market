@@ -7,14 +7,75 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     os::windows::io::AsRawSocket,
     ptr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     NetworkManagement::IpHelper::{
-        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
+        CancelMibChangeNotify2, FreeMibTable, GetUnicastIpAddressTable,
+        NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
     },
     Networking::WinSock::*,
 };
+
+// Virtual adapters often appear immediately before a proxy handshake.
+// Watch IPv4 and IPv6 address notifications without retaining a row or a
+// pointer into a movable Source. Never bind sockets on the OS callback.
+static ADDRESS_CHANGE: AtomicU64 = AtomicU64::new(0);
+unsafe extern "system" fn unicast_changed(
+    _: *const std::ffi::c_void,
+    _: *const MIB_UNICASTIPADDRESS_ROW,
+    _: MIB_NOTIFICATION_TYPE,
+) {
+    ADDRESS_CHANGE.fetch_add(1, Ordering::Relaxed);
+}
+struct AddressWatch(usize);
+impl AddressWatch {
+    fn subscribe() -> Option<Self> {
+        let mut handle = ptr::null_mut();
+        // SAFETY: no callback state or pointers to stack data are retained.
+        let status = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(unicast_changed),
+                ptr::null(),
+                0,
+                &mut handle,
+            )
+        };
+        (status == 0 && !handle.is_null()).then_some(Self(handle as usize))
+    }
+}
+impl Drop for AddressWatch {
+    fn drop(&mut self) {
+        // SAFETY: this is only our subscription, canceled outside its callback.
+        unsafe {
+            CancelMibChangeNotify2(self.0 as _);
+        }
+    }
+}
+
+struct Schedule {
+    periodic: Instant,
+    earliest: Instant,
+    revision: u64,
+}
+impl Schedule {
+    fn after_refresh(now: Instant, revision: u64) -> Self {
+        Self {
+            periodic: now + Duration::from_secs(2),
+            earliest: now + Duration::from_millis(100),
+            revision,
+        }
+    }
+    fn retry_soon(&mut self, now: Instant) {
+        // Multiple failures on the same poll must not postpone the first retry.
+        self.periodic = self.periodic.min(now + Duration::from_millis(100));
+    }
+    fn due(&self, now: Instant, revision: u64) -> bool {
+        now >= self.periodic || (now >= self.earliest && self.revision != revision)
+    }
+}
 
 type Binding = (u32, SocketAddr);
 fn addresses() -> io::Result<BTreeSet<Binding>> {
@@ -63,9 +124,12 @@ fn addresses() -> io::Result<BTreeSet<Binding>> {
 /// Check additional receive-only bindings against fixed loopback test traffic.
 /// No wildcard addresses, NIC promiscuous mode, or persistent changes.
 pub fn loopback6(indexed: bool, only_v6: bool) -> io::Result<Socket> {
+    probe_socket(true, indexed, only_v6)
+}
+pub fn probe_socket(ipv6: bool, indexed: bool, only_v6: bool) -> io::Result<Socket> {
     let (index, addr) = addresses()?
         .into_iter()
-        .find(|(_, a)| a.is_ipv6() && a.ip().is_loopback())
+        .find(|(_, a)| a.is_ipv6() == ipv6 && a.ip().is_loopback())
         .ok_or(io::ErrorKind::AddrNotAvailable)?;
     bind_socket(addr, indexed.then_some(index), only_v6)
 }
@@ -143,11 +207,13 @@ pub struct Datagram {
 
 pub struct Source {
     open: Vec<(Binding, Socket)>,
+    local_only: bool,
     fds: Vec<WSAPOLLFD>,
     discovered: BTreeSet<Binding>,
     next: usize,
     buf: Box<[MaybeUninit<u8>]>,
-    due: Instant,
+    schedule: Schedule,
+    watch: Option<AddressWatch>,
     pub failed: usize,
     pub last_error: i32,
     pub changes: u64,
@@ -155,13 +221,23 @@ pub struct Source {
 impl Source {
     pub fn new() -> io::Result<Self> {
         let mut s = Self::empty();
+        s.watch = AddressWatch::subscribe();
         s.refresh()?;
         Ok(s)
+    }
+    /// A local probe never binds a physical adapter, even when an interface
+    /// is added while a long-running diagnostic is in progress.
+    pub fn local_probe() -> io::Result<Self> {
+        let mut source = Self::empty();
+        source.local_only = true;
+        source.refresh()?;
+        Ok(source)
     }
     /// Keep retrying address enumeration when a supplementary receiver
     /// can already run, e.g. while a virtual adapter is initializing.
     pub fn recovering() -> Self {
         let mut s = Self::empty();
+        s.watch = AddressWatch::subscribe();
         if let Err(error) = s.refresh() {
             s.last_error = error.raw_os_error().unwrap_or(-1);
         }
@@ -173,11 +249,13 @@ impl Source {
     fn empty() -> Self {
         Self {
             open: vec![],
+            local_only: false,
             fds: vec![],
             discovered: BTreeSet::new(),
             next: 0,
             buf: Box::new_uninit_slice(65575),
-            due: Instant::now(),
+            schedule: Schedule::after_refresh(Instant::now(), 0),
+            watch: None,
             failed: 0,
             last_error: 0,
             changes: 0,
@@ -193,8 +271,15 @@ impl Source {
         (v4, self.open.len() - v4, local)
     }
     fn refresh(&mut self) -> io::Result<()> {
-        self.due = Instant::now() + Duration::from_secs(2);
-        self.sync(addresses()?, socket);
+        // Snapshot before enumeration. A change during enumeration will
+        // remain pending until the next poll, even in a burst of events.
+        self.schedule =
+            Schedule::after_refresh(Instant::now(), ADDRESS_CHANGE.load(Ordering::Relaxed));
+        let mut active = addresses()?;
+        if self.local_only {
+            active.retain(|(_, addr)| addr.ip().is_loopback());
+        }
+        self.sync(active, socket);
         Ok(())
     }
 
@@ -209,6 +294,7 @@ impl Source {
         self.changes += (n - self.open.len()) as u64;
         self.failed = 0;
         self.last_error = 0;
+        let mut pending = false;
         for &k in &active {
             if self.open.iter().any(|(b, _)| *b == k) {
                 continue;
@@ -221,8 +307,15 @@ impl Source {
                 Err(e) => {
                     self.failed += 1;
                     self.last_error = e.raw_os_error().unwrap_or(-1);
+                    // An adapter can be enumerated just before its IP becomes
+                    // bindable. Retry once promptly, then back off normally.
+                    pending |= !self.discovered.contains(&k)
+                        && matches!(self.last_error, WSAEADDRNOTAVAIL | WSAENETDOWN);
                 }
             }
+        }
+        if pending {
+            self.schedule.retry_soon(Instant::now());
         }
         if self.changes != previous {
             self.fds.clear();
@@ -241,7 +334,12 @@ impl Source {
         self.poll_for(0)
     }
     fn poll_for(&mut self, timeout: i32) -> io::Result<Option<Datagram>> {
-        if Instant::now() >= self.due {
+        let revision = if self.watch.is_some() {
+            ADDRESS_CHANGE.load(Ordering::Relaxed)
+        } else {
+            self.schedule.revision
+        };
+        if self.schedule.due(Instant::now(), revision) {
             if let Err(e) = self.refresh() {
                 self.last_error = e.raw_os_error().unwrap_or(-1);
             }
@@ -267,6 +365,8 @@ impl Source {
                 self.changes += self.open.len() as u64;
                 self.open.clear();
                 self.fds.clear();
+                self.last_error = WSAENOTSOCK;
+                self.schedule.retry_soon(Instant::now());
                 return Ok(None);
             }
             return Err(e);
@@ -299,7 +399,8 @@ impl Source {
                 }
             }
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock && self.fds[i].revents & POLLIN != 0 =>
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && self.fds[i].revents & (POLLHUP | POLLNVAL | POLLERR) == 0 =>
             {
                 None
             }
@@ -308,6 +409,7 @@ impl Source {
                 self.fds.clear();
                 self.changes += 1;
                 self.last_error = e.raw_os_error().unwrap_or(-1);
+                self.schedule.retry_soon(Instant::now());
                 return Ok(None);
             }
         };
@@ -429,6 +531,47 @@ mod tests {
         assert_eq!(src.changes, 2);
         src.sync([].into(), refused);
         assert_eq!((src.changes, src.failed), (3, 0));
+    }
+    #[test]
+    fn virtual_adapter_changes_expedite_refresh_without_spinning() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let first = Schedule::after_refresh(t, 17);
+        assert!(!first.due(t + ms(99), 19));
+        assert!(first.due(t + ms(100), 19));
+        assert!(!first.due(t + ms(1999), 17));
+        assert!(first.due(t + ms(2000), 17));
+        let next = Schedule::after_refresh(t + ms(100), 19);
+        assert!(!next.due(t + ms(199), 20));
+        assert!(next.due(t + ms(200), 20));
+        assert!(!next.due(t + ms(200), 19));
+    }
+    #[test]
+    fn new_virtual_binding_gets_one_fast_retry_not_a_busy_loop() {
+        let mut s = Source::empty();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let addr = (17, "[::1]:0".parse().unwrap());
+        let pending = |_| Err(io::Error::from_raw_os_error(WSAEADDRNOTAVAIL));
+        s.sync([addr].into(), pending);
+        assert!(s.schedule.due(Instant::now() + ms(100), 0));
+        let first = s.schedule.periodic;
+        s.schedule.retry_soon(first - ms(30));
+        assert_eq!(s.schedule.periodic, first);
+        s.schedule = Schedule::after_refresh(first, 0);
+        s.sync([addr].into(), pending);
+        assert!(!s.schedule.due(first + ms(1999), 0));
+        assert!(s.schedule.due(first + ms(2000), 0));
+        s.schedule = Schedule::after_refresh(t, 0);
+        s.sync([(18, addr.1)].into(), |_| {
+            Err(io::Error::from_raw_os_error(WSAEACCES))
+        });
+        assert!(!s.schedule.due(t + ms(1999), 0));
+    }
+    #[test]
+    fn native_change_subscription_can_be_released_without_an_interface_change() {
+        let watch = AddressWatch::subscribe().expect("Windows interface notification registration");
+        drop(watch);
     }
     #[test]
     fn fair_poll_wraps_when_bindings_disappear() {

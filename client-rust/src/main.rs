@@ -25,6 +25,32 @@ mod probe {
         }
         Ok((a, b))
     }
+    // A dual-stack accelerator can expose an IPv6 Winsock handle to the
+    // client even when its actual loopback peer is IPv4. Bind only 127.0.0.1.
+    fn mapped_link() -> io::Result<(TcpStream, TcpStream)> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let host = std::net::Ipv4Addr::LOCALHOST;
+        let listener = TcpListener::bind((host, 0))?;
+        let target = SocketAddr::from((host.to_ipv6_mapped(), listener.local_addr()?.port()));
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_only_v6(false)?;
+        socket.connect_timeout(&target.into(), Duration::from_secs(1))?;
+        let client: TcpStream = socket.into();
+        let (server, peer) = listener.accept()?;
+        if peer != canonical(client.local_addr()?)
+            || canonical(client.peer_addr()?) != server.local_addr()?
+        {
+            return Err(io::Error::other("unexpected mapped peer"));
+        }
+        for s in [&client, &server] {
+            s.set_read_timeout(Some(Duration::from_secs(1)))?;
+            s.set_write_timeout(Some(Duration::from_secs(1)))?;
+        }
+        Ok((client, server))
+    }
+    fn canonical(a: SocketAddr) -> SocketAddr {
+        SocketAddr::new(a.ip().to_canonical(), a.port())
+    }
     const UP: &[u8; 20] = b"cw-local-client-test";
     const DOWN: &[u8; 20] = b"cw-local-server-test";
 
@@ -106,12 +132,13 @@ mod probe {
         src: &mut Source,
         host: IpAddr,
         relay: Option<IpAddr>,
+        mapped: bool,
         detail: &mut serde_json::Value,
     ) -> io::Result<[bool; 2]> {
         let tcp6 = host.is_ipv6().then(tcp6_test_socket);
-        let (mut client, mut server) = link(host)?;
-        let a = client.local_addr()?;
-        let b = server.local_addr()?;
+        let (mut client, mut server) = if mapped { mapped_link()? } else { link(host)? };
+        let a = canonical(client.local_addr()?);
+        let b = canonical(server.local_addr()?);
         if let Some(m) = mon {
             m.probe_local(&client, &server)?;
         }
@@ -199,7 +226,7 @@ mod probe {
                 }
             }
         }
-        *detail = json!({"winsock":seen,"pktmon":other,"pktmon_before_parse":mon.and_then(Monitor::probe_seen),"marker_delivered":markers});
+        *detail = json!({"winsock":seen,"pktmon":other,"pktmon_before_parse":mon.and_then(Monitor::probe_seen),"pktmon_marker_types":mon.and_then(Monitor::probe_types),"marker_delivered":markers});
         if let Some(test) = tcp6 {
             match test {
                 Ok(socket) => {
@@ -318,42 +345,99 @@ mod probe {
         }
         Ok(json!({"connected":true,"winsock":seen,"pktmon":packets}))
     }
-    fn local_binding(indexed: bool, v6_only: bool) -> io::Result<serde_json::Value> {
-        let s = super::native::loopback6(indexed, v6_only)?;
-        let host = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+    // A raw receive may supply no usable sockaddr. Check only fixed local
+    // test strings *before* interpreting any addresses, so diagnosis can
+    // separate failure to deliver from failure to parse.
+    fn local_binding(
+        ipv6: bool,
+        indexed: bool,
+        v6_only: bool,
+        with_peer: bool,
+    ) -> io::Result<serde_json::Value> {
+        let s = super::native::probe_socket(ipv6, indexed, v6_only)?;
+        let host = if ipv6 {
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::from([127, 0, 0, 1])
+        };
         let (mut c, mut p) = link(host)?;
         let (a, b) = (c.local_addr()?, p.local_addr()?);
         let mut exact = [false; 2];
         let mut delivered = [false; 2];
+        let mut large = [false; 2];
+        let mut udp = false;
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 65535];
         let mut data = [0; 20];
+        c.set_nodelay(true)?;
+        p.set_nodelay(true)?;
         c.write_all(UP)?;
         p.read_exact(&mut data)?;
         check(&data, UP)?;
         p.write_all(DOWN)?;
         c.read_exact(&mut data)?;
         check(&data, DOWN)?;
+        const OUT: &[u8] = b"cw-large-client-test";
+        const BACK: &[u8] = b"cw-large-server-test";
+        let mut block = [0; 1024];
+        block[..OUT.len()].copy_from_slice(OUT);
+        c.write_all(&block)?;
+        block.fill(0);
+        p.read_exact(&mut block)?;
+        check(&block[..OUT.len()], OUT)?;
+        block[..BACK.len()].copy_from_slice(BACK);
+        p.write_all(&block)?;
+        block.fill(0);
+        c.read_exact(&mut block)?;
+        check(&block[..BACK.len()], BACK)?;
+        // Protocol control: a datagram between two sockets we just bound,
+        // never an existing application, local proxy or remote endpoint.
+        let u = std::net::UdpSocket::bind((host, 0))?;
+        let v = std::net::UdpSocket::bind((host, 0))?;
+        v.connect(u.local_addr()?)?;
+        u.connect(v.local_addr()?)?;
+        v.set_read_timeout(Some(Duration::from_secs(1)))?;
+        const UDP: &[u8] = b"cw-datagram-control";
+        u.send(UDP)?;
+        let n = v.recv(&mut block)?;
+        check(&block[..n], UDP)?;
         let until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < until && exact != [true, true] {
-            match s.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    let Some(peer) = from.as_socket().filter(|v| v.ip() == host) else {
-                        continue;
-                    };
-                    // SAFETY: the first n bytes are initialized by recv_from.
+        while Instant::now() < until {
+            if large == [true, true]
+                && udp
+                && (if with_peer { exact } else { delivered }) == [true, true]
+            {
+                break;
+            }
+            let received = if with_peer {
+                s.recv_from(&mut buf)
+                    .map(|(n, peer)| (n, peer.as_socket().map(|s| s.ip())))
+            } else {
+                s.recv(&mut buf).map(|n| (n, None))
+            };
+            match received {
+                Ok((n, peer)) => {
+                    // SAFETY: recv and recv_from initialized exactly n bytes.
                     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                    let has = |pattern: &[u8]| {
+                        bytes.windows(pattern.len()).take(128).any(|w| w == pattern)
+                    };
+                    udp |= has(UDP);
                     for (i, pattern) in [UP, DOWN].iter().enumerate() {
-                        if bytes.windows(20).any(|w| w == *pattern) {
+                        large[i] |= has([OUT, BACK][i]);
+                        if has(*pattern) {
                             delivered[i] = true;
-                            if identify(
-                                Datagram {
-                                    local: host,
-                                    sender: peer.ip(),
-                                    data: bytes.to_vec(),
-                                },
-                                a,
-                                b,
-                            ) == Some(i)
+                            // A sender-less diagnostic can establish delivery
+                            // of a fixed marker only. Never infer a live owner.
+                            if peer == Some(host)
+                                && identify(
+                                    Datagram {
+                                        local: host,
+                                        sender: host,
+                                        data: bytes.to_vec(),
+                                    },
+                                    a,
+                                    b,
+                                ) == Some(i)
                             {
                                 exact[i] = true;
                             }
@@ -366,8 +450,46 @@ mod probe {
                 Err(e) => return Err(e),
             }
         }
-        Ok(json!({"markers":delivered,"tcp":exact}))
+        Ok(
+            json!({"markers":delivered,"tcp":with_peer.then_some(exact),"large":large,"udp_control":udp}),
+        )
     }
+    #[test]
+    fn synthetic_only_loopback_and_dual_stack_exchanges_do_not_imply_capture() -> io::Result<()> {
+        let v4 = IpAddr::from([127, 0, 0, 1]);
+        let v6 = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+        for (host, relay, mapped) in [
+            (v4, None, false),
+            (v4, Some(v6), true),
+            (v6, Some(v4), false),
+            (v6, Some(v6), false),
+        ] {
+            let (mut client, mut server) = if mapped { mapped_link()? } else { link(host)? };
+            assert_eq!(
+                canonical(client.peer_addr()?),
+                canonical(server.local_addr()?)
+            );
+            let mut buf = [0u8; 20];
+            client.write_all(UP)?;
+            server.read_exact(&mut buf)?;
+            check(&buf, UP)?;
+            if let Some(r) = relay {
+                let (mut second, mut endpoint) = link(r)?;
+                second.write_all(&buf)?;
+                endpoint.read_exact(&mut buf)?;
+                check(&buf, UP)?;
+                endpoint.write_all(DOWN)?;
+                second.read_exact(&mut buf)?;
+            } else {
+                buf = *DOWN;
+            }
+            server.write_all(&buf)?;
+            client.read_exact(&mut buf)?;
+            check(&buf, DOWN)?;
+        }
+        Ok(())
+    }
+
     pub fn run() -> io::Result<bool> {
         let mut alternatives = json!({});
         for (name, indexed, v6_only) in [
@@ -376,12 +498,43 @@ mod probe {
             ("interface", true, false),
             ("interface_ipv6_only", true, true),
         ] {
-            alternatives[name] = local_binding(indexed, v6_only)
+            alternatives[name] = local_binding(true, indexed, v6_only, true)
                 .unwrap_or_else(|e| json!({"error":e.raw_os_error()}));
         }
-        let monitor = Monitor::open();
+        let mode = std::env::args().nth(1);
+        if mode.as_deref() == Some("--check-stack-local") {
+            for (name, ipv6, indexed, peer) in [
+                ("ipv4_recv", false, false, false),
+                ("ipv4_recvfrom", false, false, true),
+                ("ipv6_recv", true, false, false),
+                ("ipv6_indexed_recv", true, true, false),
+            ] {
+                alternatives[name] = local_binding(ipv6, indexed, false, peer)
+                    .unwrap_or_else(|e| json!({"error":e.raw_os_error()}));
+            }
+            let report = json!({"loopback_stack":alternatives});
+            let path = std::env::current_exe()?.with_extension("result.json");
+            std::fs::File::create_new(path)?.write_all(report.to_string().as_bytes())?;
+            println!("{report}");
+            return Ok(alternatives["address"]["tcp"] == json!([true, true]));
+        }
+        let mut counts = None;
+        let monitor = match mode.as_deref() {
+            Some("--check-native-local") => Err("not requested".to_owned()),
+            Some("--check-sources-local") => {
+                Monitor::probe_sources().map(|(monitor, total, attached)| {
+                    counts = Some(json!({"enumerated":total, "attached":attached}));
+                    monitor
+                })
+            }
+            _ => Monitor::open(),
+        };
         let mon = monitor.as_ref().ok();
-        let mut src = Source::new()?;
+        let mut src = if mode.as_deref() == Some("--check-site") {
+            Source::new()?
+        } else {
+            Source::local_probe()?
+        };
         let (v4, v6, loopback) = src.counts();
         let mut ok = true;
         let mut rows = vec![];
@@ -392,9 +545,19 @@ mod probe {
             ("v6", ip6, None),
             ("proxy4to6", ip4, Some(ip6)),
             ("proxy6to4", ip6, Some(ip4)),
+            ("proxy6to6", ip6, Some(ip6)),
+            ("mapped4", ip4, None),
+            ("mapped4to6", ip4, Some(ip6)),
         ] {
             let mut detail = json!(null);
-            match exercise(mon, &mut src, host, relay, &mut detail) {
+            match exercise(
+                mon,
+                &mut src,
+                host,
+                relay,
+                label.starts_with("mapped"),
+                &mut detail,
+            ) {
                 Ok(seen) => {
                     ok &= seen == [true, true];
                     rows.push(json!({"test":label,"details":detail,"socket_exchange":true,"captured_client":seen[0],"captured_server":seen[1]}));
@@ -410,7 +573,9 @@ mod probe {
         let mut report = json!({"ipv4":v4,"ipv6":v6,"loopback":loopback,"failed_binds":src.failed,"last_error":src.last_error,"cases":rows,"capture_pass":ok});
         report["loopback6_bindings"] = alternatives;
         report["monitor_error"] = json!(monitor.as_ref().err());
-        let mode = std::env::args().nth(1);
+        if let Some(counts) = counts {
+            report["monitor_sources"] = counts;
+        }
         if mode.as_deref() == Some("--check-site") {
             for (key, v6) in [("site_tcp", false), ("site_tcp6", true)] {
                 report[key] = match official(&mut src, mon, v6) {
@@ -421,7 +586,12 @@ mod probe {
         }
         // Elevated loopback-only checks can return aggregate results to the
         // unelevated launcher without connecting to the public website.
-        if matches!(mode.as_deref(), Some("--check-site" | "--check-local")) {
+        if matches!(
+            mode.as_deref(),
+            Some(
+                "--check-site" | "--check-local" | "--check-native-local" | "--check-sources-local"
+            )
+        ) {
             let path = std::env::current_exe()?.with_extension("result.json");
             std::fs::File::create_new(path)?.write_all(report.to_string().as_bytes())?;
         }
