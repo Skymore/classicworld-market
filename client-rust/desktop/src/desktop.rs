@@ -350,6 +350,27 @@ pub fn begin(id: usize) {
         }
     })
 }
+pub fn dismiss_notice(text: &str) {
+    SHELL.with_borrow_mut(|s| s.events.retain(|e| e["text"] != text));
+}
+
+#[test]
+fn reconnect_clears_only_the_temporary_capture_notice() {
+    let saved = SHELL.take();
+    let temporary = "采集未连接，正在重试";
+    notice("已记录 1 家");
+    notice(temporary);
+    notice("等待游戏窗口停稳");
+    dismiss_notice(temporary);
+    dismiss_notice(temporary);
+    SHELL.with_borrow(|s| {
+        assert_eq!(s.events.len(), 2);
+        assert_eq!(s.events[0]["text"], "等待游戏窗口停稳");
+        assert_eq!(s.events[1]["text"], "已记录 1 家");
+    });
+    SHELL.set(saved);
+}
+
 pub fn notice(text: &str) {
     if text.is_empty() || matches!(text, "已结束" | "运行中" | "正在读取…") {
         return;

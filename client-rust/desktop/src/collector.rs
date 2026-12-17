@@ -157,7 +157,7 @@ impl Worker {
 struct Desktop {
     worker: Option<Worker>,
     retry: Option<Instant>,
-    warned: bool,
+    warning: Option<&'static str>,
     was_ready: bool,
     last_status: Option<Instant>,
 }
@@ -189,7 +189,11 @@ pub fn route(pid: u32) -> Option<Arc<Feed>> {
     })
 }
 pub fn stop(updating: bool) {
-    let worker = CAPTURE.take().worker;
+    let desktop = CAPTURE.take();
+    if let Some(message) = desktop.warning {
+        crate::desktop::dismiss_notice(message);
+    }
+    let worker = desktop.worker;
     if let Some(w) = worker {
         w.feeds.handoff.store(updating, Ordering::Release);
         w.finish();
@@ -219,12 +223,15 @@ pub fn tick() -> bool {
         }
         let ready = c.worker.as_ref().is_some_and(Worker::active);
         if ready {
-            c.warned = false;
-        } else if !c.warned && (c.worker.is_none() || c.was_ready) {
+            if let Some(message) = c.warning.take() {
+                crate::desktop::dismiss_notice(message);
+            }
+        } else if c.warning.is_none() && (c.worker.is_none() || c.was_ready) {
             // SAFETY: query the token only. Never elevate or change policy.
             let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 };
-            crate::desktop::notice(offline_message(admin));
-            c.warned = true;
+            let message = offline_message(admin);
+            crate::desktop::notice(message);
+            c.warning = Some(message);
         }
         changed |= ready != c.was_ready;
         c.was_ready = ready;
