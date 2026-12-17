@@ -27,8 +27,12 @@ pub(crate) fn assignment(path: &str, token: Option<&str>, body: Option<Value>) -
     assert_eq!(b["session_id"], "local");
     match path {
         CLAIM => drive(|d| {
-            assert_eq!(b["resume_room"], d.room);
-            assert_eq!(b["resume_round"], "27");
+            if d.from_entrance && d.claims == 0 {
+                assert!(b.get("resume_room").is_none() && b.get("resume_round").is_none());
+            } else {
+                assert_eq!(b["resume_room"], d.room);
+                assert_eq!(b["resume_round"], "27");
+            }
             d.claims += 1;
             Ok(
                 json!({"assignment":{"room":d.room,"round_id":"27","lease_id":"local","ttl_seconds":30}}),
@@ -50,7 +54,7 @@ enum Scene {
     Field,
     Menu,
     Grid,
-    Picked,
+    Picked(u8),
     Shop,
 }
 struct Driver {
@@ -61,6 +65,7 @@ struct Driver {
     field: Vec<u8>,
     menu: Vec<u8>,
     selector: Vec<u8>,
+    from_entrance: bool,
     channel: u8,
     room: u8,
     claims: usize,
@@ -77,27 +82,68 @@ struct Driver {
     key: Option<u16>,
     keys: Vec<u16>,
 }
+// Exercise the real movement decoder, including the discontinuity at
+// the local portal. Only the mock game supplies these positions.
+fn position(t: &mut crate::route::Track, start: (i16, i16), end: (i16, i16)) {
+    let mut d = [0; 57];
+    d[24] = 1;
+    d[35] = 1;
+    d[47] = 17;
+    for (p, n) in [(16, start.0), (18, start.1), (27, end.0), (29, end.1)] {
+        d[p..p + 2].copy_from_slice(&n.to_le_bytes());
+    }
+    t.position("37", &d);
+    assert_eq!(t.pos.unwrap().0, (i32::from(end.0), i32::from(end.1)));
+    assert!(t.grounded);
+}
 impl Driver {
+    fn goal(&self) -> u8 {
+        if self.from_entrance {
+            1
+        } else {
+            38
+        }
+    }
+    fn key_up(&mut self, scan: u16) {
+        assert_eq!(self.key.take(), Some(scan));
+        if !self.from_entrance || self.scene != Scene::Field || !matches!(scan, 72 | 75 | 77) {
+            return;
+        }
+        let mut t = self.feed.lock().unwrap();
+        assert_eq!(t.place, Some((37, 0)));
+        match (t.pos.unwrap().0, scan) {
+            ((524, 4), 75) => position(&mut t, (524, 4), (411, 4)),
+            ((411, 4), 72) => position(&mut t, (416, -236), (416, -236)),
+            ((416, -236), 77) => position(&mut t, (416, -236), (822, -236)),
+            ((822, -236), 72) => t.enter("37", Some((37, 80002009)), false),
+            other => panic!("unexpected entrance step {other:?}"),
+        }
+    }
     fn frame(&self) -> Result<Vec<u8>> {
         match self.scene {
             Scene::Field | Scene::Shop => Ok(self.field.clone()),
             Scene::Menu => Ok(self.menu.clone()),
             Scene::Grid if self.channel == 36 => Ok(self.selector.clone()),
-            Scene::Grid | Scene::Picked => {
-                // The private sample is CH36, uncropped. Model just the
-                // button state changes produced by the Right/Return pair.
+            Scene::Grid | Scene::Picked(_) => {
+                // Keep the uncropped CH36 screenshot. Change only button
+                // colours so the real recognizer has to read each new focus.
                 let mut data = self.selector.clone();
-                let picked = self.scene == Scene::Picked;
-                for ch in 36..=38 {
-                    let rgb = if ch == self.channel + u8::from(picked) {
+                let selected = if let Scene::Picked(ch) = self.scene {
+                    ch
+                } else {
+                    self.channel
+                };
+                for ch in 1..=40 {
+                    let rgb = if ch == selected {
                         [32, 138, 225]
                     } else if ch == self.channel {
                         [78; 3]
                     } else {
                         [174; 3]
                     };
-                    let left = 616 + 70 * usize::from(ch - 36);
-                    for y in 432..451 {
+                    let left = 406 + 70 * usize::from((ch - 1) % 8);
+                    let top = 344 + 22 * usize::from((ch - 1) / 8);
+                    for y in top..top + 19 {
                         for x in left..left + 66 {
                             let i = 4 * (y * 1366 + x);
                             data[i..i + 3].copy_from_slice(&rgb);
@@ -113,19 +159,28 @@ impl Driver {
         self.keys.push(scan);
         self.scene = match (&self.scene, scan) {
             (Scene::Field, 1) => Scene::Menu,
+            (Scene::Field, 72 | 75 | 77) if self.from_entrance => Scene::Field,
             (Scene::Menu, 28) => Scene::Grid,
-            (Scene::Grid, 77) => Scene::Picked,
-            (Scene::Picked, 1) if self.interrupted => Scene::Field,
-            (Scene::Picked, 28) => {
-                self.channel += 1;
-                assert!(self.channel <= 38);
+            (Scene::Grid, 77) => Scene::Picked(self.channel + 1),
+            (Scene::Grid, 75) => Scene::Picked(self.channel - 1),
+            (Scene::Picked(n), 75) if *n > 1 => Scene::Picked(n - 1),
+            (Scene::Picked(_), 1) if self.interrupted => Scene::Field,
+            (Scene::Picked(n), 28) => {
+                assert_eq!(*n, if self.channel == 36 { 37 } else { self.goal() });
+                self.channel = *n;
                 let mut t = self.feed.lock().unwrap();
-                if self.channel == 38 {
+                if self.channel == self.goal() {
                     // A second interruption after key-down: the old
                     // connection ends before the key has been released.
                     t.invalidate("37");
                     t.connected = false;
                     self.reconnect_at = Some(Instant::now());
+                } else if self.from_entrance {
+                    assert_eq!(self.room, 9);
+                    t.enter("37", Some((37, 80002000)), true);
+                    t.keys.server(&[0xf5, 5, 1, 1, 1, 1, 0]);
+                    t.keys.edit(&[0, 0, 3, 1]);
+                    position(&mut t, (524, 4), (524, 4));
                 } else {
                     t.enter(
                         &self.channel.to_string(),
@@ -147,7 +202,7 @@ impl Driver {
     }
     fn click(&mut self) {
         assert!(self.moved && self.moving == 0 && self.hidden_at.is_none());
-        assert_eq!(self.channel, 38);
+        assert_eq!(self.channel, self.goal());
         assert_eq!(self.scene, Scene::Field);
         self.clicks.push((self.cursor.0 - 220, self.cursor.1 - 120));
         if self.clicks.len() == 2 {
@@ -182,7 +237,11 @@ pub(super) unsafe fn GetForegroundWindow() -> HWND {
         {
             let mut track = d.feed.lock().unwrap();
             track.connected = true;
-            track.enter("38", Some((38, 80002000 + u32::from(d.room))), true);
+            track.enter(
+                &d.channel.to_string(),
+                Some((d.channel, 80002000 + u32::from(d.room))),
+                true,
+            );
             d.reconnect_at = None;
         }
         if let Some(at) = d.hidden_at {
@@ -219,7 +278,7 @@ pub(super) unsafe fn SetCursorPos(x: i32, y: i32) -> i32 {
         // Start a drag exactly between the first cursor placement and
         // the input adapter's final recheck. That click must be abandoned.
         if !d.moved {
-            assert_eq!(d.channel, 38);
+            assert_eq!(d.channel, d.goal());
             assert_eq!(d.scene, Scene::Field);
             unsafe {
                 assert_eq!(IsWindowVisible(d.hwnd), 0);
@@ -250,7 +309,7 @@ pub(super) unsafe fn SendInput(n: u32, input: &INPUT, _: i32) -> u32 {
             if k.dwFlags & KEYEVENTF_KEYUP == 0 {
                 d.key_down(k.wScan);
             } else {
-                assert_eq!(d.key.take(), Some(k.wScan));
+                d.key_up(k.wScan);
             }
         }
         INPUT_MOUSE => match unsafe { input.Anonymous.mi.dwFlags } {
@@ -269,7 +328,18 @@ pub(super) fn pixels(hwnd: HWND) -> Result<(Vec<u8>, usize, usize)> {
         if d.read_attempts <= 2 {
             return Err(std::io::Error::other("temporary screen read failure").into());
         }
-        Ok((d.frame()?, 1366, 768))
+        let mut data = d.frame()?;
+        // The menu fixture came from room 17. Keep a last view of that
+        // room until the portal, then use room 9's minimap consistently
+        // across the field and both menus.
+        let in_lobby = d.from_entrance && d.feed.lock().unwrap().place.is_none_or(|(_, r)| r == 0);
+        let minimap = if in_lobby { &d.selector } else { &d.field };
+        for y in 0..260 {
+            let start = 4 * y * 1366;
+            let area = start..start + 4 * 370;
+            data[area.clone()].copy_from_slice(&minimap[area]);
+        }
+        Ok((data, 1366, 768))
     })
 }
 
@@ -288,6 +358,16 @@ impl Drop for Scope {
 #[test]
 #[ignore = "requires private local field.png, menu0.rgba and menu1.rgba fixtures"]
 fn tour_claim_connect_switch_drag_resume_and_close() -> Result<()> {
+    run_tour(false)
+}
+
+#[test]
+#[ignore = "requires private local room 9 and channel selector fixtures"]
+fn tour_from_entrance_through_local_portal_to_first_shop() -> Result<()> {
+    run_tour(true)
+}
+
+fn run_tour(from_entrance: bool) -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("ONEBANANA_SCAN_FIXTURE").ok_or("missing private fixture")?);
     let (field, w, h) = crate::scanner::decode_png(&root.join("field.png"))?;
@@ -336,6 +416,7 @@ fn tour_claim_connect_switch_drag_resume_and_close() -> Result<()> {
         field,
         menu: fs::read(root.join("menu0.rgba"))?,
         selector: fs::read(root.join("menu1.rgba"))?,
+        from_entrance,
         channel: 36,
         room,
         claims: 0,
@@ -353,19 +434,20 @@ fn tour_claim_connect_switch_drag_resume_and_close() -> Result<()> {
         keys: Vec::new(),
     }));
     assert!(active());
-    let mut saved = Tour::default();
-    saved.room = room;
-    saved.channel = 38;
-    saved.round_id = Some("27".into());
-    saved.save()?;
+    if !from_entrance {
+        let mut saved = Tour::default();
+        saved.room = room;
+        saved.channel = 38;
+        saved.round_id = Some("27".into());
+        saved.save()?;
+    }
     let mut status = Vec::new();
     let start = Instant::now();
     let result = tour(
         |s| {
-            // The foreground check for Return must abort the first
-            // selection, clear the stale dialog, and re-read it.
+            // Interrupt a selection, clear the stale dialog, and re-read it.
             drive(|d| {
-                if !d.interrupted && d.channel == 37 && d.scene == Scene::Picked {
+                if !d.interrupted && d.channel == 37 && matches!(d.scene, Scene::Picked(_)) {
                     d.interrupt_before_return = true;
                 }
             });
@@ -373,8 +455,10 @@ fn tour_claim_connect_switch_drag_resume_and_close() -> Result<()> {
                 eprintln!("{s}");
                 status.push(s);
             }
-            start.elapsed() < Duration::from_secs(45)
-                && Tour::load().unwrap().unwrap().visited(NATIVE).is_empty()
+            start.elapsed() < Duration::from_secs(90)
+                && Tour::load()
+                    .unwrap()
+                    .is_none_or(|t| t.visited(NATIVE).is_empty())
         },
         None,
         Some(target),
@@ -389,7 +473,17 @@ fn tour_claim_connect_switch_drag_resume_and_close() -> Result<()> {
     assert_eq!(progress.visited(NATIVE).len(), 1);
     drive(|d| {
         assert_eq!((d.claims, d.releases), (2, 2));
-        assert_eq!(d.keys, [1, 28, 77, 28, 1, 28, 77, 1, 1, 28, 77, 28, 1]);
+        let mut expected = vec![1, 28, 77, 28];
+        if from_entrance {
+            expected.extend([75, 72, 77, 72]); // walk, go upstairs, walk, enter room 9
+            expected.extend([1, 28, 75, 1, 1, 28]);
+            expected.extend([75; 36]); // CH37 to CH1 crosses four row boundaries.
+            expected.extend([28, 1]);
+        } else {
+            expected.extend([1, 28, 77, 1, 1, 28, 77, 28, 1]);
+        }
+        assert_eq!(progress.channel, d.goal());
+        assert_eq!(d.keys, expected);
         assert!(d.read_attempts > 2);
         assert!(d.key.is_none());
         assert_eq!(d.clicks, [progress.visited(NATIVE)[0]; 2]);

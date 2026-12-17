@@ -1341,6 +1341,14 @@ fn scan(
                 last_pulse = None;
                 portal_wait = None;
                 portal_retries = 0;
+                if recoverable && previous_epoch.is_some() && !reached && changing.is_none() {
+                    // The visual reader retains a confirmed minimap across
+                    // frames. A portal can replace the map before the first
+                    // channel selection, while this frame still belongs to
+                    // the old room. Reacquire both images on the next tick.
+                    reader = Session::default();
+                    continue;
+                }
                 if recoverable
                     && previous_epoch.is_some()
                     && reached
@@ -2389,6 +2397,9 @@ fn channel_requires_highlight_and_new_epoch() {
         }
     }
     v.channel = None;
+    v.room = Some(17);
+    assert!(c.step(&v, Some((3, 7)), 7, 2, None).is_err());
+    v.room = Some(7);
     assert!(matches!(
         c.step(&v, Some((3, 7)), 7, 1, None).unwrap(),
         ChangeStep::Wait
