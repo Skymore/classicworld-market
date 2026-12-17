@@ -390,6 +390,34 @@ pub fn counters() -> Value {
     let v = live.as_deref().unwrap_or(&Value::Null);
     json!({"shops":v["shops"].as_u64(),"items":v["items"].as_u64(),"frames":v["frames"].as_u64()})
 }
+// Manual browsing needs a fresh greeting supplied by the player.
+// The ordinary scanner can obtain one itself, before it needs a map.
+fn capture_label(
+    status: &'static str,
+    manual: bool,
+    scanning: bool,
+    has_window: bool,
+) -> &'static str {
+    match status {
+        "handshake" if !manual && scanning => "connecting",
+        "handshake" if !manual && has_window => "window_found",
+        "handshake" if !manual => "waiting",
+        other => other,
+    }
+}
+#[test]
+fn fresh_greeting_is_an_automatic_scan_step() {
+    assert_eq!(
+        capture_label("handshake", false, false, true),
+        "window_found"
+    );
+    assert_eq!(capture_label("handshake", false, true, true), "connecting");
+    assert_eq!(capture_label("handshake", false, false, false), "waiting");
+    assert_eq!(capture_label("handshake", true, false, true), "handshake");
+    for status in ["no_inbound", "offline", "capturing", "connected", "no_game"] {
+        assert_eq!(capture_label(status, false, true, true), status);
+    }
+}
 fn state(h: HWND) -> Value {
     let cfg = settings::current();
     let running = ui::job();
@@ -430,7 +458,7 @@ fn state(h: HWND) -> Value {
             "run_shops":c.shops,
             "run_items":c.items,
             "run_started_at":s.started,
-            "capture":crate::collector::status().unwrap_or_else(||if connected{"capturing"}else if !recording && !web::testing() {"offline"}else if s.windows.is_empty(){"no_game"}else if recording{"waiting"}else{"window_found"}),
+            "capture":crate::collector::status().map(|health|capture_label(health,s.manual,scan,!s.windows.is_empty())).unwrap_or_else(||if connected{"capturing"}else if !recording && !web::testing() {"offline"}else if s.windows.is_empty(){"no_game"}else if recording{"waiting"}else{"window_found"}),
             "scan_status":s.scan_status,
             "upload":if running==Some(5)||crate::sync::sending(){"uploading"}else{"ready"},
             "updates":updates,"update_version":version,"can_stop":matches!(running,Some(1|3|18)),

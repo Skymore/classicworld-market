@@ -120,8 +120,6 @@ impl Worker {
                         |text| {
                             let msg = if text.contains("本机录像已停止") {
                                 Some("本机录像已停止，请检查磁盘空间")
-                            } else if text.contains("尚未解出游戏握手") {
-                                Some("等待游戏连接，请在采集开启后重新连接游戏")
                             } else {
                                 None
                             };
