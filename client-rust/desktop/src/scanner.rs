@@ -183,7 +183,7 @@ pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
         }
         ReleaseDC(h, dc);
         if !ok || GetForegroundWindow() != h {
-            return Err("无法读取前台游戏画面".into());
+            return Err(io::Error::other("无法读取前台游戏画面").into());
         }
         for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -193,7 +193,7 @@ pub fn pixels(h: HWND) -> Result<(Vec<u8>, usize, usize)> {
     }
 }
 pub fn watch(mut send: impl FnMut(String) -> bool) -> Result<String> {
-    let dir = crate::home()?.join("pending");
+    let dir = crate::sync::outbox()?;
     let mut market = Session::new(Default::default());
     let mut grind = GrindSession::default();
     loop {

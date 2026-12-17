@@ -33,13 +33,94 @@ pub struct Book {
 pub fn basic_drop(id: u32) -> bool {
     matches!(id / 10000, 200..=202 | 401 | 402) || matches!(id / 1000, 4000 | 4004)
 }
+// A historical row uses its own exclusion lists and today's price cache.
+// Share the quote/maps tables and clone settings only when the lists differ.
+pub(crate) struct RecordBook<'a> {
+    source: &'a Book,
+    pub(crate) rules: std::sync::Arc<crate::settings::Settings>,
+}
+impl std::ops::Deref for RecordBook<'_> {
+    type Target = Book;
+    fn deref(&self) -> &Book {
+        self.source
+    }
+}
+impl RecordBook<'_> {
+    pub fn legacy(&self, id: u32, row: &serde_json::Value) -> Option<(f64, &'static str)> {
+        if let Some(v) = self.rules.override_for(id, false) {
+            return Some(v);
+        }
+        if self.rules.price_basis == "npc" {
+            return self.price(id, false).map(|n| (n, "NPC 回收价"));
+        }
+        let quote = self.items.get(&id)?;
+        let slots = if let Some(v) = row.get("remaining_upgrades") {
+            Some(u8::try_from(v.as_u64()?).ok()?)
+        } else {
+            quote.upgrades
+        };
+        let stats = row["stats"]
+            .as_array()?
+            .iter()
+            .map(|r| Some((r["key"].as_str()?.to_owned(), r["value"].as_i64()?)))
+            .collect::<Option<Vec<_>>>()?;
+        quote.estimate(stats, Some(slots?), 0)
+    }
+    pub fn price(&self, id: u32, used: bool) -> Option<f64> {
+        self.source.price_with(id, used, &self.rules)
+    }
+    pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
+        self.source.gear_with(p, &self.rules)
+    }
+}
 impl Book {
+    pub(crate) fn for_record(&self, s: &Segment) -> RecordBook<'_> {
+        let mut rules = self.rules.clone();
+        if let Some(ended) = &s.excluded {
+            let enabled = !ended.loot.is_empty() || !ended.used.is_empty();
+            if rules.exclude_enabled != enabled
+                || (enabled
+                    && (ended.loot != rules.exclude_loot || ended.used != rules.exclude_used))
+            {
+                let r = std::sync::Arc::make_mut(&mut rules);
+                r.exclude_enabled = enabled;
+                r.exclude_loot.clone_from(&ended.loot);
+                r.exclude_used.clone_from(&ended.used);
+            }
+        }
+        RecordBook {
+            source: self,
+            rules,
+        }
+    }
     // Only a positive server fact disqualifies a map. Unknown maps still arm.
     pub fn towns(&self) -> BTreeSet<u32> {
         self.maps
             .iter()
             .filter_map(|(&id, row)| (row["is_town"] == true).then_some(id))
             .collect()
+    }
+
+    // Tracker.ground_drop, drop_view and finds use market quotes, even
+    // when loot is hidden from the user's income or valued at NPC prices.
+    pub(crate) fn priced_finds(&self) -> BTreeMap<u32, f64> {
+        self.items
+            .keys()
+            .filter_map(|&id| Some((id, self.ground_price(id, None)?)))
+            .collect()
+    }
+    pub(crate) fn ground_price(&self, id: u32, gear: Option<&crate::gear::Piece>) -> Option<f64> {
+        gear.and_then(|p| self.estimate_gear(p))
+            .map(|v| v.0)
+            .or_else(|| self.base_price(id, false, false))
+    }
+    pub(crate) fn default_sell(id: u32) -> Option<f64> {
+        if id == 2020027 {
+            return Some(750.);
+        }
+        NPC.binary_search_by_key(&id, |x| x.0)
+            .ok()
+            .map(|i| NPC[i].1 as f64)
     }
 
     pub fn map_name(&self, id: u32) -> Option<&str> {
@@ -56,6 +137,11 @@ impl Book {
             })
     }
     pub fn name(&self, id: u32) -> String {
+        match id {
+            4000156 => return "肋骨".into(),
+            4000157 => return "骨盆".into(),
+            _ => {}
+        }
         self.items
             .get(&id)
             .and_then(|q| q.name.as_ref())
@@ -99,7 +185,7 @@ impl Book {
                 .and_then(|q| q.typical)
                 .is_some_and(|p| p > 0. && (id / 10000 != 400 || npc.is_none_or(|n| p > n * 1.3)))
         {
-            return "典型价";
+            return "成交中位";
         }
         if npc.is_some() {
             "NPC 回收价"
@@ -108,12 +194,18 @@ impl Book {
         }
     }
     pub fn price(&self, id: u32, cost: bool) -> Option<f64> {
+        self.price_with(id, cost, &self.rules)
+    }
+    fn price_with(&self, id: u32, cost: bool, rules: &crate::settings::Settings) -> Option<f64> {
         if cost && matches!(id / 10000, 207 | 233) {
             return Some(0.);
         }
-        if let Some((value, _)) = self.rules.override_for(id, cost) {
+        if let Some((value, _)) = rules.override_for(id, cost) {
             return Some(value);
         }
+        self.base_price(id, cost, rules.price_basis == "npc")
+    }
+    fn base_price(&self, id: u32, cost: bool, npc_only: bool) -> Option<f64> {
         if id == 2020027 {
             return Some(750.);
         }
@@ -123,12 +215,11 @@ impl Book {
         if cost {
             return typical.or_else(|| row?.npc_shop).or(known);
         }
-        let npc = row.and_then(|r| r.npc_sell).or_else(|| {
-            NPC.binary_search_by_key(&id, |x| x.0)
-                .ok()
-                .map(|i| NPC[i].1 as f64)
-        });
-        if self.rules.price_basis == "npc" {
+        let npc = row
+            .and_then(|r| r.npc_sell)
+            .filter(|&n| n > 0.)
+            .or_else(|| Self::default_sell(id));
+        if npc_only {
             return npc.or(known);
         }
         typical
@@ -137,12 +228,24 @@ impl Book {
             .or(known)
     }
     pub fn gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
-        if let Some(v) = self.rules.override_for(p.id, false) {
+        self.gear_with(p, &self.rules)
+    }
+    fn gear_with(
+        &self,
+        p: &crate::gear::Piece,
+        rules: &crate::settings::Settings,
+    ) -> Option<(f64, &'static str)> {
+        if let Some(v) = rules.override_for(p.id, false) {
             return Some(v);
         }
-        if self.rules.price_basis == "npc" {
-            return self.price(p.id, false).map(|n| (n, "NPC 回收价"));
+        if rules.price_basis == "npc" {
+            return self
+                .price_with(p.id, false, rules)
+                .map(|n| (n, "NPC 回收价"));
         }
+        self.estimate_gear(p)
+    }
+    fn estimate_gear(&self, p: &crate::gear::Piece) -> Option<(f64, &'static str)> {
         let quote = self.items.get(&p.id)?;
         let stats = p
             .stats()
@@ -151,33 +254,26 @@ impl Book {
             .collect();
         quote.estimate(stats, p.remaining_upgrades, (p.mask >> 8) & 1)
     }
-    pub fn legacy(&self, id: u32, row: &serde_json::Value) -> Option<(f64, &'static str)> {
-        if let Some(v) = self.rules.override_for(id, false) {
-            return Some(v);
-        }
-        if self.rules.price_basis == "npc" {
-            return self.price(id, false).map(|n| (n, "NPC 回收价"));
-        }
-        let quote = self.items.get(&id)?;
-        let slots = if let Some(v) = row.get("remaining_upgrades") {
-            Some(u8::try_from(v.as_u64()?).ok()?)
-        } else {
-            quote.upgrades
-        };
-        let stats = row["stats"]
-            .as_array()?
-            .iter()
-            .map(|r| Some((r["key"].as_str()?.to_owned(), r["value"].as_i64()?)))
-            .collect::<Option<Vec<_>>>()?;
-        quote.estimate(stats, Some(slots?), 0)
-    }
     pub fn value(&self, s: &Segment) -> (u64, u64, usize) {
+        self.value_with(s, &self.for_record(s).rules)
+    }
+    // Tracker.queue_upload values map statistics at full amounts even
+    // when this account hides particular loot or consumables.
+    pub(crate) fn map_value(&self, s: &Segment) -> (u64, u64, usize) {
+        if !self.rules.exclude_enabled {
+            return self.value_with(s, &self.rules);
+        }
+        let mut rules = (*self.rules).clone();
+        rules.exclude_enabled = false;
+        self.value_with(s, &rules)
+    }
+    fn value_with(&self, s: &Segment, rules: &crate::settings::Settings) -> (u64, u64, usize) {
         let mut missing = 0;
         let mut remaining = s.loot.clone();
         let mut by_piece = 0.;
         for p in &s.gear {
             if let Some(n) = remaining.get_mut(&p.id).filter(|n| **n > 0) {
-                if let Some((value, _)) = self.gear(p) {
+                if let Some((value, _)) = self.gear_with(p, rules) {
                     *n -= 1;
                     by_piece += value;
                 }
@@ -187,7 +283,7 @@ impl Book {
         let mut total = |rows: &BTreeMap<u32, u64>, cost| {
             rows.iter()
                 .map(|(&id, &n)| {
-                    self.price(id, cost)
+                    self.price_with(id, cost, rules)
                         .filter(|v| *v >= 0. && *v <= 1e13)
                         .unwrap_or_else(|| {
                             missing += 1;
@@ -204,10 +300,11 @@ impl Book {
         )
     }
     pub fn basic(&self, seg: &Segment) -> f64 {
+        let book = self.for_record(seg);
         seg.loot
             .iter()
             .filter(|&(&id, _)| basic_drop(id))
-            .map(|(&id, &qty)| self.price(id, false).unwrap_or(0.) * qty as f64)
+            .map(|(&id, &qty)| book.price(id, false).unwrap_or(0.) * qty as f64)
             .sum()
     }
     pub fn summary(&self, stats: &Stats) -> String {
@@ -568,6 +665,7 @@ fn wanted(s: &Stats, book: &Book, t: f64) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         .loot
         .keys()
         .chain(s.consumption.keys())
+        .chain(&s.wanted_items)
         .copied()
         .filter(valid)
         .filter(|id| {
@@ -612,6 +710,7 @@ impl Refresh {
                 Ok(Ok(mut next)) => {
                     s.towns = next.towns();
                     next.rules = s.rules.clone();
+                    s.priced_finds = next.priced_finds();
                     *book = next;
                 }
                 _ => self.next = t + 60.,
@@ -621,6 +720,11 @@ impl Refresh {
             return;
         }
         self.next = t + 5.;
+        s.wanted_items.retain(|id| {
+            book.items
+                .get(id)
+                .is_none_or(|q| !(0.0..=1800.).contains(&(t - q.at)))
+        });
         let (ids, maps, mobs) = wanted(s, book, t);
         if ids.is_empty() && maps.is_empty() && mobs.is_empty() {
             return;

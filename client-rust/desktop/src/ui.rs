@@ -67,6 +67,25 @@ unsafe fn poll_updates(h: HWND) {
         crate::desktop::progress(h, false, "");
     }
 }
+// The old scanner hands off only after a manual install request and
+// a saved closed-shop boundary. Merely checking for a release cannot stop it.
+static UPDATE_AT_BOUNDARY: AtomicBool = AtomicBool::new(false);
+pub fn scan_update_pending() -> bool {
+    UPDATE_AT_BOUNDARY.load(Ordering::Acquire)
+}
+fn requested_boundary(id: Option<usize>, status: &str) -> bool {
+    id == Some(14) && status == "queued"
+}
+#[test]
+fn only_explicitly_queued_ordinary_scan_can_handoff() {
+    for status in ["checking", "ready_to_update", "retry_later", "checked"] {
+        assert!(!requested_boundary(Some(14), status));
+    }
+    for id in [None, Some(20), Some(18), Some(3)] {
+        assert!(!requested_boundary(id, "queued"));
+    }
+    assert!(requested_boundary(Some(14), "queued"));
+}
 struct Job {
     id: usize,
     control: std::sync::mpsc::SyncSender<&'static str>,
@@ -151,23 +170,12 @@ fn taskbar_and_secondary_screen() {
 }
 unsafe fn overlay(h: HWND, id: usize) {
     if id == 11 {
-        HUD.with(|v| {
-            let panel = v.get();
-            if IsWindowVisible(panel) != 0 {
-                ShowWindow(panel, SW_HIDE);
-            } else {
-                ShowWindow(panel, SW_SHOWNOACTIVATE);
-            }
-        });
+        let visible = !crate::settings::current().overlay.enabled;
+        if crate::desktop::save(h, serde_json::json!({"overlay":{"enabled":visible}})).is_err() {
+            set(h, STATUS, "无法保存悬浮窗开关");
+        }
     } else {
-        let sent = JOB.with_borrow(|j| {
-            j.as_ref().is_some_and(|j| {
-                matches!(j.id, 1 | 18)
-                    && j.control
-                        .try_send(if id == 12 { "toggle" } else { "end" })
-                        .is_ok()
-            })
-        });
+        let sent = control(if id == 12 { "toggle" } else { "end" });
         if !sent {
             set(h, STATUS, "请先启动实时采集。")
         }
@@ -208,6 +216,9 @@ unsafe fn set(_: HWND, id: i32, msg: &str) {
         crate::desktop::notice(msg)
     }
 }
+pub fn stopping() -> bool {
+    JOB.with_borrow(|s| s.as_ref().is_some_and(|j| j.stop.load(Ordering::Acquire)))
+}
 pub fn job() -> Option<usize> {
     JOB.with_borrow(|v| v.as_ref().map(|j| j.id))
 }
@@ -215,17 +226,18 @@ pub fn panel() -> HWND {
     HUD.get()
 }
 pub fn control(msg: &'static str) -> bool {
-    JOB.with_borrow(|v| {
-        v.as_ref()
-            .is_some_and(|j| matches!(j.id, 1 | 18) && j.control.try_send(msg).is_ok())
-    })
+    crate::collector::control(msg)
+        || JOB.with_borrow(|v| {
+            v.as_ref()
+                .is_some_and(|j| j.id == 18 && j.control.try_send(msg).is_ok())
+        })
 }
 fn work(
     id: usize,
     path: Option<PathBuf>,
     member: Option<PathBuf>,
     bridge: Option<crate::bridge::Config>,
-    selected: Option<crate::sweep::Target>,
+    selected: Option<(crate::sweep::Target, Arc<crate::route::Feed>)>,
     control: Receiver<&'static str>,
     send: impl FnMut(String) -> bool,
 ) -> Result<String> {
@@ -233,7 +245,6 @@ fn work(
         crate::desktop::refresh_pending()
     }
     match id {
-        1 => crate::live::capture(u64::MAX, &crate::sync::outbox()?, send, Some(control), None),
         2 | 16 => {
             let file = path.ok_or("缺少录像或摘要")?;
             let (stats, history) = if file.extension().is_some_and(|e| e == "json") {
@@ -276,15 +287,42 @@ fn work(
             send,
         ),
         17 => crate::identity::register(),
-        19 => crate::repair::process(&path.ok_or("未选择历史数据")?, true, send),
+        19 => {
+            let db = path.ok_or("未选择历史数据")?;
+            let mut progress = send;
+            let report = crate::repair::process(&db, true, &mut progress)?;
+            let Some(folder) = db
+                .parent()
+                .filter(|p| p.ends_with("grind"))
+                .and_then(|p| p.parent())
+                .filter(|p| p.ends_with("captures"))
+            else {
+                return Ok(report);
+            };
+            if !progress("正在核对同目录的市场记录".into()) {
+                return Ok(report);
+            }
+            let market = crate::business::market::migrate(
+                folder,
+                &crate::home()?.join("market-history"),
+                progress,
+            )
+            .unwrap_or_else(|_| "市场记录未完成，已保留刷图修复结果".into());
+            Ok(format!("{report}\r\n{market}"))
+        }
         18 => crate::live::relay(bridge.ok_or("缺少配置")?, control, send),
-        14 => crate::sweep::tour(send, None, selected),
+        14 => {
+            let (target, feed) = selected.ok_or("无法连接选中的游戏窗口")?;
+            crate::sweep::tour(send, None, Some(target), feed)
+        }
         20 => {
             let t = crate::buyer::current()
                 .filter(|t| t.valid())
                 .ok_or("本机授权失效")?;
             let out = match selected {
-                Some(target) => crate::sweep::tour(send, Some(t.clone()), Some(target)),
+                Some((target, feed)) => {
+                    crate::sweep::tour(send, Some(t.clone()), Some(target), feed)
+                }
                 None => Err("请打开唯一的游戏窗口再启动扫货".into()),
             };
             t.stop();
@@ -309,26 +347,92 @@ pub fn settings_warning() {
         );
     }
 }
-pub unsafe fn apply_keys(h: HWND) {
-    let s = crate::settings::current();
-    for i in 11..=13 {
-        UnregisterHotKey(h, i);
-    }
-    for (index, (_label, key)) in [
-        ("悬浮窗", &s.hotkeys.overlay),
-        ("暂停 / 继续", &s.hotkeys.pause),
-        ("结束本场", &s.hotkeys.end),
+fn bind_keys(
+    keys: &crate::settings::Hotkeys,
+    mut register: impl FnMut(i32, u32, u32) -> bool,
+) -> serde_json::Value {
+    let mut errors = serde_json::json!({});
+    for (index, (name, key)) in [
+        ("overlay", &keys.overlay),
+        ("pause", &keys.pause),
+        ("end", &keys.end),
     ]
     .into_iter()
     .enumerate()
     {
-        let id = index as i32 + 11;
-        if let Ok(Some((mods, vk))) = crate::settings::binding(key) {
-            if RegisterHotKey(h, id, mods | MOD_NOREPEAT, vk) == 0 {
-                set(h, STATUS, "部分热键被占用，请用下方按钮操作。")
+        match crate::settings::binding(key) {
+            Err(_) => errors[name] = "invalid".into(),
+            Ok(Some((mods, vk))) if !register(index as i32 + 11, mods | MOD_NOREPEAT, vk) => {
+                errors[name] = "taken".into()
             }
+            _ => {}
         }
     }
+    errors
+}
+pub unsafe fn apply_keys(h: HWND) {
+    for i in 11..=13 {
+        UnregisterHotKey(h, i);
+    }
+    crate::desktop::hotkey_errors(bind_keys(
+        &crate::settings::current().hotkeys,
+        |id, mods, vk| RegisterHotKey(h, id, mods, vk) != 0,
+    ));
+}
+fn overlay_size(o: &crate::settings::Overlay) -> (f64, f64) {
+    let (mut w, mut h) = match o.layout.as_str() {
+        "slim" => (296., 230.),
+        "rail" => (140., 550.),
+        "compact" => (730., 185.),
+        "big" => (290., 380.),
+        "detailed" => (360., 785.),
+        _ => (330., 640.),
+    };
+    if o.fields.iter().any(|f| f == "dps") {
+        if o.layout == "compact" {
+            w += 110.;
+        } else {
+            h += 30.;
+        }
+    }
+    if o.fields.iter().any(|f| f == "party") {
+        h += if o.layout == "rail" { 270. } else { 230. };
+    }
+    let scale = o.scale.clamp(0.6, 2.);
+    ((w * scale).trunc(), (h * scale).trunc())
+}
+#[test]
+fn legacy_overlay_layout_and_hotkey_errors() {
+    use crate::settings::{Hotkeys, Overlay};
+    let mut o = Overlay::default();
+    assert_eq!(overlay_size(&o), (296., 230.));
+    o.fields.extend(["party".to_owned(), "dps".to_owned()]);
+    for (layout, w, h) in [
+        ("rail", 140., 850.),
+        ("big", 290., 640.),
+        ("standard", 330., 900.),
+        ("detailed", 360., 1045.),
+        ("compact", 840., 415.),
+        ("slim", 296., 490.),
+    ] {
+        o.layout = layout.into();
+        assert_eq!(overlay_size(&o), (w, h));
+    }
+    o.scale = 1.25;
+    assert_eq!(overlay_size(&o), (370., 612.));
+    let keys = Hotkeys {
+        overlay: "bad".into(),
+        pause: "".into(),
+        ..Default::default()
+    };
+    let errors = bind_keys(&keys, |id, mods, key| {
+        assert_eq!((id, mods, key), (13, MOD_NOREPEAT | 3, 69));
+        false
+    });
+    assert_eq!(
+        errors,
+        serde_json::json!({"overlay":"invalid","end":"taken"})
+    );
 }
 pub unsafe fn apply_overlay(h: HWND) {
     let s = crate::settings::current();
@@ -347,26 +451,28 @@ pub unsafe fn apply_overlay(h: HWND) {
         } else {
             0
         };
+    let was = GetWindowLongW(panel, GWL_EXSTYLE) as u32;
+    if (was ^ style) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW) != 0 {
+        ShowWindow(panel, SW_HIDE);
+    }
     SetWindowLongW(panel, GWL_EXSTYLE, style as i32);
     let dpi = GetDpiForWindow(panel) as f64 / 96.;
-    let scale = |v: f64| (v * o.scale * dpi).round() as i32;
-    let (w, height) = match o.layout.as_str() {
-        "rail" => (310., 365.),
-        "compact" => (840., 180.),
-        "big" => (745., 300.),
-        "detailed" => (705., 345.),
-        "standard" => (625., 265.),
-        _ => (590., 225.),
+    let scale = |v: f64| (v * dpi).round() as i32;
+    let (w, height) = overlay_size(o);
+    let start = || {
+        (
+            (GetSystemMetrics(SM_CXSCREEN) - scale(w + 24.)).max(0),
+            scale(96.),
+        )
     };
-    let mut x = o.x.unwrap_or(18);
-    let mut y = o.y.unwrap_or(36);
+    let (mut x, mut y) = o.x.zip(o.y).unwrap_or_else(start);
     let sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     let sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     if x < sx || x > sx + GetSystemMetrics(SM_CXVIRTUALSCREEN) - 75 {
-        x = 18
+        x = start().0
     }
     if y < sy || y > sy + GetSystemMetrics(SM_CYVIRTUALSCREEN) - 45 {
-        y = 36
+        y = start().1
     }
     SetWindowPos(
         panel,
@@ -398,7 +504,7 @@ pub unsafe fn apply_overlay(h: HWND) {
     }
     ShowWindow(
         panel,
-        if o.enabled {
+        if s.enabled && o.enabled {
             SW_SHOWNOACTIVATE
         } else {
             SW_HIDE
@@ -449,6 +555,12 @@ pub unsafe fn action(h: HWND, id: usize) {
     if !matches!(id, 14 | 16 | 17 | 18 | 19 | 20) && !(1..=ACTIONS.len()).contains(&id) {
         return;
     }
+    if id == 1 {
+        if !crate::web::testing() && job().is_none() {
+            crate::collector::tick();
+        }
+        return;
+    }
     if id == 6 {
         if crate::web::testing() {
             return;
@@ -456,11 +568,17 @@ pub unsafe fn action(h: HWND, id: usize) {
         let busy = update_busy() || IsWindowEnabled(h) == 0;
         if let Some(c) = UPDATES.with_borrow_mut(|u| u.request(busy)) {
             launch(h, 6, None, None, None, Some(c));
+        } else {
+            UPDATE_AT_BOUNDARY.store(
+                requested_boundary(job(), update_status().0),
+                Ordering::Release,
+            );
         }
         crate::desktop::progress(h, false, "");
         return;
     }
     if id == 7 {
+        crate::scan_guard::cancel();
         if job() == Some(20) {
             crate::buyer::cancel()
         }
@@ -482,20 +600,6 @@ pub unsafe fn action(h: HWND, id: usize) {
         set(h, STATUS, "当前任务还在运行，请先停止或等待完成。");
         return;
     }
-    if matches!(id, 1 | 14 | 18 | 20)
-        && crate::settings::current().record_frames
-        && MessageBoxW(
-            h,
-            wide("本机录像已启用，将在客户端 frames 目录保存解码报文，可能含私人内容。确认开始？")
-                .as_ptr(),
-            wide("OneBanana").as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) != IDYES
-    {
-        return;
-    }
-    let rules = crate::settings::current();
-    if matches!(id,1|18)&&(rules.auto_buff||rules.auto_potion)&&MessageBoxW(h,wide("设置已启用自动补 Buff 或用药。此模式会按已确认键位向前台游戏发送按键，可能消耗物品。切出游戏或按住 F12 暂停，停止采集结束。确认启用并开始采集？").as_ptr(),wide("OneBanana").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
     let confirm = |msg: &str| {
         MessageBoxW(
             h,
@@ -535,7 +639,7 @@ pub unsafe fn action(h: HWND, id: usize) {
     };
     let path = match id {
         19 => {
-            if MessageBoxW(h,wide("只读导入旧客户端 history.sqlite，核对同目录 frames 录像和 prices.json。将新建独立的本机历史文件，含本地角色信息，不上传或修改原库。继续吗？").as_ptr(),wide("修复本地历史").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES{return}
+            if MessageBoxW(h,wide("只读核对旧客户端的刷图历史、录像、价格和同一采集目录的市场记录。在本机另存修复结果，不上传或修改原库。继续吗？").as_ptr(),wide("修复本地历史").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES{return}
             choose(h, "客户端历史\0history.sqlite\0")
         }
         8 => {
@@ -592,6 +696,10 @@ unsafe fn launch(
 ) {
     set(h, OUTPUT, "正在读取…");
     set(h, STATUS, "运行中");
+    // Relay, screen capture, and updater handoff exclusively own their source.
+    if matches!(id, 3 | 6 | 18) {
+        crate::collector::stop(id == 6);
+    }
     if id != 6 {
         crate::desktop::begin(id);
     }
@@ -602,8 +710,15 @@ unsafe fn launch(
         if id == 20 {
             crate::desktop::games();
         }
-        crate::desktop::selected_window()
-            .map(|hwnd| crate::sweep::Target::activate(hwnd, stop.clone()))
+        crate::desktop::selected_window(id == 20).and_then(|hwnd| {
+            let target = crate::sweep::Target::activate(hwnd, stop.clone());
+            crate::collector::route(target.pid()).map(|feed| {
+                if id == 14 {
+                    crate::scan_guard::begin(hwnd, target.pid(), stop.clone());
+                }
+                (target, feed)
+            })
+        })
     } else {
         None
     };
@@ -693,7 +808,23 @@ unsafe fn refresh(h: HWND) {
             Err(_) => (true, "工作线程已退出".into()),
         };
         let id = j.id;
+        let worker_failed = row.0 && row.1 == "工作线程已退出" && !j.stop.load(Ordering::Acquire);
+        let row = if row.0 && matches!(id, 9 | 10 | 14 | 20) {
+            (
+                true,
+                crate::desktop::scan_finished(&row.1, j.stop.load(Ordering::Acquire)).to_owned(),
+            )
+        } else {
+            row
+        };
         if row.0 {
+            if j.id == 14 {
+                if UPDATE_AT_BOUNDARY.swap(false, Ordering::AcqRel) {
+                    crate::scan_guard::cancel();
+                } else {
+                    crate::scan_guard::finished(worker_failed);
+                }
+            }
             if matches!(j.id, 9 | 10 | 14 | 20) {
                 UnregisterHotKey(h, 15);
                 UnregisterHotKey(h, 24);
@@ -832,6 +963,21 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::desktop::progress(h, false, "")
             }
             refresh(h);
+            if !crate::web::testing()
+                && !MONITORING.get()
+                && !CLOSING.get()
+                && IsWindowEnabled(h) != 0
+                && !matches!(job(), Some(3 | 6 | 18))
+                && crate::collector::tick()
+            {
+                crate::desktop::refresh_windows();
+                crate::desktop::progress(h, false, "");
+            }
+            if !crate::web::testing() && !CLOSING.get() && !MONITORING.get() {
+                if let Some((hwnd, pid)) = crate::scan_guard::tick() {
+                    crate::desktop::resume_interrupted(h, hwnd, pid);
+                }
+            }
             poll_updates(h);
             let idle = IsWindowEnabled(h) != 0
                 && !EDITING.with(Cell::get)
@@ -848,6 +994,8 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_DESTROY => {
+            crate::scan_guard::cancel();
+            crate::collector::stop(false);
             crate::diagnostics::stop(h);
             crate::web::close();
             TICK.store(0, Ordering::Release);
@@ -994,7 +1142,9 @@ pub fn run(test: bool) -> Result<()> {
         }
         SetTimer(win, 1, 150, None);
         if !test {
+            crate::desktop::started();
             crate::sync::start();
+            crate::rebuild::start();
             SetTimer(win, 8, 5000, None);
             SetTimer(win, 2, 3600000, None);
         }

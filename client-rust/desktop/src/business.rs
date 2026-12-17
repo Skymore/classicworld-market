@@ -1,3 +1,9 @@
+#[cfg(test)]
+mod compatibility;
+mod drops;
+pub(crate) mod effects;
+mod items;
+mod reminders;
 use crate::ledger::Event;
 use crate::{
     inventory::Bag,
@@ -6,7 +12,6 @@ use crate::{
 use cw_transport::facts;
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub fn short(d: &[u8], p: usize) -> u16 {
@@ -55,9 +60,18 @@ pub fn normalize(mut code: u16, t: f64, mut marked: usize, client: bool) -> u16 
 pub struct Stats {
     #[serde(skip)]
     pub towns: std::collections::BTreeSet<u32>,
+    #[serde(skip)]
+    pub(crate) priced_finds: BTreeMap<u32, f64>,
+    #[serde(skip)]
+    pub(crate) wanted_items: std::collections::BTreeSet<u32>,
     // Totals-only consumers never render charts or individual party rates.
     #[serde(skip)]
     pub totals_only: bool,
+    // Offline A/B test only. No shipped configuration can turn off a
+    // verified equipment layout or silently revert a live inventory.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) legacy_single_equipment: bool,
     // Only old SQLite repairs use ReplayTracker’s five-second tick cadence.
     #[serde(skip)]
     pub saved_clock: bool,
@@ -89,7 +103,9 @@ pub struct Stats {
     pub map: Option<u32>,
     pub channel: Option<u8>,
     #[serde(skip)]
-    pub(crate) ledgers: HashMap<u32, crate::ledger::Ledger>,
+    pub(crate) ledgers: HashMap<u64, crate::ledger::Ledger>,
+    #[serde(skip)]
+    pub(crate) next_generation: u64,
     pub segments: Vec<crate::ledger::Segment>,
     pub exp: u64,
     pub mesos: u64,
@@ -127,8 +143,9 @@ pub struct Stats {
 #[derive(Default)]
 pub struct State {
     pub assist: crate::assist::Assist,
+    remind: reminders::Reminders,
     party_id: Option<u32>,
-    deaths: VecDeque<(f64, u32, bool)>,
+    deaths: VecDeque<drops::Death>,
     pub(crate) ground: VecDeque<crate::details::Drop>,
     pub(crate) name: Option<String>,
     pub(crate) job: Option<u16>,
@@ -139,132 +156,78 @@ pub struct State {
     pub evidence: Option<crate::evidence::Evidence>,
     pub(crate) battle: crate::combat::Battle,
     pub(crate) hp: Option<[u32; 2]>,
+    readings: [Option<u32>; 2],
     pub(crate) mp: Option<[u32; 2]>,
     opened: Option<Vec<u8>>,
     pub(crate) bag: Option<Bag>,
-    gear_in: VecDeque<(f64, crate::gear::Piece)>,
-    gear_pick: VecDeque<(f64, u32)>,
+    items: items::Matches,
     pub(crate) pets: crate::pets::Pets,
-    pending: VecDeque<(f64, u16, u32, bool)>,
     pub(crate) actor: Option<u32>,
+    // An unlabelled stream owns a local ledger only. Never use this ID as
+    // evidence of character ownership, party membership or a server ID.
+    temporary: Option<u64>,
+    pub(crate) generation: u64,
+    superseded: bool,
+    pub(crate) seen_at: Option<f64>,
     pub(crate) balance: Option<u64>,
     pub(crate) experience: Option<u64>,
     announced: u64,
     pub(crate) level: u8,
     mapped_at: Option<f64>,
+    recorded_table: Option<HashMap<u16, u16>>,
     pub(crate) client_at: Option<f64>,
-    changes: VecDeque<(f64, u16, u32, u16)>,
     hits: HashMap<u32, f64>,
     buffs: HashMap<i32, (f64, [u8; 124], f64)>,
-    durations: HashMap<i32, f64>,
+    pub(crate) durations: HashMap<i32, f64>,
+    buff_on: HashMap<i32, f64>,
     pub location: Option<(u8, u32)>,
 }
+pub(crate) mod market;
 pub(crate) fn book_shift(d: &[u8]) -> Option<usize> {
-    if d.len() < 512 || d[14..24] != [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] || d[229] > 20 {
-        return None;
-    }
-    let n = d[229] as usize;
-    let mut books = 0u32;
-    for p in (230..230 + 5 * n).step_by(5) {
-        if d[p] > 19 || word(d, p + 1) > 65535 || books & (1 << d[p]) != 0 {
-            return None;
-        }
-        books |= 1 << d[p]
-    }
-    Some(n * 5)
-}
-fn equipment(row: &[u8], id: u32) -> Value {
-    let Some(piece) = row.get(21..).and_then(|v| crate::gear::Piece::parse(v, id)) else {
-        return Value::Null;
-    };
-    let mut stats = vec![];
-    let mut unknown = vec![];
-    for (bit, key, value) in piece.stats() {
-        if key.is_empty() {
-            unknown.push(json!({"bit":bit,"value":value}))
-        } else {
-            stats.push(json!({"key":key,"value":value}))
-        }
-    }
-    let (slots, plus, mask) = (piece.remaining_upgrades, piece.enhancements, piece.mask);
-    json!({"status":"candidate","parser":"cw_equipment_v1","stats":stats,"unknown_fields":unknown,"remaining_upgrades":slots,"enhancements":plus,"mask":mask})
-}
-fn shop(
-    open: &[u8],
-    d: &[u8],
-    session: &str,
-    t: f64,
-    loc: Option<(u8, u32)>,
-    market: &crate::evidence::Market,
-) -> Result<Value, &'static str> {
-    if open.len() < 20 || open[2] != 2 || d.len() < 8 || d[2..6] != [0; 4] {
-        return Err("header");
-    }
-    if short(open, 0).checked_add(1) != Some(short(d, 0)) {
-        return Err("pair");
-    }
-    if !open.ends_with(&d[6..]) {
-        return Err("tail");
-    }
-    let id = word(open, 14);
-    let title = std::str::from_utf8(
-        open.get(20..20 + short(open, 18) as usize)
-            .ok_or("title_length")?,
-    )
-    .map_err(|_| "title_encoding")?;
-    if title.trim().is_empty()
-        || !title
-            .bytes()
-            .all(|x| (32..=126).contains(&x) || matches!(x, 10 | 13))
-    {
-        return Err("title");
-    }
-    let rows = facts::candidates(d);
-    if rows.len() != usize::from(short(d, 6)) || rows.first().is_some_and(|x| x.offset != 8) {
-        return Err("rows");
-    }
-    let mut items = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        let end = rows.get(i + 1).map_or(d.len(), |x| x.offset);
-        if end < r.offset + 26 {
-            return Err("item_length");
-        }
-        items.push(json!({"slot":r.slot,"category":r.category,"item_id":r.item,"bundle":r.bundle,"stock":r.stock,"price":r.price,"equipment":equipment(&d[r.offset..end],r.item)}));
-    }
-    let owner=facts::shop_owner(open,Some(title),Some(id.into())).map(|(character_id,name)|json!({"parser":"cw_shop_owner_v1","character_id":character_id,"name":name}));
-    let location = loc
-        .filter(|x| (80002000..=80002022).contains(&x.1))
-        .map(|(channel, map)| json!({"channel":channel,"room":map-80002000}));
-    let observation = hex::encode(Sha256::digest(json!([session, t, id]).to_string()));
-    let mut payload = json!({"version":1,"complete":true,"world":"ClassicWorld","observation_id":observation,"observed_at":t,"shop_id":id,
-        "title":title.replace("\r\n"," ").replace(['\n','\r']," "),"owner":owner,"items":items,"location":location});
-    if let Some(stall) = payload["owner"]["character_id"]
-        .as_u64()
-        .and_then(|who| market.stall(who as u32, title))
-    {
-        payload["stall"] = stall;
-    }
-    Ok(payload)
+    market::book_shift(d)
 }
 impl State {
+    pub(crate) fn ledger_id(&self) -> Option<u64> {
+        self.actor.map(u64::from).or(self.temporary)
+    }
+    fn begin_unknown(&mut self, s: &mut Stats, t: f64) {
+        if self.ledger_id().is_some() || !s.rules.enabled {
+            return;
+        }
+        s.next_generation += 1;
+        self.temporary = Some(u64::from(u32::MAX) + s.next_generation);
+        if let Some((_, map)) = self.location {
+            s.account(self.temporary, t, Event::Map(map, false));
+        }
+    }
+    pub(crate) fn replay_table(&mut self, d: &[u8], t: f64) {
+        self.recorded_table = crate::wire::table(d);
+        self.mapped_at = self.recorded_table.as_ref().map(|_| t);
+    }
+    pub(crate) fn replay_action(&self, d: &[u8], saved: Option<u16>) -> Option<u16> {
+        // ReplayTracker.renumber_client is false: recorded indices have
+        // already been normalized. Missing ones use the original table.
+        saved.or_else(|| {
+            d.get(1)?;
+            self.recorded_table.as_ref()?.get(&short(d, 0)).copied()
+        })
+    }
     pub fn server_gap(&mut self) {
+        self.recorded_table = None;
+        self.mapped_at = None;
         // Never pair a partial shop, roster, departure or inventory update
         // across missing frames. The long-running grind ledger survives.
         self.roster = Default::default();
         self.market = Default::default();
         self.evidence = None;
         self.opened = None;
-        self.bag = None;
-        self.gear_in.clear();
-        self.gear_pick.clear();
-        self.pending.clear();
-        self.changes.clear();
-    }
-    fn death(&mut self, t: f64, id: u32, party: bool) {
-        if self.deaths.len() >= 256 {
-            self.deaths.pop_front();
+        if self.bag.is_some() || self.balance.is_some() {
+            self.bump_inventory();
         }
-        self.deaths.push_back((t, id, party));
+        self.balance = None;
+        self.observed = 0.;
+        self.bag = None;
+        self.items.clear();
     }
     pub fn desktop_buffs(&self, t: f64) -> impl Iterator<Item = Value> + '_ {
         // The overlay waits for an item cancellation before announcing it.
@@ -273,14 +236,15 @@ impl State {
             let left=end-t;
             let ending=id<0 && left<=0. && left> -9.;
             if left<=0. && !ending {return None}
-            Some(json!({"source":id,"seconds":left.max(0.),"total":total,"on":end-total,
+            let on=self.buff_on.get(&id).copied().unwrap_or(end-total);
+            Some(json!({"source":id,"seconds":(left.max(0.)*10.).round_ties_even()/10.,"total":total,"on":on,
                 "ending":ending,"name":crate::assist::name(id),"item_id":(id<0).then(||id.unsigned_abs()),
                 "pinned":self.assist.pinned.contains(&id),"proc":crate::details::proc(id as u32)}))
         }).chain(self.assist.pinned.iter().filter_map(move |&id|{
-            if self.buffs.get(&id).is_some_and(|v|v.0>t) {return None}
+            if self.buffs.get(&id).is_some_and(|v|v.0>t || id<0 && v.0+9.>t) {return None}
             Some(json!({"source":id,"name":crate::assist::name(id),"seconds":0,
-                "total":self.durations.get(&id).copied().unwrap_or_default(),"pinned":true,
-                "item_id":null,"proc":crate::details::proc(id as u32)}))
+                "total":self.durations.get(&id).or_else(||self.assist.pin_totals.get(&id)).copied().unwrap_or_default(),"pinned":true,
+                "item_id":(id<0).then(||id.unsigned_abs()),"proc":crate::details::proc(id as u32)}))
         }))
     }
     pub fn active_buffs(&self, t: f64) -> impl Iterator<Item = i32> + '_ {
@@ -288,37 +252,12 @@ impl State {
             .iter()
             .filter_map(move |(&id, (end, _, _))| (*end > t).then_some(id))
     }
-    pub fn help(&mut self, t: f64, s: &Stats) -> Option<(i32, u8)> {
-        for &id in &self.assist.pinned {
-            if let Some((at, _, _)) = self.buffs.get(&id) {
-                self.assist.due.entry(id).or_insert(*at - 3.);
-            }
-        }
-        self.assist.decide(
-            t,
-            &s.rules,
-            [self.hp, self.mp],
-            self.bag.as_ref(),
-            s.phase(self.actor)?,
-        )
-    }
-    pub fn reminders(&mut self, t: f64, seconds: u32) -> Vec<i32> {
-        self.buffs
-            .retain(|&id, x| x.0 > t || id < 0 && x.0 + 9. > t);
-        self.buffs
-            .iter()
-            .filter_map(|(id, (end, _, _))| {
-                (*id > 0
-                    && *end > t
-                    && *end - t <= f64::from(seconds)
-                    && !crate::details::proc(*id as u32))
-                .then_some(*id)
-            })
-            .collect()
-    }
     pub fn client(&mut self, s: &mut Stats, t: f64, index: Option<u16>, data: &[u8]) {
         s.frames += 1;
         s.client += 1;
+        if self.retired(s) {
+            return;
+        }
         self.client_at = Some(t);
         if index == Some(20) && crate::route::movement(data).is_some() {
             s.positions += 1;
@@ -332,17 +271,13 @@ impl State {
         {
             if meter.attacks > 0 && !s.totals_only {
                 self.battle
-                    .record(&targets, s.active_index(self.actor), true);
+                    .record(&targets, s.active_index(self.ledger_id()), true);
             }
-            if self.assist.live {
-                if meter.casts > 0 && self.assist.cast.len() < 1024 {
-                    self.assist.cast.insert(skill as i32);
-                }
-                if meter.attacks > 0 {
-                    self.assist.combat = t;
-                }
+            if meter.attacks > 0 {
+                self.assist.combat = t;
+                self.preserve(s, 0);
             }
-            s.account(self.actor, t, Event::Action(skill, meter));
+            s.account(self.ledger_id(), t, Event::Action(skill, meter));
         }
         let pet = index == Some(321);
         if !pet && index != Some(73) {
@@ -354,29 +289,34 @@ impl State {
             } else {
                 s.manual_requests += 1
             }
-            if self.pending.len() >= 128 {
-                self.pending.pop_front();
-            }
-            if self.bag.as_ref().is_some_and(|b| b.uses(slot, id) > 0)
-                || self
-                    .changes
-                    .iter()
-                    .any(|&(when, sl, it, n)| sl == slot && it == id && n > 0 && t - when <= 2.)
-            {
-                self.pending.push_back((t, slot, id, pet));
-                self.match_uses(s, t);
-            }
+            self.request(s, t, slot, id, pet);
         }
     }
-    fn inventory(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
-        self.observed = t;
+    fn bump_inventory(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+    fn forget_balance(&mut self, s: &mut Stats, t: f64) {
+        if self.balance.take().is_some() {
+            self.bump_inventory();
+        }
+        s.update_balance(self.ledger_id(), t, None);
+    }
+    fn inventory(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
         let Some(before) = self.bag.take() else {
             return;
         };
         let mut after = before.clone();
+        #[cfg(test)]
+        if s.legacy_single_equipment && d.get(9..11) == Some(&[0, 1]) && word(d, 4) > 1 {
+            // market_inventory.py in the previous desktop: equipment
+            // additions were only accepted in the final record.
+            s.bag_gap(self.ledger_id());
+            self.items.clear();
+            return;
+        }
         if after.update(d).is_none() {
-            s.bag_gaps += 1;
+            self.bump_inventory();
+            s.bag_gap(self.ledger_id());
             let kind = if d.len() >= 11 {
                 format!("{}-{}-{}-{}", d[9], d[10], word(d, 4), d.len())
             } else {
@@ -385,40 +325,18 @@ impl State {
             if s.bag_failures.len() < 64 {
                 *s.bag_failures.entry(kind).or_default() += 1
             }
-            self.pending.clear();
+            self.items.clear();
             return;
+        }
+        self.observed = t;
+        if !before.same_positions(&after) {
+            self.bump_inventory();
         }
         s.cash_changes += after.specials;
         s.cash_moves += after.cash_moves;
-        for piece in after.added.drain(..) {
-            if self.gear_in.len() >= 256 {
-                self.gear_in.pop_front();
-            }
-            self.gear_in.push_back((t, piece))
-        }
-        self.match_gear(s, t);
-        for (item, n) in before.losses(&after) {
-            if matches!(item / 10000, 200..=202)
-                && self.mapped_at.is_some_and(|when| t - when <= 10.)
-            {
-                let mut left = n;
-                for (slot, count) in before.slot_losses(&after, item) {
-                    let m = left.min(count.into());
-                    if m > 0 {
-                        if self.changes.len() >= 256 {
-                            self.changes.pop_front();
-                        }
-                        self.changes.push_back((t, slot, item, m as u16));
-                        left -= m;
-                    }
-                }
-            } else {
-                s.account(self.actor, t, Event::Used(item, n, false))
-            }
-        }
-        self.match_uses(s, t);
+        self.bag_changed(s, t, &before, &after);
         s.inventory_anchor(
-            self.actor,
+            self.ledger_id(),
             t,
             self.location,
             self.balance,
@@ -427,43 +345,12 @@ impl State {
         );
         self.bag = Some(after);
     }
-    fn match_gear(&mut self, s: &mut Stats, t: f64) {
-        self.gear_in.retain(|(at, _)| (t - *at).abs() <= 2.);
-        self.gear_pick.retain(|(at, id)| {
-            if (t - *at).abs() > 2. {
-                return false;
-            }
-            if let Some(i) = self.gear_in.iter().position(|(_, p)| p.id == *id) {
-                let (_, piece) = self.gear_in.remove(i).unwrap();
-                s.account(self.actor, t, Event::Gear(piece));
-                return false;
-            }
-            true
-        });
-    }
     pub fn hungry(&self, t: f64) -> usize {
         self.pets.hungry(t)
     }
-    fn match_uses(&mut self, s: &mut Stats, t: f64) {
-        self.changes.retain(|x| t - x.0 <= 2. && x.3 > 0);
-        self.pending.retain(|&(when, slot, id, pet)| {
-            if t - when > 2. {
-                return false;
-            }
-            if let Some(row) = self
-                .changes
-                .iter_mut()
-                .find(|x| x.1 == slot && x.2 == id && x.3 > 0)
-            {
-                row.3 -= 1;
-                s.account(self.actor, row.0, Event::Used(id, 1, pet));
-                return false;
-            }
-            true
-        });
-    }
     fn stat(&mut self, s: &mut Stats, t: f64, d: &[u8]) {
         if d.len() < 11 || d[2] > 1 || d[3] > 1 {
+            self.forget_balance(s, t);
             return;
         }
         let mask = word(d, 5);
@@ -491,79 +378,100 @@ impl State {
                 }
                 _ => {
                     if mask & (1 << 18) != 0 {
-                        s.update_balance(self.actor, t, None);
-                        self.balance = None
+                        self.forget_balance(s, t);
                     }
                     return;
                 }
             }
         }
         if !matches!(d.get(pos..), Some([0, 0] | [1, _, 0])) {
+            if money.is_some() {
+                self.forget_balance(s, t);
+            }
             return;
         }
-        if let (Some([old, max]), Some(hp)) = (self.hp, vitals[0]) {
-            if hp <= 999999 {
-                if hp < old {
-                    s.account(
-                        self.actor,
-                        t,
-                        Event::Action(
-                            0,
-                            crate::combat::Meter {
-                                hp_lost: u64::from(old - hp),
-                                deaths: u64::from(hp == 0),
-                                ..Default::default()
-                            },
-                        ),
-                    )
+        // A stat update establishes a current reading even if no valid
+        // maxima were captured. Do not invent a maximum for HP warnings.
+        for (kind, reading) in vitals.into_iter().enumerate() {
+            let Some(value) = reading.filter(|&v| v <= 999_999) else {
+                continue;
+            };
+            let old = self.readings[kind].replace(value);
+            if let Some(old) = old {
+                if old > value {
+                    s.loss_limit(self.ledger_id(), kind == 0, old - value);
+                    if kind == 0 {
+                        s.account(
+                            self.ledger_id(),
+                            t,
+                            Event::Action(
+                                0,
+                                crate::combat::Meter {
+                                    hp_lost: u64::from(old - value),
+                                    deaths: u64::from(value == 0),
+                                    ..Default::default()
+                                },
+                            ),
+                        );
+                    }
                 }
-                self.assist.vitals(0, old, hp, t);
-                self.hp = Some([hp, max.max(hp)]);
-                s.hp = self.hp;
+                self.assist.vitals(kind, old, value, t);
+            }
+            let (current, summary) = if kind == 0 {
+                (&mut self.hp, &mut s.hp)
+            } else {
+                (&mut self.mp, &mut s.mp)
+            };
+            if let Some([_, max]) = *current {
+                *current = Some([value, max.max(value)]);
+                *summary = *current;
             }
         }
-        if let (Some([old, max]), Some(mp)) = (self.mp, vitals[1]) {
-            if mp <= 999999 {
-                self.assist.vitals(1, old, mp, t);
-                self.mp = Some([mp, max.max(mp)]);
-                s.mp = self.mp;
-            }
-        }
-        if let Some(n) = money.filter(|n| *n <= 1_000_000_000_000) {
+        if money.is_some_and(|n| n > 1_000_000_000_000) {
+            self.forget_balance(s, t);
+        } else if let Some(n) = money {
             self.observed = t;
-            self.revision = self.revision.saturating_add(1);
-            s.update_balance(self.actor, t, Some(n));
+            if self.balance != Some(n) {
+                self.bump_inventory();
+            }
+            s.update_balance(self.ledger_id(), t, Some(n));
             if let Some(old) = self.balance.replace(n) {
                 if n > old {
-                    s.account(self.actor, t, Event::Money(n - old))
+                    s.account(self.ledger_id(), t, Event::Money(n - old))
                 } else if old > n {
-                    s.account(self.actor, t, Event::Spent(old - n))
+                    s.account(self.ledger_id(), t, Event::Spent(old - n))
                 }
             }
         }
         if let Some(n) = xp {
             s.exp_updates += 1;
+            self.begin_unknown(s, t);
             let announced = std::mem::take(&mut self.announced);
             if let Some(old) = self.experience.replace(n) {
                 let gain = if n >= old {
                     n - old
                 } else if announced > 0 {
                     let limit = crate::profile::EXP.get(self.level.wrapping_sub(1) as usize);
-                    self.level = self.level.saturating_add(1);
-                    s.level = Some(self.level);
+                    // Without a character snapshot we know the gain from
+                    // its notification, but not which level was reached.
+                    if self.level != 0 {
+                        self.level = self.level.saturating_add(1);
+                        s.level = Some(self.level);
+                        s.set_role(self);
+                    }
                     limit
                         .filter(|&&v| v >= old)
                         .map_or(announced, |v| (v - old).saturating_add(n))
                 } else {
-                    s.account(self.actor, t, Event::Loss(old - n));
+                    s.account(self.ledger_id(), t, Event::Loss(old - n));
                     0
                 };
                 if gain > 0 {
                     self.assist.combat = t;
-                    s.account(self.actor, t, Event::Gain(gain))
+                    s.account(self.ledger_id(), t, Event::Gain(gain))
                 }
             }
-            s.reading(self.actor, t, self.level, n, false);
+            s.reading(self.ledger_id(), t, self.level, n, false);
         }
     }
     pub fn server(&mut self, s: &mut Stats, session: &str, t: f64, d: &[u8]) -> Option<Value> {
@@ -587,29 +495,59 @@ impl State {
                 self.evidence = Some(event);
             }
         }
-        match short(d, 0) {
+        let op = short(d, 0);
+        // Old TCP connections can still deliver a few frames after the
+        // replacement snapshot. Keep market traffic separate from this guard.
+        if self.retired(s) && !matches!(op, 0x577 | 0x578 | 0x57a | 0x57b) {
+            return None;
+        }
+        self.seen_at = Some(t);
+        match op {
             0x1a6 | 0x1a9 => {
                 self.deaths.clear();
-                self.ground.clear();
                 self.assist.new_map();
-                self.gear_in.clear();
-                self.gear_pick.clear();
+                self.items.clear();
                 self.location = None;
                 self.opened = None;
-                let map = if let Some(n) = book_shift(d) {
+                let entry = market::Entry::parse(d, d.len())?;
+                let previous_actor = self.actor;
+                if let market::Entry::Channel(n) = entry {
                     let pair = |p| {
                         let (v, max) = (word(d, p), word(d, p + 4));
                         (v <= max && (1..=999999).contains(&max)).then_some([v, max])
                     };
-                    self.hp = pair(211);
-                    self.mp = pair(219);
+                    let actor = word(d, 158);
+                    let new_connection = self.actor != Some(actor);
+                    if let (Some(hp), Some(mp)) = (pair(211), pair(219)) {
+                        self.hp = Some(hp);
+                        self.mp = Some(mp);
+                        self.readings = [Some(hp[0]), Some(mp[0])];
+                    } else if new_connection {
+                        self.hp = None;
+                        self.mp = None;
+                        self.readings = [None; 2];
+                    }
                     s.hp = self.hp;
                     s.mp = self.mp;
                     self.battle = Default::default();
-                    let actor = word(d, 158);
-                    if self.actor != Some(actor) {
+                    if let Some(temporary) = self.temporary.take() {
+                        s.identify_session(temporary, actor, t);
+                    }
+                    // A first snapshot identifies this stream. Buffs and
+                    // pets seen on it already are valid for that same role.
+                    // A genuine role change must not inherit the old state.
+                    if new_connection && previous_actor.is_some() {
+                        self.ground.clear();
                         self.pets = Default::default();
                         self.buffs.clear();
+                        self.remind = Default::default();
+                        self.buff_on.clear();
+                        self.durations.clear();
+                        self.assist.combat = 0.;
+                        self.assist.keys = Default::default();
+                        if self.assist.live {
+                            self.assist.keys.server(d);
+                        }
                         self.party_id = None;
                     }
                     self.actor = Some(actor);
@@ -618,18 +556,21 @@ impl State {
                         (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned());
                     self.job = Some(short(d, 201));
                     self.observed = t;
-                    self.revision = self.revision.saturating_add(1);
+                    self.bump_inventory();
                     s.level = Some(d[197]);
                     s.job = Some(short(d, 201));
                     self.level = d[197];
+                    if new_connection {
+                        self.adopt(s, t);
+                    }
+                    s.set_role(self);
                     self.balance = Bag::balance(d, n);
                     self.experience =
                         Some(u64::from_le_bytes(d[230 + n..238 + n].try_into().ok()?));
                     if let Some(xp) = self.experience {
-                        s.reading(self.actor, t, self.level, xp, true);
+                        s.reading(self.ledger_id(), t, self.level, xp, new_connection);
                     }
                     self.announced = 0;
-                    self.changes.clear();
                     self.bag = Bag::snapshot(d, n);
                     if let Some((bag, worn, decoded)) =
                         self.bag.as_ref().and_then(|b| b.gear.counts())
@@ -639,31 +580,26 @@ impl State {
                         s.worn_pieces += worn as u64;
                         s.gear_decoded += decoded as u64;
                     }
-                    s.pet_records += self.pets.observe(d, true, t);
-                    self.pending.clear();
+                    self.observe_pets(s, d, true, t);
                     self.hits.clear();
-                    word(d, 242 + n)
-                } else if d.len() == 103 && d[14..19] == [0; 5] && d[32..36] == [0; 4] {
-                    word(d, 36)
-                } else {
-                    return None;
-                };
-                if word(d, 10) < 255 && map < 1_000_000_000 {
-                    let ch = d[10] + 1;
-                    s.account(self.actor, t, Event::Map(map, d.len() != 103));
+                }
+                if let Some((ch, map)) = entry.context(d) {
+                    s.account(
+                        self.ledger_id(),
+                        t,
+                        Event::Map(map, self.actor != previous_actor),
+                    );
                     self.hits.clear();
-                    self.pending.clear();
-                    self.changes.clear();
                     self.battle.reset_map();
                     self.roster.begin(d, ch, map, t);
                     self.location = Some((ch, map));
                     s.inventory_anchor(
-                        self.actor,
+                        self.ledger_id(),
                         t,
                         self.location,
                         self.balance,
                         self.bag.as_ref(),
-                        d.len() != 103,
+                        self.actor != previous_actor,
                     );
                     s.channel = Some(ch);
                     s.map = Some(map);
@@ -671,7 +607,7 @@ impl State {
             }
             0x7e => self.stat(s, t, d),
             0x72 => {
-                s.pet_records += self.pets.observe(d, false, t);
+                self.observe_pets(s, d, false, t);
                 self.inventory(s, t, d)
             }
             0x7d if d.len() == 4 => {
@@ -687,22 +623,13 @@ impl State {
             }
             0x8b => {
                 if let Some((value, Some(n))) = facts::pickup(d) {
-                    if self.assist.live && s.alerts.len() < 64 {
-                        s.alerts.push_back((value, n.into(), false));
-                    }
-                    s.account(self.actor, t, Event::Item(value, n.into()));
-                    if value / 1_000_000 == 1 && n == 1 {
-                        if self.gear_pick.len() >= 256 {
-                            self.gear_pick.pop_front();
-                        }
-                        self.gear_pick.push_back((t, value));
-                        self.match_gear(s, t)
-                    }
+                    self.pickup(s, t, value, n);
                 }
             }
-            0x3c9 | 0x3d5 if d.len() >= 40 => self
-                .battle
-                .spawn(d, s.active_index(self.actor).filter(|_| !s.totals_only)),
+            0x3c9 | 0x3d5 if d.len() >= 40 => self.battle.spawn(
+                d,
+                s.active_index(self.ledger_id()).filter(|_| !s.totals_only),
+            ),
             0xa7 => {
                 match d.get(2) {
                     Some(13) if d.len() > 8 && d[3] == 1 => self.party_id = Some(word(d, 4)),
@@ -729,7 +656,7 @@ impl State {
                 self.battle.record(&targets, None, false);
                 if self.battle.member(self.actor, word(d, 2)) {
                     m.source = Some((word(d, 2), 0));
-                    s.account(self.actor, t, Event::Action(0, m));
+                    s.account(self.ledger_id(), t, Event::Action(0, m));
                 }
             }
             0x44d if d.len() >= 10 && self.actor != Some(word(d, 6)) => {
@@ -754,7 +681,7 @@ impl State {
                 if self.hits.remove(&id).is_some() {
                     s.kill_updates += 1;
                     if let Some((k, count)) = sample.filter(|(k, count)| {
-                        *count > 0 && mob > 0 && Some(*k) == s.active_index(self.actor)
+                        *count > 0 && mob > 0 && Some(*k) == s.active_index(self.ledger_id())
                     }) {
                         *s.segments[k]
                             .distribution
@@ -764,21 +691,17 @@ impl State {
                             .or_default() += 1;
                     }
                     self.assist.combat = t;
-                    if self.assist.live {
-                        self.death(t, id, false)
-                    }
-                    s.account(self.actor, t, Event::Kill(mob))
+                    self.death(s, t, id, None);
+                    s.account(self.ledger_id(), t, Event::Kill(mob))
                 } else if let Some((_, who)) =
                     self.battle.credit.remove(&id).filter(|&(at, who)| {
                         (0.0..=120.).contains(&(t - at)) && self.battle.member(self.actor, who)
                     })
                 {
                     s.kill_updates += 1;
-                    if self.assist.live {
-                        self.death(t, id, true)
-                    }
+                    self.death(s, t, id, Some(who));
                     s.account(
-                        self.actor,
+                        self.ledger_id(),
                         t,
                         Event::Action(
                             0,
@@ -800,43 +723,8 @@ impl State {
                     && (d[8] == 1 || (1_000_000..10_000_000).contains(&word(d, 21))) =>
             {
                 s.drops += 1;
-                if self.assist.live && d[8] == 0 {
-                    let owner = word(d, 25);
-                    let source = word(d, 42);
-                    let object = word(d, 4);
-                    if owner != 0
-                        && (Some(owner) == self.actor || Some(owner) == self.party_id)
-                        && !(source == 0 && d[29] == 0 && d[62] == 1)
-                        && !self.ground.iter().any(|g| g.object == object)
-                    {
-                        let party = self
-                            .deaths
-                            .iter()
-                            .rev()
-                            .find(|(when, id, _)| {
-                                *id == source && (0.0..=10.).contains(&(t - when))
-                            })
-                            .map(|v| v.2);
-                        if let Some(k) = s.active_index(self.actor) {
-                            let finds = &mut s.segments[k].finds;
-                            if finds.len() < 512 {
-                                finds.push((t, word(d, 21), party));
-                            }
-                        }
-                        if self.ground.len() >= 256 {
-                            self.ground.pop_front();
-                        }
-                        self.ground.push_back(crate::details::Drop {
-                            object,
-                            at: t,
-                            item: word(d, 21),
-                            party,
-                            gone: None,
-                        });
-                        if s.alerts.len() < 64 {
-                            s.alerts.push_back((word(d, 21), 0, party.unwrap_or(false)))
-                        }
-                    }
+                if d[8] == 0 {
+                    self.ground_drop(s, d, t)
                 }
             }
             0x472 if self.assist.live => {
@@ -846,13 +734,20 @@ impl State {
                         .iter_mut()
                         .find(|r| r.object == id && r.gone.is_none())
                     {
+                        row.taker_name = taker.and_then(|who| {
+                            if Some(who) == self.actor {
+                                self.name.clone()
+                            } else {
+                                self.battle.names.get(&who).cloned()
+                            }
+                        });
                         row.gone = Some((
-                            t,
+                            (t * 100.).round_ties_even() / 100.,
                             how,
                             taker.map(|who| {
                                 if Some(who) == self.actor {
                                     "me"
-                                } else if self.battle.member(self.actor, who) {
+                                } else if self.battle.names.contains_key(&who) {
                                     "party"
                                 } else {
                                     "other"
@@ -865,16 +760,18 @@ impl State {
             0x7f => {
                 if let Some((id, ms)) = facts::buff(d) {
                     s.buffs += 1;
-                    if self.assist.live && self.assist.due.len() < 1024 {
-                        self.assist.due.insert(
-                            id,
-                            t + f64::from(ms) / 1000. + if id < 0 { 10. } else { -3. },
-                        );
+                    if id < 0 && self.assist.live {
+                        s.want_item(id.unsigned_abs());
                     }
-                    if id > 0 && self.durations.len() < 1024 {
+                    if self.durations.len() < 1024 || self.durations.contains_key(&id) {
                         self.durations.insert(id, f64::from(ms) / 1000.);
                     }
-                    if self.buffs.len() < 1024 {
+                    if self.buffs.get(&id).is_none_or(|held| held.0 <= t)
+                        && (self.buff_on.len() < 1024 || self.buff_on.contains_key(&id))
+                    {
+                        self.buff_on.insert(id, t);
+                    }
+                    if self.buffs.len() < 1024 || self.buffs.contains_key(&id) {
                         self.buffs.insert(
                             id,
                             (
@@ -886,19 +783,17 @@ impl State {
                     }
                 }
             }
-            0x80 if d.len() >= 129 && d[2..4] == [1, 1] => self.buffs.retain(|id, (_, m, _)| {
-                let keep = !m.iter().zip(&d[5..129]).any(|(a, b)| a & b != 0);
-                if !keep && *id < 0 {
-                    if let Some(at) = self.assist.due.get_mut(id) {
-                        *at = t + 1.
-                    }
-                }
-                keep
-            }),
+            0x80 if d.len() >= 129 && d[2..4] == [1, 1] => {
+                self.buffs.retain(|_, (_, m, _)| {
+                    // Tracker.other requires all of the source's nonempty
+                    // mask. One shared flag must not cancel a paired buff.
+                    m.iter().all(|&v| v == 0) || m.iter().zip(&d[5..129]).any(|(a, b)| a & b != *a)
+                });
+            }
             0x577 | 0x57a => self.opened = (d.len() >= 20 && d[2] == 2).then(|| d.to_vec()),
             0x578 | 0x57b => {
                 let opened = self.opened.take()?;
-                let v = match shop(&opened, d, session, t, self.location, &self.market) {
+                let v = match market::shop(&opened, d, session, t, self.location, &self.market) {
                     Ok(v) => v,
                     Err(reason) => {
                         *s.shop_failures.entry(reason.to_owned()).or_default() += 1;
@@ -918,11 +813,21 @@ impl State {
             }
             _ => {}
         }
+        if matches!(op, 0x7e | 0x7f | 0x80 | 0x3d4 | 0x5f6 | 0x5f7) {
+            self.preserve(s, op);
+        }
         None
     }
 }
 
 impl Stats {
+    // Tracker.prices.want includes buff consumables and uncollected drops.
+    // Queue item IDs only, never dispatch I/O on the packet thread.
+    fn want_item(&mut self, item: u32) {
+        if self.wanted_items.len() < 1024 && (1..1_000_000_000).contains(&item) {
+            self.wanted_items.insert(item);
+        }
+    }
     pub fn protocol_warning(&self) -> bool {
         self.notices >= 30
             && (self.exp_updates.saturating_mul(2) < self.notices || self.kill_updates == 0)
@@ -934,8 +839,10 @@ impl Stats {
         }
     }
     pub fn configured() -> Self {
+        let book = crate::prices::Book::load();
         Self {
-            towns: crate::prices::Book::load().towns(),
+            towns: book.towns(),
+            priced_finds: book.priced_finds(),
             rules: crate::settings::current(),
             ..Self::default()
         }
@@ -963,14 +870,15 @@ fn display_health_and_expiry_are_not_input() {
     actor.assist.pinned.insert(123);
     actor.buffs.insert(123, (121., [0; 124], 100.));
     actor.buffs.insert(-2000001, (120., [0; 124], 40.));
-    assert_eq!(actor.reminders(120., 3), vec![123]);
+    actor.assist.combat = 118.;
+    assert_eq!(actor.reminders(&s, 120., 3), vec![123]);
     assert_eq!(actor.active_buffs(120.).count(), 1);
     let rows: Vec<_> = actor.desktop_buffs(122.).collect();
     assert!(rows.iter().any(|b| b["ending"] == true && b["on"] == 80.));
     assert!(rows
         .iter()
         .any(|b| b["pinned"] == true && b["seconds"] == 0));
-    assert!(actor.reminders(129., 3).is_empty());
+    assert!(actor.reminders(&s, 129., 3).is_empty());
     assert_eq!(actor.desktop_buffs(129.).count(), 1);
 }
 

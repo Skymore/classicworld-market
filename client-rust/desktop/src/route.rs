@@ -2,6 +2,9 @@
 //! from scanner/free_market_metadata.py, WZ 779. No raw frames held here.
 use crate::business::short;
 use std::{sync::Mutex, time::Instant};
+#[path = "scan_motion.rs"]
+mod scan_motion;
+pub use scan_motion::Motion;
 type Point = (i32, i32);
 pub fn movement(d: &[u8]) -> Option<(Point, Point)> {
     position(d).map(|(a, b, _)| (a, b))
@@ -50,6 +53,27 @@ const PORTALS: [i32; 20] = [
 const FLOORS: [i32; 4] = [3, -237, -477, -717];
 const UP: [i32; 3] = [415, 416, 596];
 const DOWN: [i32; 3] = [1475, 1294, 1295];
+const UP_TO: [i32; 3] = [416, 596, 595];
+const DOWN_TO: [i32; 3] = [1475, 1475, 1294];
+fn floor(y: i32) -> Option<usize> {
+    FLOORS.iter().position(|v| y.abs_diff(*v) <= 70)
+}
+fn target_floor(target: u8) -> Option<usize> {
+    Some(match target {
+        1..=6 => 0,
+        7..=12 => 1,
+        13..=16 => 2,
+        17..=20 => 3,
+        _ => return None,
+    })
+}
+fn exit(room: u8) -> Option<Point> {
+    match room {
+        7..=12 | 17..=20 => Some((50, 1421)),
+        1..=6 | 13..=16 => Some((793, 33)),
+        _ => None,
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Left,
@@ -59,72 +83,94 @@ pub enum Step {
     Climb,
     Drop,
 }
-pub fn next(room: u8, target: u8, (x, y): Point) -> Option<Step> {
-    if !(1..=20).contains(&target) {
-        return None;
-    }
+fn goal(room: u8, target: u8, (x, y): Point) -> Option<(Step, i32)> {
+    let destination = target_floor(target)?;
     if room == target {
-        return Some(Step::Scan);
+        return Some((Step::Scan, x));
     }
     let goal = if room == 0 {
-        let level = FLOORS.iter().position(|v| (y - v).abs() <= 55)?;
-        let floor = match target {
-            1..=6 => 0,
-            7..=12 => 1,
-            13..=16 => 2,
-            _ => 3,
-        };
-        match level.cmp(&floor) {
+        let level = floor(y)?;
+        match level.cmp(&destination) {
             std::cmp::Ordering::Less => UP[level],
             std::cmp::Ordering::Greater => DOWN[level - 1],
             _ => PORTALS[target as usize - 1],
         }
     } else {
         // Any supported room can be exited to the entrance when resuming a different room.
-        if room > 20 {
-            return None;
-        }
-        let (px, py) = if matches!(room,7..=12|17..=20) {
-            (50, 1421)
-        } else {
-            (793, 33)
-        };
+        let (px, py) = exit(room)?;
         if y > py + 16 {
             if px != 50 || y > 1533 {
                 return None;
             }
-            return Some(if (x + 45).abs() <= 10 {
-                Step::Climb
-            } else if x < -45 {
-                Step::Right
-            } else {
-                Step::Left
-            });
+            return Some((
+                if (x + 45).abs() <= 10 {
+                    Step::Climb
+                } else if x < -45 {
+                    Step::Right
+                } else {
+                    Step::Left
+                },
+                -45,
+            ));
         }
-        if y < py - 16 {
-            if px == 50 && (x - px).abs() > 10 {
-                return Some(if x < px { Step::Right } else { Step::Left });
+        // room_viewpoint.py aligns above out00 before a drop in 7..11.
+        // Other rooms drop first, then use the actual landing to decide
+        // whether the low-spawn ladder is needed (including room 12).
+        let raised = (7..=11).contains(&room);
+        if y < py - if raised { 16 } else { 45 } {
+            if raised && (x - px).abs() > 10 {
+                return Some((if x < px { Step::Right } else { Step::Left }, px));
             }
-            return Some(Step::Drop);
+            return Some((Step::Drop, x));
         }
         px
     };
-    Some(if (x - goal).abs() <= 12 {
-        Step::Portal
-    } else if x < goal {
-        Step::Right
-    } else {
-        Step::Left
-    })
+    Some((
+        if (x - goal).abs() <= 10 {
+            Step::Portal
+        } else if x < goal {
+            Step::Right
+        } else {
+            Step::Left
+        },
+        goal,
+    ))
+}
+pub fn next(room: u8, target: u8, at: Point) -> Option<Step> {
+    goal(room, target, at).map(|p| p.0)
+}
+pub fn distance(room: u8, target: u8, at: Point, step: Step) -> Option<f64> {
+    let (current, x) = goal(room, target, at)?;
+    (current == step && matches!(step, Step::Left | Step::Right))
+        .then_some(f64::from(at.0.abs_diff(x)))
 }
 fn jump(previous: Point, start: Point) -> bool {
     let near = |(x, y): Point, a: i32, b: i32| (x - a).abs() <= 32 && (y - b).abs() <= 20;
     (0..3).any(|i| {
-        near(previous, UP[i], FLOORS[i]) && near(start, [416, 596, 595][i], FLOORS[i + 1])
-            || near(previous, DOWN[i], FLOORS[i + 1])
-                && near(start, [1475, 1475, 1294][i], FLOORS[i])
+        near(previous, UP[i], FLOORS[i]) && near(start, UP_TO[i], FLOORS[i + 1])
+            || near(previous, DOWN[i], FLOORS[i + 1]) && near(start, DOWN_TO[i], FLOORS[i])
     })
 }
+/// Snapshot taken after re-identifying a stall and immediately before the
+/// opening click. A bare list count cannot attest to a particular visit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    epoch: u64,
+    openings: u64,
+    shops: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visitor {
+    Open,
+    Closed,
+}
+#[derive(Default)]
+struct Signal {
+    openings: u64,
+    pending: Option<u64>,
+    state: Option<Visitor>,
+}
+
 #[derive(Default)]
 pub struct Track {
     pub listening: bool,
@@ -133,6 +179,7 @@ pub struct Track {
     pub place: Option<(u8, u8)>,
     pub pos: Option<(Point, Instant)>,
     pub shops: u64,
+    signal: Signal,
     pub listing: serde_json::Value,
     pub bag: serde_json::Value,
     pub fault: bool,
@@ -140,18 +187,108 @@ pub struct Track {
     pub grounded: bool,
     pub idle: bool,
     pub epoch: u64,
+    /// A local portal can start another map epoch without a fresh session.
+    /// Only a validated channel entry in a new stream completes a switch.
+    pub channel_epoch: u64,
     pub last: Option<Instant>,
 }
 pub type Feed = Mutex<Track>;
+// Receipt scope in scanner/shop_visit_signal.py is deliberately narrower
+// than decode_shops.py. A category-6 slot through 999 remains a valid
+// observation, but slots above 200 must use visual visitor confirmation.
+fn receipt_rows(d: &[u8], listing: &serde_json::Value) -> bool {
+    if d.len() < 8 || d[2..6] != [0; 4] || listing["complete"] != true {
+        return false;
+    }
+    let count = usize::from(short(d, 6));
+    if count > 200 || count == 0 && d.len() != 8 {
+        return false;
+    }
+    listing["items"].as_array().is_some_and(|rows| {
+        rows.len() == count
+            && rows
+                .iter()
+                .all(|r| r["slot"].as_u64().is_some_and(|s| (1..=200).contains(&s)))
+    })
+}
 impl Track {
-    pub fn enter(&mut self, session: &str, place: Option<(u8, u32)>) {
+    pub fn ticket(&self) -> Ticket {
+        Ticket {
+            epoch: self.epoch,
+            openings: self.signal.openings,
+            shops: self.shops,
+        }
+    }
+    /// The parser and disk queue already validated the open/list pair when
+    /// shops advanced. Only the visitor family with a recorded exact close
+    /// acknowledgement can bypass the normal visual closing path.
+    pub fn shop_signal(&mut self, d: &[u8]) {
+        if d.len() < 2 {
+            return;
+        }
+        let op = u16::from_le_bytes([d[0], d[1]]);
+        let s = &mut self.signal;
+        match op {
+            0x577 | 0x57a => {
+                if d == [0x7a, 0x05, 0x03, 0, 0, 0, 0, 0, 0, 0] {
+                    if s.state == Some(Visitor::Open) && !self.listing.is_null() {
+                        s.state = Some(Visitor::Closed);
+                    } else if s.state != Some(Visitor::Closed) {
+                        s.state = None;
+                    }
+                } else {
+                    s.state = None;
+                }
+                s.pending = None;
+                self.listing = serde_json::Value::Null;
+                if d.len() >= 20 && d[2] == 2 {
+                    let n = usize::from(u16::from_le_bytes([d[18], d[19]]));
+                    if (1..=256).contains(&n) && d.len() >= 20 + n {
+                        s.openings += 1;
+                        if op == 0x57a {
+                            s.pending = Some(self.shops);
+                        }
+                    }
+                }
+            }
+            0x578 | 0x57b => {
+                let prior = s.pending.take();
+                s.state = (op == 0x57b
+                    && prior.is_some_and(|n| n + 1 == self.shops)
+                    && receipt_rows(d, &self.listing))
+                .then_some(Visitor::Open);
+            }
+            _ => (),
+        }
+    }
+    pub fn visitor(&self, t: Ticket) -> crate::Result<Option<Visitor>> {
+        if self.fault || self.place.is_none() || self.epoch != t.epoch {
+            return Err("进店期间地图或连接发生变化".into());
+        }
+        if self.shops > t.shops + 1 || self.signal.openings > t.openings + 1 {
+            return Err("同一访问出现多份店铺回执".into());
+        }
+        if self.shops != t.shops + 1 || self.signal.openings != t.openings + 1 {
+            return Ok(None);
+        }
+        Ok(self
+            .signal
+            .state
+            .filter(|state| *state == Visitor::Closed || !self.listing.is_null()))
+    }
+    pub fn enter(&mut self, session: &str, place: Option<(u8, u32)>, channel_entry: bool) {
+        self.epoch += 1;
         if self.session.as_deref() != Some(session) {
+            if channel_entry && place.is_some() {
+                self.channel_epoch = self.epoch;
+            }
             self.keys = Default::default()
         }
-        self.epoch += 1;
+        self.signal = Signal::default();
         self.listing = serde_json::Value::Null;
         self.bag = serde_json::Value::Null;
         self.idle = false;
+        self.grounded = false;
         self.session = Some(session.to_owned());
         self.pos = None;
         self.place = place.and_then(|(ch, map)| {
@@ -165,13 +302,20 @@ impl Track {
     pub fn matches(&self, name: &str) -> bool {
         self.session.as_deref() == Some(name)
     }
+    pub fn lost(&self) -> bool {
+        self.session.is_none()
+    }
     pub fn invalidate(&mut self, name: &str) {
         if self.session.as_deref() == Some(name) {
             self.session = None;
+            self.signal = Signal::default();
             self.listing = serde_json::Value::Null;
             self.bag = serde_json::Value::Null;
             self.place = None;
             self.pos = None;
+            self.grounded = false;
+            self.idle = false;
+            self.last = None;
         }
     }
     pub fn position(&mut self, name: &str, data: &[u8]) {
@@ -196,6 +340,150 @@ impl Track {
 mod tests {
     use super::*;
     #[test]
+    fn historical_visitor_receipts() -> crate::Result<()> {
+        use crate::business::{State, Stats};
+        use std::io::{BufRead, BufReader, Read};
+        let Some(reference) = std::env::var_os("ONEBANANA_VISITOR_SAMPLES") else {
+            return Ok(());
+        };
+        let files: Vec<(String, u64, usize, usize)> =
+            serde_json::from_slice(&std::fs::read(reference)?)?;
+        let mut totals = (0, 0);
+        for (file, limit, expected_open, expected_close) in files {
+            let raw = flate2::read::MultiGzDecoder::new(std::fs::File::open(file)?).take(limit);
+            let mut sessions = std::collections::HashMap::<String, (State, Track)>::new();
+            let mut stats = Stats::totals();
+            let (mut opened, mut closed) = (0, 0);
+            for line in BufReader::new(raw).split(b'\n') {
+                let Ok(row) = serde_json::from_slice::<serde_json::Value>(&line?) else {
+                    continue;
+                };
+                if row["c"] == 1 || row["c"] == true {
+                    continue;
+                }
+                let (Some(name), Some(time), Some(body)) =
+                    (row["s"].as_str(), row["t"].as_f64(), row["h"].as_str())
+                else {
+                    continue;
+                };
+                if name.is_empty() || body.len() < 4 {
+                    continue;
+                }
+                let mut d = hex::decode(body)?;
+                let op = crate::business::normalize(
+                    short(&d, 0),
+                    time,
+                    row["n"].as_u64().unwrap_or(0) as usize,
+                    false,
+                );
+                if matches!(op, 0x1a6 | 0x1a9) {
+                    sessions.remove(name);
+                    continue;
+                }
+                if !matches!(op, 0x577 | 0x578 | 0x57a | 0x57b) {
+                    continue;
+                }
+                d[..2].copy_from_slice(&op.to_le_bytes());
+                let (state, track) = sessions.entry(name.into()).or_default();
+                let was = track.signal.state;
+                // Emulate the successful queue branch in live.rs in memory
+                // only. No network calls, private payloads or disk writes.
+                if let Some(packet) = state.server(&mut stats, name, time, &d) {
+                    track.listing = packet;
+                    track.shops += 1;
+                }
+                track.shop_signal(&d);
+                opened += usize::from(op == 0x57b && track.signal.state == Some(Visitor::Open));
+                closed += usize::from(
+                    was == Some(Visitor::Open) && track.signal.state == Some(Visitor::Closed),
+                );
+            }
+            assert_eq!((opened, closed), (expected_open, expected_close));
+            totals.0 += opened;
+            totals.1 += closed;
+        }
+        eprintln!("historical visitors open={} closed={}", totals.0, totals.1);
+        assert!(totals.0 > 0);
+        Ok(())
+    }
+    fn open(t: &mut Track, family: u8) {
+        let mut d = vec![0; 21];
+        d[..3].copy_from_slice(&[family, 5, 2]);
+        d[18] = 1;
+        d[20] = 65;
+        t.shop_signal(&d);
+    }
+    fn save(t: &mut Track, family: u8) {
+        t.shops += 1;
+        t.listing = serde_json::json!({"complete":true,"items":[]});
+        t.shop_signal(&[family + 1, 5, 0, 0, 0, 0, 0, 0]);
+    }
+    #[test]
+    fn special_slots_still_upload_but_cannot_trigger_escape() {
+        let mut t = Track::default();
+        open(&mut t, 0x7a);
+        t.shops = 1;
+        t.listing = serde_json::json!({"complete":true,"items":[{"category":6,"slot":201}]});
+        t.shop_signal(&[0x7b, 5, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(t.signal.state, None);
+        assert_eq!(t.listing["items"][0]["slot"], 201);
+        assert!(!receipt_rows(
+            &[0x7b, 5, 0, 0, 0, 0, 0, 0, 0],
+            &serde_json::json!({"complete":true,"items":[]})
+        ));
+    }
+    #[test]
+    fn ticket_requires_a_new_saved_pair_and_exact_close_in_one_epoch() -> crate::Result<()> {
+        let mut t = Track::default();
+        t.enter("a", Some((1, 80002002)), true);
+        let ticket = t.ticket();
+        open(&mut t, 0x7a);
+        assert_eq!(t.visitor(ticket)?, None);
+        save(&mut t, 0x7a);
+        assert_eq!(t.visitor(ticket)?, Some(Visitor::Open));
+        let closed = [0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0];
+        t.shop_signal(&closed);
+        t.shop_signal(&closed);
+        assert_eq!(t.visitor(ticket)?, Some(Visitor::Closed));
+        assert_eq!(t.visitor(t.ticket())?, None);
+        open(&mut t, 0x7a);
+        assert!(t.visitor(ticket).is_err());
+        t.enter("b", Some((1, 80002002)), true);
+        assert!(t.visitor(ticket).is_err());
+        Ok(())
+    }
+    #[test]
+    fn gap_wrong_family_and_unpaired_events_cannot_acknowledge_a_visit() -> crate::Result<()> {
+        let mut t = Track::default();
+        t.enter("a", Some((1, 80002002)), true);
+        for family in [0x77, 0x7a] {
+            let ticket = t.ticket();
+            open(&mut t, family);
+            t.shop_signal(&[family + 1, 5]);
+            assert_eq!(t.visitor(ticket)?, None);
+            let ticket = t.ticket();
+            open(&mut t, family);
+            save(&mut t, family);
+            if family == 0x7a {
+                t.listing = serde_json::Value::Null;
+            }
+            t.shop_signal(&[0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(t.visitor(ticket)?, None);
+        }
+        for d in [
+            &[0x7a, 5, 3][..],
+            &[0x7a, 5, 3, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0x7b, 5][..],
+        ] {
+            let ticket = t.ticket();
+            open(&mut t, 0x7a);
+            save(&mut t, 0x7a);
+            t.shop_signal(d);
+            assert_eq!(t.visitor(ticket)?, None);
+        }
+        Ok(())
+    }
+    #[test]
     fn verified_fragment_and_trailer() {
         let mut data = vec![0; 57];
         data[24] = 1;
@@ -210,6 +498,20 @@ mod tests {
         data[47] = 17;
         data[26] = 255;
         assert!(movement(&data).is_none())
+    }
+    #[test]
+    fn ordinary_map_changes_cannot_prove_a_new_channel() {
+        let mut t = Track::default();
+        t.enter("a", Some((1, 80002002)), true);
+        let first = t.channel_epoch;
+        t.enter("a", Some((1, 80002000)), false);
+        t.enter("a", Some((1, 80002005)), true);
+        assert!(t.epoch > first);
+        assert_eq!(t.channel_epoch, first);
+        t.enter("b", Some((2, 80002005)), false);
+        assert_eq!(t.channel_epoch, first);
+        t.enter("c", Some((2, 80002005)), true);
+        assert!(t.channel_epoch > first);
     }
     #[test]
     fn all_portals_and_wrong_room() {
@@ -239,6 +541,13 @@ mod tests {
         assert_eq!(next(20, 1, (50, 1421)), Some(Step::Portal));
         assert_eq!(next(12, 13, (-45, 1513)), Some(Step::Climb));
         assert_eq!(next(7, 8, (50, 1200)), Some(Step::Drop));
+        assert_eq!(next(7, 8, (0, 1200)), Some(Step::Right));
+        assert_eq!(next(12, 8, (0, 1200)), Some(Step::Drop));
+        assert_eq!(next(17, 8, (0, 1200)), Some(Step::Drop));
+        assert_eq!(next(17, 8, (50, 1392)), Some(Step::Portal));
+        assert_eq!(next(1, 8, (0, 0)), Some(Step::Right));
+        assert_eq!(next(0, 1, (514, 3)), Some(Step::Portal));
+        assert_eq!(next(0, 1, (513, 3)), Some(Step::Right));
         assert_eq!(next(7, 8, (50, 1700)), None);
         assert!(jump((415, 3), (416, -237)));
         assert!(!jump((415, 3), (415, -717)));

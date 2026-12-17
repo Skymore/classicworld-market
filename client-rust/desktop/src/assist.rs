@@ -1,7 +1,12 @@
-//! Buff and recovery decisions are pure with respect to the desktop.
-//! Only explicitly armed live UI sessions can reach the input adapter.
-use crate::{bindings::Bindings, inventory::Bag, settings::Settings};
-use std::collections::{BTreeMap, BTreeSet};
+//! Read-only buff and recovery observations. Since 2026-11-12 the desktop
+//! never sends a key for buffs or potions, including with legacy settings.
+//! The previous decision rules only run in isolated regression tests.
+use crate::bindings::Bindings;
+#[cfg(test)]
+use crate::{inventory::Bag, settings::Settings};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 pub const POTIONS: &[(u32, [u32; 4], &str)] = include!(concat!(env!("OUT_DIR"), "/potions.rs"));
 const SKILLS: &[(i32, &str, bool)] = include!(concat!(env!("OUT_DIR"), "/skills.rs"));
 pub fn name(id: i32) -> String {
@@ -24,14 +29,23 @@ pub struct Assist {
     pub live: bool,
     pub last_frame: f64,
     pub combat: f64,
+    #[cfg(test)]
     pub cast: BTreeSet<i32>,
+    #[cfg(test)]
     pub due: BTreeMap<i32, f64>,
     pub max_loss: [u32; 2],
     pub history: [u32; 2],
+    pub pin_last: Option<(u32, u32, f64)>,
+    pub pin_refresh: f64,
+    pub pin_imported: bool,
     pub pinned: BTreeSet<i32>,
+    pub pin_totals: std::collections::BTreeMap<i32, f64>,
     rise: [f64; 2],
+    #[cfg(test)]
     pressed: [f64; 2],
+    #[cfg(test)]
     last: f64,
+    #[cfg(test)]
     tried: BTreeMap<i32, (f64, f64)>,
 }
 impl Assist {
@@ -46,15 +60,26 @@ impl Assist {
             }
         }
     }
+    pub fn danger(&self, max: u32) -> u32 {
+        let worst = f64::from(self.max_loss[0].max(self.history[0]));
+        let share = 0.4 * f64::from(max);
+        let threshold = if worst > 0. {
+            f64::from(max).min(worst.max((1.5 * worst).min(share)))
+        } else {
+            share
+        };
+        threshold.round_ties_even() as u32
+    }
     pub fn new_map(&mut self) {
         self.max_loss = [0; 2];
         self.history = [0; 2];
+        self.pin_last = None;
+        self.pin_refresh = 0.;
         self.pinned.clear();
-        self.combat = 0.;
-        self.cast.clear();
-        self.due.clear();
-        self.tried.clear()
+        self.pin_totals.clear();
+        // Combat and active buffs survive an ordinary portal crossing.
     }
+    #[cfg(test)]
     fn potion(&self, k: usize, v: [u32; 2], bags: &BTreeMap<u32, u64>) -> Option<(i32, u8)> {
         let [value, top] = v;
         if top == 0 {
@@ -97,6 +122,7 @@ impl Assist {
         let ((_, gain), id, key) = best?;
         (value < danger || gain <= max - value).then_some((id, key))
     }
+    #[cfg(test)]
     pub fn decide(
         &mut self,
         t: f64,
@@ -126,7 +152,9 @@ impl Assist {
             return None;
         }
         for id in &self.pinned {
-            if bindings.skills.contains_key(id) {
+            // A previously pinned consumable is never assumed expired
+            // until we have observed this particular buff on the character.
+            if *id > 0 && bindings.skills.contains_key(id) {
                 self.due.entry(*id).or_insert(0.);
             }
         }
@@ -163,59 +191,6 @@ impl Assist {
         Some((id, bindings.skills[&id]))
     }
 }
-pub fn press(scan: u8) -> crate::Result<()> {
-    use std::sync::{
-        mpsc::{self, SyncSender},
-        LazyLock,
-    };
-    // One release worker for this process. Never start a new thread per key.
-    static RELEASE: LazyLock<SyncSender<(usize, usize, isize)>> = LazyLock::new(|| {
-        let (tx, rx) = mpsc::sync_channel::<(usize, usize, isize)>(1);
-        std::thread::spawn(move || {
-            for (target, vk, param) in rx {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                unsafe {
-                    PostMessageW(target as _, WM_KEYUP, vk, param | 0xc0000000);
-                }
-            }
-        });
-        tx
-    });
-    use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
-    if crate::live::game_pids()?.len() != 1 {
-        return Err("需要唯一游戏进程".into());
-    }
-    let hwnd = crate::scanner::foreground()?;
-    // No global SendInput or focus changes. A release goes to the original
-    // target even if focus changes between down and up.
-    unsafe {
-        if [VK_F12, VK_CONTROL, VK_MENU, VK_SHIFT]
-            .iter()
-            .any(|v| GetAsyncKeyState((*v).into()) < 0)
-        {
-            return Err("按键已暂停".into());
-        }
-        let ext = matches!(scan,71..=73|75|77|79..=83);
-        let key = MapVirtualKeyW(
-            u32::from(scan) | if ext { 0xe000 } else { 0 },
-            MAPVK_VSC_TO_VK,
-        );
-        let param = 1 | ((scan as isize) << 16) | if ext { 1 << 24 } else { 0 };
-        if key == 0
-            || GetForegroundWindow() != hwnd
-            || PostMessageW(hwnd, WM_KEYDOWN, key as usize, param) == 0
-        {
-            return Err("按键不可用".into());
-        }
-        if RELEASE
-            .try_send((hwnd as usize, key as usize, param))
-            .is_err()
-        {
-            PostMessageW(hwnd, WM_KEYUP, key as usize, param | 0xc0000000);
-        }
-    }
-    Ok(())
-}
 #[test]
 fn potion_priority_and_skill_cooldown() {
     let mut a = Assist::default();
@@ -249,4 +224,19 @@ fn potion_priority_and_skill_cooldown() {
     assert!(a.decide(100., &cfg, v, None, false).is_none());
     assert_eq!(a.decide(100., &cfg, v, None, true), Some((1001, 4)));
     assert!(a.decide(101., &cfg, v, None, true).is_none());
+}
+
+#[test]
+fn danger_uses_the_current_maps_largest_hit_with_share_and_cap() {
+    let mut a = Assist::default();
+    assert_eq!(a.danger(2000), 800);
+    a.max_loss[0] = 480;
+    assert_eq!(a.danger(2000), 720);
+    a.history[0] = 700;
+    assert_eq!(a.danger(2000), 800);
+    a.history[0] = 900;
+    assert_eq!(a.danger(2000), 900);
+    assert_eq!(a.danger(700), 700);
+    a.new_map();
+    assert_eq!(a.danger(2000), 800);
 }

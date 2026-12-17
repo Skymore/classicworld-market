@@ -26,18 +26,34 @@ impl Drop for Lib {
     }
 }
 pub fn rows(path: &Path) -> Result<Vec<serde_json::Value>> {
+    read(path, false)
+}
+pub fn shares(path: &Path) -> Result<Vec<serde_json::Value>> {
+    read(path, true)
+}
+fn read(path: &Path, shares: bool) -> Result<Vec<serde_json::Value>> {
+    let name = if shares {
+        "sync.sqlite"
+    } else {
+        "history.sqlite"
+    };
+    let query = if shares {
+        c"SELECT id,url FROM shares ORDER BY created_at"
+    } else {
+        c"SELECT summary FROM runs"
+    };
     let path = path.canonicalize()?;
     let local = path
         .to_str()
         .and_then(|s| s.strip_prefix(r"\\?\"))
         .filter(|s| s.as_bytes().get(1) == Some(&b':'))
         .ok_or("请选择本地客户端历史库")?;
-    if path.file_name().is_none_or(|p| p != "history.sqlite") {
-        return Err("请选择 history.sqlite".into());
+    if path.file_name().is_none_or(|p| p != name) {
+        return Err(format!("请选择 {name}").into());
     }
     for suffix in ["-wal", "-journal", "-shm"] {
         if path
-            .with_file_name(format!("history.sqlite{suffix}"))
+            .with_file_name(format!("{name}{suffix}"))
             .try_exists()?
         {
             return Err("存在活动日志，请在旧客户端正常关闭后重试".into());
@@ -97,15 +113,7 @@ pub fn rows(path: &Path) -> Result<Vec<serde_json::Value>> {
             return Err("无法只读打开历史库".into());
         }
         let mut stmt = null_mut();
-        if prepare(
-            db,
-            c"SELECT summary FROM runs".as_ptr(),
-            -1,
-            &mut stmt,
-            null_mut(),
-        ) != 0
-            || stmt.is_null()
-        {
+        if prepare(db, query.as_ptr(), -1, &mut stmt, null_mut()) != 0 || stmt.is_null() {
             return Err("旧库没有 runs.summary".into());
         }
         let _stmt = Guard(stmt, finalize);
@@ -125,12 +133,33 @@ pub fn rows(path: &Path) -> Result<Vec<serde_json::Value>> {
             if total > 64 * 1024 * 1024 {
                 return Err("历史数据超过上限".into());
             }
-            let value: serde_json::Value =
-                serde_json::from_slice(std::slice::from_raw_parts(ptr, n as usize))?;
-            if !value.is_object() {
-                return Err("无效记录".into());
+            if shares {
+                if n > 128 {
+                    continue;
+                }
+                let Ok(id) = std::str::from_utf8(std::slice::from_raw_parts(ptr, n as usize))
+                else {
+                    continue;
+                };
+                let id = id.to_string();
+                let url = text(stmt, 1);
+                let len = size(stmt, 1);
+                if url.is_null() || !(1..=256).contains(&len) {
+                    continue;
+                }
+                let Ok(url) = std::str::from_utf8(std::slice::from_raw_parts(url, len as usize))
+                else {
+                    continue;
+                };
+                out.push(serde_json::json!({"id":id,"url":url}));
+                continue;
             }
-            out.push(value)
+            // A malformed summary does not hide unrelated saved sessions.
+            if let Ok(value @ serde_json::Value::Object(_)) =
+                serde_json::from_slice(std::slice::from_raw_parts(ptr, n as usize))
+            {
+                out.push(value)
+            }
         }
     }
     if stamp != path.metadata()?.modified()? {

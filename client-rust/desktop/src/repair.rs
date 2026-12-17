@@ -311,7 +311,7 @@ impl Index {
         }
     }
 }
-fn files(folder: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn files(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut rows = BTreeMap::new();
     if !folder.try_exists()? {
         return Ok(vec![]);
@@ -374,6 +374,15 @@ fn item_id(v: &Value) -> Option<u32> {
     u32::try_from(v["item_id"].as_u64()?).ok()
 }
 fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
+    // ReplayTracker.snapshot: the legacy row (including an empty/missing
+    // list before exclusions were introduced) owns its accounting policy.
+    // Today's manual prices remain valid but its exclusion toggle does not.
+    let original = crate::ledger::Segment {
+        excluded: Some(crate::ledger::Exclusions::default()),
+        ..Default::default()
+    };
+    let prices = book.for_record(&original);
+    let book = &prices;
     let mut loot = r["item_value"].as_f64().unwrap_or(0.);
     let mut cost = r["consume_cost"].as_f64().unwrap_or(0.);
     let mut basic = 0.;
@@ -391,13 +400,7 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
                 *total += row[field].as_f64().unwrap_or(0.);
                 continue;
             };
-            if row["excluded"] == true
-                || excluded.contains(&json!(id))
-                || book
-                    .rules
-                    .override_for(id, used)
-                    .is_some_and(|v| v.1 == "不计入")
-            {
+            if row["excluded"] == true || excluded.contains(&json!(id)) {
                 row[field] = 0.into();
                 row["excluded"] = true.into();
                 continue;
@@ -447,13 +450,8 @@ fn reprice(r: &mut Value, book: &Book, report: &mut Report) {
         }
     }
     let hours = r["active_seconds"].as_f64().unwrap_or(0.) / 3600.;
-    let net = r["mesos"].as_f64().unwrap_or(0.) + loot
-        - cost
-        - if book.rules.count_mesos_spent {
-            r["mesos_spent"].as_f64().unwrap_or(0.)
-        } else {
-            0.
-        };
+    let net =
+        r["mesos"].as_f64().unwrap_or(0.) + loot - cost - r["mesos_spent"].as_f64().unwrap_or(0.);
     for (k, v) in [
         ("item_value", loot),
         ("consume_cost", cost),
@@ -938,7 +936,15 @@ fn align_and_explain(rows: &mut [Value], index: &Index, s: &Stats, report: &mut 
         }
     }
 }
-pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) -> Result<String> {
+pub fn process(db: &Path, save: bool, progress: impl FnMut(String) -> bool) -> Result<String> {
+    process_at(db, save, None, progress)
+}
+pub(crate) fn process_at(
+    db: &Path,
+    save: bool,
+    target: Option<&Path>,
+    mut progress: impl FnMut(String) -> bool,
+) -> Result<String> {
     let base = db.parent().ok_or("历史目录缺失")?;
     let mut rows = crate::legacy::rows(db)?;
     if rows.is_empty() {
@@ -954,7 +960,9 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     let paths = files(&base.join("frames"))?;
     let mut stats = Stats::totals();
     stats.towns = book.towns();
+    stats.priced_finds = book.priced_finds();
     stats.saved_clock = true;
+    std::sync::Arc::make_mut(&mut stats.rules).exclude_enabled = false;
     crate::replay::run_files(&paths, &mut stats, &mut progress, Some(&mut index))?;
     let mut report = Report {
         history: rows.len(),
@@ -972,13 +980,16 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
     if !progress("正在写入独立修复结果".into()) {
         return Err("已取消".into());
     }
-    let dir = crate::home()?.join("history");
-    fs::create_dir_all(&dir)?;
-    let dest = dir.join(format!(
-        "repaired-{}-{}.json",
-        crate::now(),
-        std::process::id()
-    ));
+    let dest = if let Some(p) = target {
+        p.to_owned()
+    } else {
+        crate::home()?.join("history").join(format!(
+            "repaired-{}-{}.json",
+            crate::now(),
+            std::process::id()
+        ))
+    };
+    fs::create_dir_all(dest.parent().ok_or("无效的本机历史目录")?)?;
     let temp = dest.with_extension("part");
     let mut f = fs::File::create_new(&temp)?;
     let result = (|| -> Result<()> {
@@ -1012,6 +1023,8 @@ pub fn process(db: &Path, save: bool, mut progress: impl FnMut(String) -> bool) 
         rows.len(),report.matched,report.restored,report.rebuilt,report.equal_totals,report.review_only,report.uncovered,report.gear_rows,report.files,report.rejected,dest.display()))
 }
 
+#[cfg(test)]
+mod equipment_regression;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,6 +1216,20 @@ mod tests {
             assert_eq!(report.boundary, count - expected);
             assert_eq!(rows[0]["exp"], 12);
         }
+    }
+    #[test]
+    fn repricing_does_not_apply_later_exclusions_or_erase_recorded_spending() {
+        let mut book = Book::default();
+        let rules = std::sync::Arc::make_mut(&mut book.rules);
+        rules.exclude_enabled = true;
+        rules.exclude_loot.insert(2020027);
+        rules.count_mesos_spent = false;
+        let mut report = Report::default();
+        let mut row = json!({"mesos":1000,"mesos_spent":100,"active_seconds":60,"loot":[{"item_id":2020027,"quantity":2}]});
+        reprice(&mut row, &book, &mut report);
+        assert_eq!(row["net"], 2400);
+        assert_eq!(row["item_value"], 1500);
+        assert!(book.rules.exclude_enabled);
     }
     #[test]
     fn strict_start_evidence_and_preserved_exclusions() {

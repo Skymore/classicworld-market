@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Meter {
     #[serde(skip)]
     pub source: Option<(u32, u32)>,
+    // A decoded zero-target attack is known zero. Without any decoded
+    // attack the original UI reports no damage reading.
+    pub measured: bool,
+    pub party_measured: bool,
     pub damage: u64,
     pub hits: u64,
     pub attacks: u64,
@@ -23,6 +27,8 @@ pub struct Meter {
 }
 impl Meter {
     pub fn merge(&mut self, v: Self) {
+        self.measured |= v.measured;
+        self.party_measured |= v.party_measured;
         macro_rules! sum{($($k:ident),*)=>{$(self.$k=self.$k.saturating_add(v.$k);)*}}
         sum!(
             damage,
@@ -57,9 +63,17 @@ impl Battle {
         if d.len() == 16 && d[2..4] == [0x2a, 1] && word(d, 8) == 3 {
             if let Some(ch) = self.party.get_mut(&word(d, 4)) {
                 *ch = word(d, 12) as i32;
+                return;
             }
         }
+        if matches!(d.get(2), Some(3 | 0x22)) {
+            return;
+        }
         if !matches!(d.get(2), Some(13 | 16 | 19)) {
+            // As in Tracker.party_update, a partial/unknown membership
+            // event invalidates attribution until a fresh PartyInfo.
+            self.party.clear();
+            self.names.clear();
             return;
         }
         let mut names = HashMap::new();
@@ -232,6 +246,8 @@ pub fn attack(d: &[u8], own: bool, targets: &mut Targets) -> Option<Meter> {
     }
     let mut m = Meter {
         attacks: u64::from(own),
+        measured: own,
+        party_measured: !own,
         ..Default::default()
     };
     for _ in 0..n {

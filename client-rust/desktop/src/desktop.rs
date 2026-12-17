@@ -11,12 +11,15 @@ struct Shell {
     started: Option<f64>,
     events: VecDeque<Value>,
     windows: Vec<Value>,
+    selected: Option<(usize, u32)>,
     scan_status: String,
+    terminal: Option<&'static str>,
     paused: bool,
     last: usize,
     diagnostics: Value,
     calibration: Value,
     calibrating: bool,
+    hotkey_errors: Option<Value>,
 }
 thread_local! {static SHELL:RefCell<Shell>=RefCell::new(Shell::default());}
 static LIVE: Mutex<Option<std::sync::Arc<Value>>> = Mutex::new(None);
@@ -51,18 +54,22 @@ pub fn refresh_pending() {
                 && f.file_type().is_ok_and(|t| t.is_file())
         })
         .count();
-    let mut c = COUNTS.lock().unwrap();
-    *c = Scans {
-        pending: n,
-        ..Default::default()
-    };
+    COUNTS.lock().unwrap().pending = n;
+}
+impl Scans {
+    fn observed(&mut self, items: usize, t: f64) {
+        self.pending += 1;
+        self.shops += 1;
+        self.items += items;
+        self.last = Some(t);
+    }
 }
 pub fn queued(items: usize, t: f64) {
-    let mut c = COUNTS.lock().unwrap();
-    c.pending += 1;
-    c.shops += 1;
-    c.items += items;
-    c.last = Some(t)
+    COUNTS.lock().unwrap().observed(items, t)
+}
+pub fn started() {
+    SHELL.with_borrow_mut(|s| s.started = Some(crate::now()));
+    refresh_pending();
 }
 pub fn uploaded(n: usize) {
     let mut c = COUNTS.lock().unwrap();
@@ -70,27 +77,29 @@ pub fn uploaded(n: usize) {
     UPLOADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn publish<'a>(s: &Stats, book: &Book, t: f64, states: impl Iterator<Item = &'a State>) {
-    let mut actors = std::collections::BTreeMap::<u32, &State>::new();
+    let mut actors = std::collections::BTreeMap::<u64, &State>::new();
+    let mut ordered = Vec::new();
     let mut seen = false;
     for st in states {
-        if !(0.0..=15.).contains(&(t - st.assist.last_frame)) {
+        if st.retired(s) || !(0.0..=15.).contains(&(t - st.assist.last_frame)) {
             continue;
         }
         seen = true;
-        if let Some(id) = st.actor {
-            if actors
-                .get(&id)
-                .is_none_or(|old| st.assist.last_frame > old.assist.last_frame)
-            {
+        if let Some(id) = st.ledger_id() {
+            if actors.get(&id).is_none_or(|old| st.seen_at > old.seen_at) {
                 actors.insert(id, st);
             }
+        } else if st.seen_at.is_some() {
+            // Tracker.publish shows buffs even before a character snapshot
+            // or the first EXP reading. Never bind a ledger by proximity.
+            ordered.push(st);
         }
     }
-    let runs = s
-        .live_runs(t)
+    let (current, prior) = s.live_records(t);
+    let runs = current
         .iter()
         .map(|seg| {
-            let status = if s.phase(seg.actor) == Some(true) {
+            let status = if s.phase(seg.ledger_id()) == Some(true) {
                 "active"
             } else {
                 "paused"
@@ -100,13 +109,21 @@ pub fn publish<'a>(s: &Stats, book: &Book, t: f64, states: impl Iterator<Item = 
                 s,
                 book,
                 status,
-                seg.actor.and_then(|id| actors.get(&id).copied()),
+                seg.ledger_id().and_then(|id| actors.get(&id).copied()),
                 t,
             )
         })
         .collect::<Vec<_>>();
-    let characters = actors
-        .values()
+    ordered.extend(actors.values().copied());
+    ordered.sort_by(|a, b| {
+        a.actor.is_none().cmp(&b.actor.is_none()).then_with(|| {
+            b.seen_at
+                .unwrap_or_default()
+                .total_cmp(&a.seen_at.unwrap_or_default())
+        })
+    });
+    let characters = ordered
+        .into_iter()
         .map(|st| details::character(st, book, t))
         .collect::<Vec<_>>();
     let holdings = if actors.len() == 1 {
@@ -114,21 +131,40 @@ pub fn publish<'a>(s: &Stats, book: &Book, t: f64, states: impl Iterator<Item = 
     } else {
         Value::Null
     };
-    let finished = s
+    let mut finished = s
         .runs
         .iter()
         .rev()
-        .take(3)
+        .take(5)
+        .chain(prior.iter())
+        .collect::<Vec<_>>();
+    finished.sort_by(|a, b| b.last.total_cmp(&a.last));
+    let finished = finished
+        .into_iter()
+        .take(5)
         .map(|seg| details::row(seg, s, book, "ended", None, seg.last))
         .collect::<Vec<_>>();
-    let mut v = json!({"recording":s.rules.record_frames,"alive_at":t,"stale":!seen,"calibration":crate::services::checks(s),"protocol_warning":s.protocol_warning(),"frames":s.frames,"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":seen});
+    let mut v = json!({"recording":s.rules.record_frames,"alive_at":t,"stale":!seen,"calibration":crate::services::checks(),"protocol_warning":s.protocol_warning(),"frames":s.frames,"shops":s.shops,"items":s.rows,"channel":s.channel,"room":s.map.and_then(|x|x.checked_sub(80002000)).filter(|x|*x<=20),"connected":seen});
+    v["auto_buff"] = Value::Null;
     v["runs"] = Value::Array(runs);
     v["finished"] = Value::Array(finished);
     v["characters"] = Value::Array(characters);
     v["holdings"] = holdings;
     *LIVE.lock().unwrap() = Some(std::sync::Arc::new(v))
 }
+fn refresh_map_name(row: &mut Value, book: &Book) {
+    if let Some(name) = row["map_id"]
+        .as_u64()
+        .and_then(|i| u32::try_from(i).ok())
+        .and_then(|id| book.map_name(id))
+    {
+        row["map_name"] = name.into()
+    }
+}
 pub fn history() -> Result<Value> {
+    history_limit(100)
+}
+pub fn history_limit(limit: usize) -> Result<Value> {
     let dir = crate::home()?.join("history");
     if web::testing() {
         return Ok(json!([example("ended")]));
@@ -158,7 +194,7 @@ pub fn history() -> Result<Value> {
                     repaired = true
                 }
             }
-        } else if let Ok(s) = crate::history::stats(&path) {
+        } else if let Ok(s) = crate::history::completed(&path) {
             runs.extend(
                 s.runs
                     .iter()
@@ -181,6 +217,20 @@ pub fn history() -> Result<Value> {
             );
         }
     }
+    for row in &mut runs {
+        if let Some(o) = row.as_object_mut() {
+            o.remove("recent");
+        }
+        for r in row
+            .get_mut("segments")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            refresh_map_name(r, &book)
+        }
+        refresh_map_name(row, &book)
+    }
     // Checkpoints and repeated imports have a stable run id. The most
     // recently modified snapshot wins without discarding id-less old rows.
     let mut seen = std::collections::HashSet::new();
@@ -196,26 +246,108 @@ pub fn history() -> Result<Value> {
             .partial_cmp(&a["started_at"].as_f64())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    runs.truncate(limit);
+    let old = crate::legacy::shares(&db.with_file_name("sync.sqlite")).unwrap_or_default();
+    crate::services::attach_shares(&dir, &mut runs, old);
     Ok(Value::Array(runs))
 }
-pub fn selected_window() -> Option<usize> {
-    SHELL.with_borrow(|s| {
-        if s.windows.len() != 1 {
+fn window_id(w: &Value) -> Option<(usize, u32)> {
+    Some((
+        w["id"].as_u64()? as usize,
+        w["pid"].as_u64()?.try_into().ok()?,
+    ))
+}
+impl Shell {
+    fn selected(&self, unique: bool) -> Option<(usize, u32)> {
+        if !unique {
+            if let Some(chosen) = self.selected {
+                return self
+                    .windows
+                    .iter()
+                    .any(|w| window_id(w) == Some(chosen))
+                    .then_some(chosen);
+            }
+        }
+        if self.windows.len() != 1 {
             return None;
         }
-        s.windows.first()?.get("id")?.as_u64().map(|h| h as usize)
+        window_id(&self.windows[0])
+    }
+    fn select(&mut self, id: &Value, resume: bool) -> Result<()> {
+        if resume {
+            if !self.paused || self.selected.is_none() || self.selected(false).is_none() {
+                return Err("原游戏窗口已关闭，请重新选择".into());
+            }
+        } else {
+            let chosen = self
+                .windows
+                .iter()
+                .find(|w| w["id"] == *id)
+                .and_then(window_id)
+                .ok_or("请打开游戏并重新选择游戏窗口")?;
+            self.selected = Some(chosen);
+        }
+        self.manual = false;
+        Ok(())
+    }
+}
+pub unsafe fn resume_interrupted(h: HWND, hwnd: usize, pid: u32) {
+    games();
+    let valid = SHELL.with_borrow_mut(|s| {
+        if !s.windows.iter().any(|w| window_id(w) == Some((hwnd, pid))) {
+            return false;
+        }
+        s.selected = Some((hwnd, pid));
+        s.manual = false;
+        true
+    });
+    if valid {
+        ui::action(h, 14);
+        if ui::job() == Some(14) {
+            ShowWindow(h, SW_MINIMIZE);
+        }
+    } else {
+        notice("原游戏窗口已关闭，请重新选择");
+    }
+}
+pub fn selected_window(unique: bool) -> Option<usize> {
+    SHELL.with_borrow(|s| s.selected(unique).map(|p| p.0))
+}
+pub fn scan_finished(message: &str, stopped: bool) -> &str {
+    SHELL.with_borrow_mut(|s| {
+        s.scan_status.clear();
+        let (phase, text) = if s.paused {
+            ("paused", "已暂停，扫描进度已保留。")
+        } else if stopped
+            || message
+                .trim_start_matches("未完成")
+                .trim()
+                .starts_with("已停止")
+        {
+            ("stopped", "已停止扫描")
+        } else if message.starts_with("未完成") || message == "工作线程已退出" {
+            ("error", message)
+        } else {
+            ("stopped", message)
+        };
+        s.terminal = Some(phase);
+        text
     })
 }
 pub fn scan_status(text: &str) {
     SHELL.with_borrow_mut(|s| s.scan_status = text.lines().next().unwrap_or_default().into());
 }
 pub fn begin(id: usize) {
-    *LIVE.lock().unwrap() = None;
+    if !crate::collector::active() {
+        *LIVE.lock().unwrap() = None;
+    }
     SHELL.with_borrow_mut(|s| {
         s.last = id;
-        s.scan_status.clear();
-        s.started = Some(crate::now());
-        s.paused = false;
+        if matches!(id, 9 | 10 | 14 | 20) {
+            s.scan_status.clear();
+            s.paused = false;
+            s.terminal = None;
+        }
     })
 }
 pub fn notice(text: &str) {
@@ -262,39 +394,47 @@ fn state(h: HWND) -> Value {
     let cfg = settings::current();
     let running = ui::job();
     let (updates, version) = ui::update_status();
+    let background = crate::collector::active();
     let live = LIVE.lock().unwrap();
     let v = live.as_deref().unwrap_or(&Value::Null);
     let c = COUNTS.lock().unwrap();
     SHELL.with_borrow(|s| {
         let scan = matches!(running, Some(9 | 10 | 14 | 20));
-        let connected = running.is_some() && v["connected"] == true;
-        let recording = matches!(running, Some(1 | 3 | 9 | 10 | 14 | 18 | 20));
+        let connected = (background || running==Some(18)) && v["connected"] == true
+            && v["alive_at"].as_f64().is_some_and(|t|(0.0..=15.).contains(&(crate::now()-t)));
+        let recording = background || matches!(running, Some(1 | 3 | 9 | 10 | 14 | 18 | 20));
         let pending = if web::testing() { 0 } else { c.pending };
         let phase = if scan {
-            "scanning"
-        } else if s.paused {
-            "paused"
-        } else {
-            "idle"
-        };
-        let screen = matches!(s.last, 3 | 9 | 10);
+            if ui::stopping() {"stopping"} else {match s.scan_status.as_str() {
+                "正在领取扫描房间" | "正在等待可用房间" | "等待新的命中店铺"=>"waiting_task",
+                "正在重新领取扫描房间" | "重新确认扫描窗口"=>"rebuilding",
+                _=>"scanning",
+            }}
+        } else if s.paused { "paused" } else {s.terminal.unwrap_or("idle")};
+        let selected_feed=scan.then(||s.selected(running==Some(20))).flatten()
+            .and_then(|(_,pid)|crate::collector::route(pid));
+        let place=selected_feed.as_ref().and_then(|feed|feed.lock().ok()?.place);
+        let (room,channel)=if selected_feed.is_some() {
+            (json!(place.map(|(_,r)|r)), json!(place.map(|(ch,_)|ch)))
+        } else { (v["room"].clone(),v["channel"].clone()) };
         let mut data = json!({
             "diagnostics":s.diagnostics,"remote_debug":crate::diagnostics::status(),
             "version":env!("CARGO_PKG_VERSION"),"phase":phase,
-            "mode":if s.manual&&running==Some(1){"manual"}else{"scan"},
-            "message":s.events.front().map(|e|&e["text"]),
-            "room":v["room"],"channel":v["channel"],
+            "desired":scan || s.paused,
+            "mode":if s.manual{"manual"}else{"scan"},
+            "message":if scan&&!s.scan_status.is_empty(){Some(json!(s.scan_status))}else{s.events.front().map(|e|e["text"].clone())},
+            "room":room,"channel":channel,
             "visited":c.shops,"pending_uploads":pending,
             "last_progress_at":c.last,"last_shop_at":c.last,
             "uploaded":UPLOADED.load(std::sync::atomic::Ordering::Relaxed),
-            "run_shops":if screen{c.shops as u64}else{v["shops"].as_u64().unwrap_or(0)},
-            "run_items":if screen{c.items as u64}else{v["items"].as_u64().unwrap_or(0)},
-            "run_started_at":s.started.filter(|_|recording),
-            "capture":if connected{"capturing"}else if recording{"waiting"}else if !s.windows.is_empty(){"window_found"}else{"no_game"},
+            "run_shops":c.shops,
+            "run_items":c.items,
+            "run_started_at":s.started,
+            "capture":crate::collector::status().unwrap_or_else(||if connected{"capturing"}else if !recording && !web::testing() {"offline"}else if s.windows.is_empty(){"no_game"}else if recording{"waiting"}else{"window_found"}),
             "scan_status":s.scan_status,
             "upload":if running==Some(5)||crate::sync::sending(){"uploading"}else{"ready"},
             "updates":updates,"update_version":version,"can_stop":matches!(running,Some(1|3|18)),
-            "windows":s.windows,"selected":s.windows.first().map(|w|&w["id"]),
+            "windows":s.windows,"selected":s.selected(false).map(|p|p.0).or_else(||s.windows.first().and_then(window_id).map(|p|p.0)),
             "theme":cfg.theme,"language":cfg.language,
             "activities":s.events,"maximized":unsafe{IsZoomed(h)!=0}
         });
@@ -407,18 +547,29 @@ fn example(status: &str) -> Value {
     book.maps.insert(100000000, json!({"name":"离线测试地图"}));
     details::row(&s, &Stats::default(), &book, status, Some(&player), t)
 }
+pub fn hotkey_errors(errors: Value) {
+    SHELL.with_borrow_mut(|s| s.hotkey_errors = Some(errors));
+}
 fn grind_state() -> Value {
     let cfg = settings::current();
     let live = if web::testing() {
         Some(std::sync::Arc::new(
             json!({"runs":[example("active")],"finished":[],"characters":[],"calibration":[],"alive_at":crate::now(),"stale":false,"recording":false}),
         ))
-    } else if ui::job().is_some() {
+    } else if crate::collector::active() || ui::job().is_some() {
         LIVE.lock().unwrap().clone()
     } else {
         None
     };
-    SHELL.with_borrow(|s|json!({"live":live.as_deref(),"settings":&*cfg,"language":cfg.language,"calibrating":s.calibrating,"calibration":s.calibration}))
+    let (state, version) = ui::update_status();
+    let state = if state == "queued" {
+        "requested"
+    } else {
+        state
+    };
+    SHELL.with_borrow(|s|json!({"live":live.as_deref(),"settings":&*cfg,"language":cfg.language,"calibrating":s.calibrating,"calibration":s.calibration,
+        "hotkey_errors":s.hotkey_errors.clone().unwrap_or_else(||json!({})),
+        "update":{"state":state,"version":version}}))
 }
 fn page(v: &Value) -> Result<Value> {
     let page = v["page"].as_str().unwrap_or("");
@@ -482,27 +633,31 @@ fn update(v: &Value) -> Result<Value> {
         &next.to_string(),
     )?)?)
 }
-unsafe fn save(h: HWND, v: Value) -> Result<Value> {
+pub(crate) unsafe fn save(h: HWND, v: Value) -> Result<Value> {
     let next = update(&v)?;
     let s = settings::Settings::parse(&next.to_string())?;
     if !web::testing() {
         let old = settings::current();
-        let needs_restart = matches!(ui::job(), Some(1 | 14 | 18 | 20))
-            && (s.record_frames && !old.record_frames
-                || s.auto_buff && !old.auto_buff
-                || s.auto_potion && !old.auto_potion);
+        let needs_restart = (crate::collector::active() || ui::job() == Some(18))
+            && s.record_frames
+            && !old.record_frames;
         s.save()?;
         if needs_restart {
-            notice("录制或辅助已设置，停止后重新启动采集并确认生效");
+            notice("录制设置将在下次采集时生效");
         }
         if v.get("hotkeys").is_some() {
             ui::apply_keys(h)
         }
-        if v.get("overlay").is_some() {
+        if v.get("overlay").is_some() || v.get("enabled").is_some() {
             ui::apply_overlay(h)
         }
     }
     Ok(next)
+}
+pub unsafe fn refresh_windows() {
+    if ui::job().is_none() && !SHELL.with_borrow(|s| s.paused) {
+        games();
+    }
 }
 pub unsafe fn games() {
     SHELL.with_borrow_mut(|s| s.windows.clear());
@@ -515,7 +670,14 @@ pub unsafe fn games() {
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
         if pids.contains(&pid) && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
-            wins.push(json!({"id":h as usize,"pid":pid,"title":"MapleStory"}));
+            let mut title = [0u16; 512];
+            let len = GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+            let title = if len == 0 {
+                "MapleStory".to_owned()
+            } else {
+                String::from_utf16_lossy(&title[..len])
+            };
+            wins.push(json!({"id":h as usize,"pid":pid,"title":title}));
         }
         1
     }
@@ -703,7 +865,7 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
                 let mut r: RECT = std::mem::zeroed();
                 GetWindowRect(p, &mut r);
                 let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(p);
-                let height = v.as_f64().unwrap_or(100.).clamp(20., 1200.);
+                let height = v.as_f64().ok_or("高度无效")?.clamp(24., 1600.).trunc();
                 ui::card_height(height);
                 SetWindowPos(
                     p,
@@ -715,14 +877,17 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                 );
                 web::resize(p);
-                Ok(json!(true))
+                Ok(json!(height))
             }
             "scale" => {
-                save(h, json!({"overlay":{"scale":v}}))?;
-                Ok(v.clone())
+                let scale = (v.as_f64().ok_or("缩放值无效")?.clamp(0.6, 2.) * 100.)
+                    .round_ties_even()
+                    / 100.;
+                save(h, json!({"overlay":{"scale":scale}}))?;
+                Ok(json!(scale))
             }
             "regions" => crate::overlay_input::regions(v),
-            "update" => {
+            "update" if ui::update_status().0 == "ready_to_update" => {
                 ui::action(h, 6);
                 Ok(json!(true))
             }
@@ -752,26 +917,44 @@ pub unsafe fn command(h: HWND, o: bool, method: &str, name: &str, v: &Value) -> 
         }
         ("command", "window") => window(h, v)?,
         ("command", "mode") => {
-            let manual = v == "manual";
-            SHELL.with_borrow_mut(|s| s.manual = manual);
-            if manual && ui::job().is_none() {
-                ui::action(h, 1)
-            } else if !manual && ui::job() == Some(1) {
-                ui::action(h, 7)
+            if !matches!(v.as_str(), Some("scan" | "manual")) {
+                return Err("无效采集方式".into());
             }
+            if matches!(ui::job(), Some(9 | 10 | 14 | 20)) || SHELL.with_borrow(|s| s.paused) {
+                return Err("请先停止自动扫描".into());
+            }
+            SHELL.with_borrow_mut(|s| s.manual = v == "manual");
+            notice(if v == "manual" {
+                "照常逛摊即可，报价会自动上传。"
+            } else {
+                "准备就绪，选择游戏后即可开始。"
+            });
         }
         ("command", "start" | "resume") => {
-            games();
-            if !SHELL.with_borrow(|s| {
-                s.windows.len() == 1 && (name == "resume" || s.windows[0]["id"] == *v)
-            }) {
-                return Err("仅支持一个已确认的游戏窗口，请刷新后重试".into());
+            if ui::job().is_some() {
+                return Err("请等待当前任务结束".into());
             }
-            ui::action(h, 14)
+            if !crate::collector::active() {
+                return Err("采集服务未连接".into());
+            }
+            games();
+            SHELL.with_borrow_mut(|s| s.select(v, name == "resume"))?;
+            ui::action(h, 14);
+            if ui::job() == Some(14) {
+                ShowWindow(h, SW_MINIMIZE);
+            }
         }
         ("command", "pause" | "stop") => {
-            SHELL.with_borrow_mut(|s| s.paused = name == "pause");
-            ui::action(h, 7)
+            if name == "stop" || ui::job() == Some(14) {
+                SHELL.with_borrow_mut(|s| {
+                    s.paused = name == "pause";
+                    if !s.paused {
+                        s.terminal = Some("stopped");
+                        s.scan_status.clear();
+                    }
+                });
+                ui::action(h, 7)
+            }
         }
         #[cfg(feature = "internal-tools")]
         ("command", "debug_start") => crate::diagnostics::start(h, v)?,
@@ -844,6 +1027,52 @@ mod tests {
         assert!(v["overlay"]["fields"].is_array());
         assert_eq!(v["hotkeys"]["end"], "Ctrl+Alt+F2");
         assert!(update(&json!({"unexpected":true})).is_err())
+    }
+    #[test]
+    fn pause_and_emergency_stop_are_not_failed_scans() {
+        SHELL.with_borrow_mut(|s| s.paused = true);
+        assert_eq!(
+            scan_finished("未完成    已停止", true),
+            "已暂停，扫描进度已保留。"
+        );
+        SHELL.with_borrow_mut(|s| s.paused = false);
+        assert_eq!(scan_finished("未完成    已停止扫描", false), "已停止扫描");
+        assert_eq!(
+            scan_finished("未完成    连接中断", false),
+            "未完成    连接中断"
+        );
+        SHELL.with_borrow(|s| assert_eq!(s.terminal, Some("error")));
+    }
+    #[test]
+    fn shop_totals_span_rooms_uploads_and_mode_changes() {
+        let mut totals = Scans::default();
+        totals.observed(3, 1.);
+        totals.pending = 0;
+        totals.observed(2, 2.);
+        totals.observed(0, 3.);
+        assert_eq!(
+            (totals.shops, totals.items, totals.pending, totals.last),
+            (3, 5, 2, Some(3.))
+        );
+        assert_eq!(Scans::default().shops, 0);
+    }
+    #[test]
+    fn selected_scan_is_bound_to_original_window_and_process() -> Result<()> {
+        let mut s = Shell {
+            windows: vec![json!({"id":1,"pid":100}), json!({"id":2,"pid":200})],
+            ..Default::default()
+        };
+        assert!(s.selected(false).is_none());
+        s.select(&json!(2), false)?;
+        assert_eq!(s.selected(false), Some((2, 200)));
+        assert!(s.selected(true).is_none());
+        s.paused = true;
+        s.windows.reverse();
+        s.select(&Value::Null, true)?;
+        s.windows[0]["pid"] = json!(201);
+        assert!(s.select(&Value::Null, true).is_err());
+        assert!(s.selected(false).is_none());
+        Ok(())
     }
     #[test]
     fn embedded_pages_are_fixed() {

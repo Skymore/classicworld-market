@@ -1,4 +1,4 @@
-//! Per-user settings. Legacy files are read only on explicit import.
+//! Per-user settings. Read old preferences only when there is no native file, or on explicit import.
 //! Only the documented fields are serialized; never copy unknown/private data.
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ pub struct Overlay {
 impl Default for Overlay {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             layout: "slim".into(),
             theme: "dark".into(),
             opacity: 0.92,
@@ -93,9 +93,9 @@ pub struct Hotkeys {
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
-            overlay: "Ctrl+Alt+F8".into(),
-            pause: "Ctrl+Alt+F9".into(),
-            end: "Ctrl+Alt+F10".into(),
+            overlay: "Ctrl+Alt+O".into(),
+            pause: "Ctrl+Alt+P".into(),
+            end: "Ctrl+Alt+E".into(),
         }
     }
 }
@@ -239,7 +239,7 @@ impl Default for Settings {
             count_mesos_spent: true,
             performance: Default::default(),
             enabled: true,
-            record_frames: false,
+            record_frames: true,
             upload: true,
             start_events: 3,
             start_window: 60,
@@ -362,14 +362,8 @@ impl Settings {
         {
             return Err("绩效系数过大".into());
         }
-        let mut keys = BTreeSet::new();
-        for key in [&s.hotkeys.overlay, &s.hotkeys.pause, &s.hotkeys.end] {
-            if let Some(h) = binding(key)? {
-                if !keys.insert(h) {
-                    return Err("快捷键重复".into());
-                }
-            }
-        }
+        // Registration reports an error on the individual field. A conflict
+        // must not prevent the user from loading or editing the other settings.
         Ok(s)
     }
     pub fn read(path: &Path) -> Result<Self> {
@@ -382,32 +376,74 @@ impl Settings {
     // Import either one without resetting the other, regardless of order.
     fn merge_import(&self, input: &str) -> Result<Self> {
         let imported = Self::parse(input)?;
-        let v: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
-        let schema = serde_json::to_value(Self::default())?;
-        let grind = v.as_object().unwrap().keys().any(|k| {
-            !matches!(k.as_str(), "theme" | "language" | "sweep") && schema.get(k).is_some()
-        });
-        let mut next = if grind {
-            imported.clone()
+        let raw: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
+        let mut next = serde_json::to_value(self)?;
+        let clean = serde_json::to_value(&imported)?;
+        if raw.get("allow_web_start").is_some() {
+            next["sweep"] = clean["sweep"].clone();
         } else {
-            self.clone()
-        };
-        next.sweep = if v.get("allow_web_start").is_some() || v.get("sweep").is_some() {
-            imported.sweep
-        } else {
-            self.sweep.clone()
-        };
-        next.theme = if v.get("theme").is_some() {
-            imported.theme
-        } else {
-            self.theme.clone()
-        };
-        next.language = if v.get("language").is_some() {
-            imported.language
-        } else {
-            self.language.clone()
-        };
-        Ok(next)
+            for (key, value) in raw.as_object().ok_or("设置格式错误")? {
+                if clean.get(key).is_none() {
+                    continue;
+                }
+                if matches!(key.as_str(), "overlay" | "hotkeys" | "performance") {
+                    for sub in value.as_object().ok_or("设置格式错误")?.keys() {
+                        if let Some(v) = clean[key].get(sub) {
+                            next[key][sub] = v.clone();
+                        }
+                    }
+                } else {
+                    next[key] = clean[key].clone();
+                }
+            }
+            if raw.get("buff_sound").is_some() && raw.get("drop_voice").is_none() {
+                next["drop_voice"] = clean["drop_voice"].clone();
+            }
+        }
+        Self::parse(&next.to_string())
+    }
+    fn from_legacy(root: &Path) -> Self {
+        let mut prefs = Self::default();
+        // Filter by the owning file as well as by the destination schema.
+        // A desktop appearance file must not change accounting or purchase limits.
+        for (path, appearance) in [
+            ("captures/grind/settings.json", false),
+            ("desktop-settings.json", true),
+        ] {
+            let load = || -> Result<serde_json::Value> {
+                let file = root.join(path);
+                if fs::metadata(&file)?.len() > 262144 {
+                    return Err("设置文件过大".into());
+                }
+                Ok(serde_json::from_str(
+                    fs::read_to_string(file)?.trim_start_matches('\u{feff}'),
+                )?)
+            };
+            let Ok(serde_json::Value::Object(mut fields)) = load() else {
+                continue;
+            };
+            fields.retain(|k, _| match k.as_str() {
+                "theme" | "language" => appearance,
+                "sweep" | "allow_web_start" | "scan_cycles" | "scan_resume" => false,
+                _ => !appearance,
+            });
+            if let Ok(s) =
+                prefs.merge_import(&serde_json::Value::Object(fields.clone()).to_string())
+            {
+                prefs = s;
+            } else {
+                // A damaged field in a legacy file is local to that field.
+                for (key, v) in fields {
+                    if let Ok(s) = prefs.merge_import(&serde_json::json!({(key): v}).to_string()) {
+                        prefs = s;
+                    }
+                }
+            }
+        }
+        if let Ok(s) = Self::read(&root.join("captures/sweep/settings.json")) {
+            prefs.sweep = s.sweep;
+        }
+        prefs
     }
     pub fn import(&self, path: &Path) -> Result<Self> {
         if fs::metadata(path)?.len() > 262144 {
@@ -473,17 +509,8 @@ pub fn init() -> Result<()> {
     if path.try_exists()? {
         *ACTIVE.write().unwrap() = Arc::new(Settings::read(&path)?)
     } else if let Some(base) = path.parent() {
-        // Only inherit appearance. Never arm input, uploads or recording on first run.
-        let prefs = base
-            .with_file_name("ClassicWorldMarket")
-            .join("desktop-settings.json");
-        if let Ok(s) = Settings::read(&prefs) {
-            *ACTIVE.write().unwrap() = Arc::new(Settings {
-                theme: s.theme,
-                language: s.language,
-                ..Default::default()
-            })
-        }
+        let prefs = Settings::from_legacy(&base.with_file_name("ClassicWorldMarket"));
+        *ACTIVE.write().unwrap() = Arc::new(prefs);
     }
     Ok(())
 }
@@ -529,8 +556,42 @@ mod tests {
             .unwrap();
         assert!(b.auto_buff && b.price_basis == "npc" && b.theme == "dark" && b.language == "ko");
         let c = b.merge_import(r#"{"price_basis":"none"}"#).unwrap();
-        assert!(c.theme == "dark" && c.language == "ko" && !c.auto_buff);
+        assert!(c.theme == "dark" && c.language == "ko" && c.auto_buff);
         assert!(c.merge_import(r#"{"language":"bad"}"#).is_err());
+    }
+    #[test]
+    fn old_files_are_independent_and_overrides_survive_partial_import() -> Result<()> {
+        let root = std::env::temp_dir().join(crate::account::random()?);
+        fs::create_dir_all(root.join("captures/grind"))?;
+        fs::create_dir_all(root.join("captures/sweep"))?;
+        fs::write(
+            root.join("captures/grind/settings.json"),
+            r#"{"hotkeys":{"pause":"bad"},"theme":"dark","exclude_loot":[42],"buff_sound":false,"overlay":{"opacity":0.8,"x":-20},"idle_seconds":-1,"upload":false}"#,
+        )?;
+        fs::write(
+            root.join("desktop-settings.json"),
+            r#"{"language":"ko","upload":true,"record_frames":false,"sweep":{"max_order":88}}"#,
+        )?;
+        fs::write(
+            root.join("captures/sweep/settings.json"),
+            r#"{"allow_web_start":false,"max_spend":123,"max_order":30,"reserve_mesos":5}"#,
+        )?;
+        let a = Settings::from_legacy(&root);
+        assert!(a.overlay.enabled && a.record_frames && !a.upload && !a.drop_voice);
+        assert_eq!(a.language, "ko");
+        assert_eq!(a.theme, "system");
+        assert_eq!(a.hotkeys.pause, "bad");
+        assert_eq!(a.sweep.max_order, 30);
+        let b = a.merge_import(r#"{"overlay":{"y":40},"hotkeys":{"end":""}}"#)?;
+        assert_eq!(
+            (b.overlay.x, b.overlay.y, b.overlay.opacity),
+            (Some(-20), Some(40), 0.8)
+        );
+        assert_eq!(b.hotkeys.pause, "bad");
+        assert_eq!(b.hotkeys.end, "");
+        assert!(b.exclude_loot.contains(&42));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
     #[test]
     fn legacy_and_price_priority() {
@@ -558,6 +619,10 @@ mod tests {
         assert_eq!(binding("").unwrap(), None);
         assert!(binding("ctrl+alt+f11").is_err());
         assert!(binding("Shift+F12").is_err());
-        assert!(Settings::parse(r#"{"hotkeys":{"pause":"Ctrl+Alt+F8"}}"#).is_err());
+        let k = Hotkeys::default();
+        assert_eq!(
+            [k.overlay, k.pause, k.end],
+            ["Ctrl+Alt+O", "Ctrl+Alt+P", "Ctrl+Alt+E"]
+        );
     }
 }

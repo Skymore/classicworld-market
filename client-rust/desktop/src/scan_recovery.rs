@@ -100,7 +100,7 @@ pub(super) fn detect(
 
 // Port of scanner/shop_window_control.py. The message body, grey footer and
 // exactly one orange button at the right must all be present in the same frame.
-fn single_button_notice(f: &Rgba) -> bool {
+pub(super) fn single_button_notice(f: &Rgba) -> bool {
     let (w, h) = (f.width, f.height);
     let (left, top) = (w * 36 / 100, h * 38 / 100);
     let width = w * 65 / 100 - left;
@@ -157,7 +157,7 @@ fn single_button_notice(f: &Rgba) -> bool {
     })
 }
 
-fn components(
+pub(super) fn components(
     mut mask: Vec<bool>,
     width: usize,
     mut found: impl FnMut(usize, usize, usize, usize, usize) -> bool,

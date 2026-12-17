@@ -1,7 +1,7 @@
 //! Optional private, local-only recording. One bounded background writer.
 //! Never place recordings in either upload queue.
 use crate::{wire::Event, Result};
-use flate2::{write::GzEncoder, Compression};
+use flate2::{write::GzEncoder, Compression, GzBuilder};
 use std::{
     fs,
     io::{BufWriter, Write},
@@ -12,11 +12,18 @@ use std::{
 enum Row {
     Frame(f64, String, bool, Option<u16>, Vec<u8>),
     Command(f64, &'static str),
+    ResumeGap(f64, String, String),
+    Disconnect(f64, String),
 }
 impl Row {
     fn line(self) -> Result<(f64, Vec<u8>)> {
         let (time, value) = match self {
+            Self::ResumeGap(t, s, previous) => (
+                t,
+                serde_json::json!({"t":t,"s":s,"previous":previous,"a":"resume_gap"}),
+            ),
             Self::Command(t, a) => (t, serde_json::json!({"t":t,"a":a})),
+            Self::Disconnect(t, s) => (t, serde_json::json!({"t":t,"s":s,"a":"disconnect"})),
             Self::Frame(t, s, c, i, data) => {
                 let n = crate::profile::VERSIONS
                     .partition_point(|x| x.0 <= t)
@@ -30,6 +37,39 @@ impl Row {
         let mut line = serde_json::to_vec(&value)?;
         line.push(10);
         Ok((time, line))
+    }
+}
+// Only our own newly generated, closed volumes participate in the
+// legacy 30-day retention policy. A matching glob is insufficient:
+// pre-existing recordings, imports, renamed archives and .part files stay.
+const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+const MANAGED: &[u8] = b"OneBanana local frames 30d";
+fn expire(dir: &Path, now: std::time::SystemTime) {
+    use std::io::Read;
+    let Ok(entries) = dir.read_dir() else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("frames_") || !name.ends_with(".jsonl.gz") {
+            continue;
+        }
+        let Ok(m) = entry.metadata() else { continue };
+        let old = |stamp: std::io::Result<std::time::SystemTime>| {
+            stamp.is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > RETENTION))
+        };
+        if !m.is_file() || m.file_type().is_symlink() || !old(m.modified()) || !old(m.created()) {
+            continue;
+        }
+        let Ok(f) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        let gzip = flate2::read::GzDecoder::new(f.take(512));
+        if gzip
+            .header()
+            .is_some_and(|h| h.comment() == Some(MANAGED) && h.filename() == Some(name.as_bytes()))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 struct File {
@@ -47,10 +87,18 @@ impl File {
             std::process::id()
         ));
         let temp = path.with_extension("part");
-        let out = GzEncoder::new(
-            BufWriter::new(fs::File::create_new(&temp)?),
-            Compression::fast(),
-        );
+        let out = GzBuilder::new()
+            .filename(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("录像名称无效")?
+                    .as_bytes(),
+            )
+            .comment(MANAGED)
+            .write(
+                BufWriter::new(fs::File::create_new(&temp)?),
+                Compression::fast(),
+            );
         Ok(Self {
             temp,
             path,
@@ -72,7 +120,8 @@ impl File {
 #[derive(Default)]
 pub struct Recorder {
     tx: Option<SyncSender<Row>>,
-    worker: Option<thread::JoinHandle<Result<()>>>,
+    worker: Option<thread::JoinHandle<Result<Vec<String>>>>,
+    pub completed: Vec<String>,
     pub failed: bool,
 }
 impl Recorder {
@@ -85,6 +134,7 @@ impl Recorder {
         let worker = thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
+                let mut files = Vec::new();
                 let mut current: Option<File> = None;
                 let mut n = 0;
                 for row in rx {
@@ -95,8 +145,17 @@ impl Recorder {
                         current.take().unwrap().finish()?;
                     }
                     if current.is_none() {
+                        expire(&dir, std::time::SystemTime::now());
                         n += 1;
-                        current = Some(File::new(&dir, t, n)?)
+                        let file = File::new(&dir, t, n)?;
+                        files.push(
+                            file.path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .ok_or("录像名称无效")?
+                                .to_owned(),
+                        );
+                        current = Some(file)
                     }
                     let f = current.as_mut().unwrap();
                     f.out.write_all(&line)?;
@@ -105,11 +164,12 @@ impl Recorder {
                 if let Some(f) = current {
                     f.finish()?
                 }
-                Ok(())
+                Ok(files)
             })?;
         Ok(Self {
             tx: Some(tx),
             worker: Some(worker),
+            completed: Vec::new(),
             failed: false,
         })
     }
@@ -132,6 +192,16 @@ impl Recorder {
     pub fn command(&mut self, t: f64, a: &'static str) {
         self.send(Row::Command(t, a))
     }
+    pub fn disconnect(&mut self, t: f64, session: &str) {
+        if self.active() {
+            self.send(Row::Disconnect(t, session.to_owned()));
+        }
+    }
+    pub(crate) fn resume_gap(&mut self, t: f64, session: &str, previous: String) {
+        if self.active() {
+            self.send(Row::ResumeGap(t, session.to_owned(), previous));
+        }
+    }
     pub fn active(&self) -> bool {
         self.tx.is_some() && !self.failed
     }
@@ -144,7 +214,10 @@ impl Recorder {
     pub fn close(&mut self) -> bool {
         self.tx = None;
         if let Some(w) = self.worker.take() {
-            self.failed |= !matches!(w.join(), Ok(Ok(())))
+            match w.join() {
+                Ok(Ok(files)) if !self.failed => self.completed = files,
+                _ => self.failed = true,
+            }
         }
         !self.failed
     }
@@ -153,6 +226,29 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         self.close();
     }
+}
+#[test]
+fn only_expire_closed_managed_volumes_after_thirty_days() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+    let dir = std::env::temp_dir().join(crate::account::random()?);
+    fs::create_dir(&dir)?;
+    let file = File::new(&dir, 1., 1)?;
+    let owned = file.path.clone();
+    file.finish()?;
+    let renamed = dir.join("frames_1_2_3.jsonl.gz");
+    fs::copy(&owned, &renamed)?;
+    let legacy = dir.join("frames_2_3_4.jsonl.gz");
+    GzEncoder::new(fs::File::create_new(&legacy)?, Compression::fast()).finish()?;
+    let part = dir.join("frames_1_2_3.jsonl.part");
+    fs::copy(&owned, &part)?;
+    let now = SystemTime::now();
+    expire(&dir, now + RETENTION - Duration::from_secs(3600));
+    assert!(owned.exists());
+    expire(&dir, now + RETENTION + Duration::from_secs(3600));
+    assert!(!owned.exists());
+    assert!(renamed.exists() && legacy.exists() && part.exists());
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 #[test]
 fn replay_rotated_frames_and_commands() -> Result<()> {
@@ -166,6 +262,8 @@ fn replay_rotated_frames_and_commands() -> Result<()> {
     assert!(!r.active());
     r.event(3604., "test", &Event::Server(vec![1, 0]));
     assert!(r.close());
+    assert_eq!(r.completed.len(), 2);
+    assert!(r.completed.iter().all(|s| dir.join(s).is_file()));
     let mut s = crate::business::Stats::default();
     let files = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 2);

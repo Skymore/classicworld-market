@@ -165,11 +165,53 @@ impl Gear {
         }
         Some(Self(Some(Arc::new(entries))))
     }
+    // Same equivalence as grind_tracker.equipment_pieces + group_key:
+    // count both worn and bag slots, excluding defence and the upgrade count.
+    // The unknown field contributes its presence, not its undecoded value.
+    pub fn gains(&self, after: &Self) -> Vec<(u32, Option<Piece>)> {
+        let (Some(before), Some(after)) = (&self.0, &after.0) else {
+            return Vec::new();
+        };
+        if Arc::ptr_eq(before, after) {
+            return Vec::new();
+        }
+        let key = |(id, piece): &(u32, Option<Piece>)| {
+            let mut v = piece.unwrap_or_default();
+            v.id = *id;
+            v.mask &= !((1 << 10) | (1 << 11));
+            v.fields[8] = 0;
+            v.fields[10] = 0;
+            v.fields[11] = 0;
+            v.enhancements = None;
+            v
+        };
+        let mut prior = BTreeMap::new();
+        for row in before.values() {
+            *prior.entry(key(row)).or_insert(0usize) += 1;
+        }
+        after
+            .values()
+            .filter_map(|row| match prior.get_mut(&key(row)) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    None
+                }
+                _ => Some(*row),
+            })
+            .collect()
+    }
+    pub fn same_bag(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.range(1..).eq(b.range(1..)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
     pub fn view(&self) -> Option<Vec<serde_json::Value>> {
         use serde_json::json;
         Some(self.0.as_ref()?.iter().filter(|(slot,_)|**slot>0).map(|(slot,(id,p))|{
           let stats=p.as_ref().map(crate::details::stats).unwrap_or_default();
-          json!({"slot":slot,"item_id":id,"decoded":p.is_some(),"stats":stats,"remaining_upgrades":p.and_then(|p|p.remaining_upgrades),"enhancements":p.and_then(|p|p.enhancements)})
+          json!({"slot":slot,"item_id":id,"decoded":p.is_some(),"unknown_fields":p.map_or(0,|p|(p.mask>>8)&1),"stats":stats,"remaining_upgrades":p.and_then(|p|p.remaining_upgrades),"enhancements":p.and_then(|p|p.enhancements)})
         }).collect())
     }
     pub fn counts(&self) -> Option<(usize, usize, usize)> {
@@ -255,7 +297,12 @@ fn gear_swaps_and_invalid_slots() {
     let piece = bag.add(&row).unwrap();
     assert_eq!(piece.fields[16], 50);
     assert_eq!(piece.remaining_upgrades, Some(7));
+    let before = bag.clone();
     bag.swap(1, -11);
+    assert!(before.gains(&bag).is_empty());
+    let empty = Gear::snapshot(&[], 20).unwrap();
+    assert_eq!(empty.gains(&bag), vec![(1300000, Some(piece))]);
+    assert!(Gear::default().gains(&bag).is_empty());
     assert_eq!(bag.counts(), Some((0, 1, 1)));
     bag.swap(-11, 2);
     bag.remove(2);

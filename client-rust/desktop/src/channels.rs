@@ -15,6 +15,10 @@ pub struct Tour {
     refused: u8,
     later: VecDeque<u8>,
     retry: bool,
+    // Deferred retries are local to the current channel switch. Keep the
+    // existing on-disk format readable across updates and rollbacks.
+    #[serde(skip)]
+    retry_attempts: u8,
     pub returning: bool,
     pub complete: bool,
     #[serde(default)]
@@ -44,6 +48,7 @@ impl Default for Tour {
             refused: 0,
             later: Default::default(),
             retry: false,
+            retry_attempts: 0,
             returning: false,
             complete: false,
             round_id: None,
@@ -73,6 +78,10 @@ impl Tour {
         Ok(())
     }
     fn path() -> Result<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = crate::sweep::simulation::checkpoint() {
+            return Ok(path);
+        }
         Ok(crate::home()?.join("tour.json"))
     }
     fn valid(&self) -> bool {
@@ -135,13 +144,21 @@ impl Tour {
             self.channel += 1;
             return Ok(());
         }
-        if unavailable {
+        if unavailable && self.retry {
+            // market_channel_cycle retries a deferred candidate three
+            // times. A refused candidate must never raise the empty streak.
+            self.retry_attempts += 1;
+            if self.retry_attempts < 3 {
+                return Ok(());
+            }
+            self.refused += 1;
+            if self.refused >= 3 {
+                return Err("连续三个补扫频道不可用，已保留进度".into());
+            }
+        } else if unavailable {
             self.refused += 1;
             if self.refused >= 6 {
                 return Err("连续 6 次拒绝换线，已停止".into());
-            }
-            if self.retry {
-                return Err("补扫频道仍不可用，保留进度".into());
             }
             self.later.push_back(self.channel)
         } else {
@@ -170,6 +187,10 @@ impl Tour {
             }
         }
         self.empty = 0;
+        if !self.retry {
+            self.refused = 0;
+        }
+        self.retry_attempts = 0;
         if let Some(ch) = self.later.pop_front() {
             self.retry = true;
             self.channel = ch
@@ -237,6 +258,26 @@ fn complete_and_empty_cycles() {
         assert!(t.complete);
         assert_eq!(t.room, 1);
     }
+}
+#[test]
+fn deferred_failures_retry_without_becoming_empty_or_completing_early() -> Result<()> {
+    let mut t = Tour::default();
+    for _ in 0..3 {
+        t.advance(false, true)?;
+    }
+    for _ in 0..6 {
+        t.advance(true, false)?;
+    }
+    for channel in 1..=3 {
+        for _ in 0..2 {
+            t.advance(true, true)?;
+            assert_eq!(t.channel, channel);
+            assert!(t.retry && !t.returning);
+            assert_eq!(t.empty, 0);
+        }
+        assert_eq!(t.advance(false, true).is_err(), channel == 3);
+    }
+    Ok(())
 }
 #[test]
 fn deferred_return_and_resume() {

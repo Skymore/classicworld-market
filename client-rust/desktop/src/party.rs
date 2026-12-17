@@ -13,7 +13,7 @@ fn base(id: u32) -> Option<u64> {
         .map(|i| EXP[i].1)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Counts {
     damage: u64,
     hits: u64,
@@ -22,6 +22,7 @@ struct Counts {
     points: u64,
     missing: bool,
     partial: bool,
+    measured: bool,
 }
 impl Counts {
     fn add(&mut self, c: Self) {
@@ -32,6 +33,7 @@ impl Counts {
         self.kills += c.kills;
         self.missing |= c.missing;
         self.partial |= c.partial;
+        self.measured |= c.measured;
     }
     fn kill(id: u32) -> Self {
         let exp = base(id);
@@ -46,9 +48,10 @@ impl Counts {
         (!self.missing).then_some(self.points)
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Player {
     total: Counts,
+    first: Option<(f64, f64)>,
     recent: VecDeque<(f64, Counts)>,
 }
 impl Player {
@@ -80,10 +83,13 @@ impl Player {
         result
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Team(BTreeMap<u32, Player>);
 impl Team {
     pub fn push(&mut self, t: f64, e: Event) {
+        self.record(t, e, 0.);
+    }
+    pub fn record(&mut self, t: f64, e: Event, observed: f64) {
         let (id, c) = match e {
             Event::Gain(n) => (
                 0,
@@ -99,15 +105,17 @@ impl Team {
                     id,
                     Counts {
                         damage: m.party_damage,
+                        measured: m.party_measured || m.party_hits > 0,
                         hits: m.party_hits,
                         partial: m.partial > 0,
                         ..Default::default()
                     },
                 ),
-                None if m.attacks > 0 || m.hits > 0 || m.partial > 0 => (
+                None if m.measured || m.attacks > 0 || m.hits > 0 || m.partial > 0 => (
                     0,
                     Counts {
                         damage: m.damage,
+                        measured: m.measured || m.hits > 0,
                         hits: m.hits,
                         partial: m.partial > 0,
                         ..Default::default()
@@ -118,16 +126,23 @@ impl Team {
             _ => return,
         };
         if id == 0 || self.0.len() < 32 || self.0.contains_key(&id) {
-            self.0.entry(id).or_default().push(t, c);
+            let player = self.0.entry(id).or_default();
+            if c.measured {
+                player.first.get_or_insert((t, observed));
+            }
+            player.push(t, c);
         }
     }
-    pub fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self, active: f64) {
         for (&id, p) in &other.0 {
             if id != 0 && self.0.len() >= 32 && !self.0.contains_key(&id) {
                 continue;
             }
             let dest = self.0.entry(id).or_default();
             dest.total.add(p.total);
+            if dest.first.is_none() {
+                dest.first = p.first.map(|(t, at)| (t, at + active));
+            }
             dest.recent.extend(p.recent.iter().copied());
             while dest.recent.len() > 302 {
                 dest.recent.pop_front();
@@ -180,7 +195,7 @@ pub fn fill(v: &mut Value, s: &Segment, live: Option<&State>, now: f64, active: 
                 .and_then(|l| l.battle.names.get(&id))
                 .cloned()
                 .unwrap_or_else(|| format!("队友 {}", rows.len()));
-            json!({"character_id":rows.len(),"name":name,"self":false,"away":away,"kills":all.kills,"damage":(all.hits>0).then_some(all.damage),"hits":all.hits,"partial":all.partial})
+            json!({"character_id":rows.len(),"name":name,"self":false,"away":away,"kills":all.kills,"damage":all.measured.then_some(all.damage),"hits":all.hits,"partial":all.partial})
         };
         if own {
             row["exp_received"] = json!(s.exp);
@@ -198,12 +213,15 @@ pub fn fill(v: &mut Value, s: &Segment, live: Option<&State>, now: f64, active: 
             row["kill_exp"] = json!((!own || all.kills == s.kills)
                 .then(|| all.value())
                 .flatten());
-            let measured = all.hits > 0 && !all.partial;
+            let measured = all.measured && !all.partial;
+            let (first, at) = p.first.unwrap_or((s.start, 0.));
+            row["partial"] = all.partial.into();
             row["dps"] = json!((measured && active && !away)
-                .then(|| p.window(now, 60.).damage as f64 / span.min(60.)));
+                .then(|| p.window(now, 60.).damage as f64 / (now - first).clamp(1., 60.)));
             row["dps_5m"] = json!(measured.then_some(five.damage as f64 / span.min(300.)));
             row["average_dps"] =
-                json!((measured && s.active > 0.).then(|| all.damage as f64 / s.active));
+                json!((measured && s.active > 0.)
+                    .then(|| all.damage as f64 / (s.active - at).max(1.)));
         }
         if own
             && live.is_some_and(|l| {
@@ -238,6 +256,18 @@ pub fn fill(v: &mut Value, s: &Segment, live: Option<&State>, now: f64, active: 
     for k in ["dps", "average_dps"] {
         v[k] = rows[0][k].clone()
     }
+    rows[1..].sort_by(|a, b| {
+        a["away"]
+            .as_bool()
+            .cmp(&b["away"].as_bool())
+            .then_with(|| {
+                b["damage"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["damage"].as_u64().unwrap_or(0))
+            })
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
     v["combat"] = Value::Array(rows)
 }
 #[test]

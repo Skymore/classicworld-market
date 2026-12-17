@@ -8,7 +8,6 @@ pub struct Bag {
     cap: [u16; 6],
     slots: Slots,
     pub gear: crate::gear::Gear,
-    pub added: Vec<crate::gear::Piece>,
     pub specials: u64,
     pub cash_moves: u64,
 }
@@ -46,6 +45,18 @@ impl Bag {
             }
         }
         Some((p + 96, d.get(p + 69..p + 96)?))
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(rows: &[(u16, u32, u16)]) -> Self {
+        Self {
+            cap: [48; 6],
+            slots: rows
+                .iter()
+                .map(|&(slot, id, n)| (((id / 1_000_000) as u8, slot), (id, n)))
+                .collect(),
+            gear: crate::gear::Gear::snapshot(&[], 48).unwrap(),
+            ..Self::default()
+        }
     }
     pub fn balance(d: &[u8], shift: usize) -> Option<u64> {
         let n = u64::from_le_bytes(Self::header(d, shift)?.1[..8].try_into().ok()?);
@@ -121,6 +132,11 @@ impl Bag {
             ..Default::default()
         })
     }
+    // A purchase revision tracks visible positions. Equipment worn on
+    // the character, capacity flags and cash counters are not bag slots.
+    pub fn same_positions(&self, other: &Self) -> bool {
+        self.slots == other.slots && self.gear.same_bag(&other.gear)
+    }
     pub fn totals(&self) -> BTreeMap<u32, u64> {
         let mut rows = BTreeMap::new();
         for &(id, n) in self.slots.values() {
@@ -128,26 +144,31 @@ impl Bag {
         }
         rows
     }
-    pub fn losses(&self, other: &Self) -> BTreeMap<u32, u64> {
-        let mut loss = BTreeMap::new();
-        for (&(category, _), &(item, n)) in &self.slots {
-            if category == 2 && !matches!(item / 10000, 207 | 233) {
-                *loss.entry(item).or_insert(0u64) += u64::from(n)
+    // Net all stack writes before assigning a gain or loss. A slot swap or
+    // stack split must not look like a pickup followed by consumption.
+    pub fn changes(&self, other: &Self) -> BTreeMap<u32, i64> {
+        let mut changes = BTreeMap::new();
+        for (slot, &(id, n)) in &self.slots {
+            if other.slots.get(slot) != Some(&(id, n)) {
+                *changes.entry(id).or_insert(0i64) -= i64::from(n);
             }
         }
-        for &(item, n) in other.slots.values() {
-            if let Some(v) = loss.get_mut(&item) {
-                *v = v.saturating_sub(n.into())
+        for (slot, &(id, n)) in &other.slots {
+            if self.slots.get(slot) != Some(&(id, n)) {
+                *changes.entry(id).or_insert(0i64) += i64::from(n);
             }
         }
-        loss.retain(|_, v| *v > 0);
-        loss
+        changes.retain(|_, v| *v != 0);
+        changes
     }
     pub fn slot_losses(&self, other: &Self, id: u32) -> Vec<(u16, u16)> {
         self.slots
             .iter()
             .filter(|&(&(c, _), &(item, _))| c == 2 && item == id)
-            .map(|(&(_, slot), &(_, n))| (slot, n.saturating_sub(other.uses(slot, id))))
+            .filter_map(|(&(_, slot), &(_, n))| {
+                let lost = n.saturating_sub(other.uses(slot, id));
+                (lost > 0).then_some((slot, lost))
+            })
             .collect()
     }
     pub fn uses(&self, slot: u16, item: u32) -> u16 {
@@ -168,7 +189,6 @@ impl Bag {
                 .len()
                 .checked_sub(usize::from(data.get(3) == Some(&1)))?,
         )?;
-        self.added.clear();
         self.specials = 0;
         self.cash_moves = 0;
         if d.len() < 9 || d[8] != 0 || d[2] > 1 || d[3] > 1 {
@@ -190,7 +210,7 @@ impl Bag {
                 if !seen.insert(slot) {
                     return None;
                 }
-                trial.added.push(trial.gear.add(&d[at + 2..at + size])?);
+                trial.gear.add(&d[at + 2..at + size])?;
                 at += size;
             }
             if seen.len() < count && !matches!(d.get(at + 1), Some(2..=4)) {
@@ -238,9 +258,7 @@ impl Bag {
                         if row[0] != 1 || word(row, 1) / 1000000 != 1 || row[5] != 0 {
                             return None;
                         }
-                        if let Some(piece) = self.gear.add(&d[p - 2..]) {
-                            self.added.push(piece)
-                        }
+                        self.gear.add(&d[p - 2..]);
                         p = d.len();
                     }
                     2 => {
@@ -378,12 +396,15 @@ mod tests {
             d.extend(row);
         }
         d.extend([1, 2, 1, 0, 6, 0]);
+        b.gear = crate::gear::Gear::snapshot(&[], 48).unwrap();
+        let before = b.gear.clone();
         assert!(b.update(&d[..d.len() - 1]).is_none());
         assert_eq!(b.uses(1, 2000000), 8);
-        assert!(b.added.is_empty());
+        assert!(before.gains(&b.gear).is_empty());
         b.update(&d).unwrap();
-        assert_eq!(b.added.len(), 2);
-        assert_eq!(b.added[1].enhancements, Some(5));
+        let gains = before.gains(&b.gear);
+        assert_eq!(gains.len(), 2);
+        assert_eq!(gains[1].1.unwrap().enhancements, Some(5));
         assert_eq!(b.uses(1, 2000000), 6);
         d[9 + 140 + 2] = 1;
         assert!(b.update(&d).is_none());

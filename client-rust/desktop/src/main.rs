@@ -11,11 +11,13 @@ mod business;
 mod buyer;
 mod channels;
 mod cloud;
+mod collector;
 mod combat;
 mod details;
 #[cfg(feature = "internal-tools")]
 mod diagnostics;
 mod grind_cloud;
+mod grind_restart;
 #[cfg(not(feature = "internal-tools"))]
 mod diagnostics {
     use windows_sys::Win32::Foundation::HWND;
@@ -45,8 +47,10 @@ mod pets;
 mod prices;
 mod priority;
 mod profile;
+mod rebuild;
 mod recording;
 mod repair;
+mod scan_guard;
 mod scanner;
 mod services;
 mod settings;
@@ -56,7 +60,7 @@ mod sync;
 mod timeline;
 mod update;
 mod wire;
-const REPLAY_VERSION: &str = "r31-2026-12-16";
+const REPLAY_VERSION: &str = "r32-2026-12-16";
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -82,13 +86,17 @@ fn home() -> Result<std::path::PathBuf> {
 fn main() -> Result<()> {
     use std::path::Path;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.is_empty() {
+        return scan_guard::supervise();
+    }
     let init = settings::init();
-    if args.is_empty() && init.is_err() {
+    if args.first().is_some_and(|s| s == "--managed-desktop") && init.is_err() {
         ui::settings_warning()
     }
-    let Some(command) = args.first() else {
-        return ui::run(false);
-    };
+    let command = &args[0];
+    if command == "--managed-desktop" {
+        return scan_guard::managed();
+    }
     let path = || args.get(1).map(Path::new).ok_or("需要文件路径");
     if !matches!(
         command.to_str(),
@@ -198,6 +206,10 @@ fn main() -> Result<()> {
                 live::capture(secs, &home()?.join("pending"), |_| true, None, None)?
             );
         }
+        Some("--import-market-history") => println!(
+            "{}",
+            business::market::migrate(path()?, &home()?.join("market-history"), |_| true)?
+        ),
         Some("--audit-history" | "--repair") => {
             let save = command == "--repair";
             println!("{}", repair::process(path()?, save, |_| true)?);

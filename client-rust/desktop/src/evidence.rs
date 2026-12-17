@@ -194,20 +194,27 @@ impl Market {
         Some(v)
     }
     pub fn observe(&mut self, d: &[u8], loc: Option<(u8, u32)>, t: f64) -> Option<Evidence> {
-        let (channel, map) = loc?;
-        if channel == 0 || !(80002000..=80002022).contains(&map) || d.len() < 2 {
+        if d.len() < 2 {
             return None;
         }
         match short(d, 0) {
             0x22a | 0x22d => {
                 let (who, name) = identity(d)?;
+                let position = stall(d);
+                let in_room = loc.is_some_and(|(channel, map)| {
+                    channel > 0 && (80002001..=80002022).contains(&map)
+                });
+                if !in_room && position.is_none() {
+                    self.players.remove(&who);
+                    return None;
+                }
                 if self.players.len() < 500 || self.players.contains_key(&who) {
                     self.players.insert(
                         who,
                         Player {
-                            name: name.into(),
+                            name: if in_room { name.into() } else { String::new() },
                             seen_at: t,
-                            stall: stall(d),
+                            stall: position,
                         },
                     );
                 }
@@ -224,11 +231,14 @@ impl Market {
             0x22b | 0x22e if d.len() == 6 => {
                 let character_id = word(d, 2);
                 let p = self.players.remove(&character_id)?;
-                let room = (map - 80002000) as u8;
-                if room == 0 {
+                let (channel, map) = loc?;
+                if p.name.is_empty() || channel == 0 || !(80002001..=80002022).contains(&map) {
                     return None;
                 }
-                let location = Place { channel, room };
+                let location = Place {
+                    channel,
+                    room: (map - 80002000) as u8,
+                };
                 return Some(Evidence::Departure(Departure {
                     event_id: id((&location, character_id, p.seen_at, t)),
                     version: 1,
@@ -254,7 +264,9 @@ impl Observer {
         self.ids.clear();
         if d.len() >= 512 {
             let a = word(d, 158);
-            self.me = (a != 0
+            self.me = (ch > 0
+                && (80002000..=80002022).contains(&map)
+                && a != 0
                 && a == word(d, 162)
                 && valid_name(d[170..183].split(|c| *c == 0).next().unwrap_or_default()))
             .then_some(a)
@@ -340,6 +352,10 @@ struct Row {
     item_value: u64,
     consume_cost: u64,
     drops: Vec<DropRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_kills: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seen_drops: Vec<DropRow>,
     mobs: Vec<Mob>,
 }
 fn top(src: &BTreeMap<u32, u64>, limit: usize) -> Vec<(u32, u64)> {
@@ -444,6 +460,15 @@ impl Row {
             && self.consume_cost <= 10_000_000_000_000
             && self.drops.len() <= 200
             && self.mobs.len() <= 50
+            && self.seen_kills.is_none_or(|n| n <= 1_000_000)
+            && (self.seen_kills.is_some() || self.seen_drops.is_empty())
+            && self.seen_drops.len() <= 200
+            && counts(
+                self.seen_drops
+                    .iter()
+                    .map(|d| (d.item_id, d.quantity))
+                    .collect(),
+            )
             && counts(self.drops.iter().map(|d| (d.item_id, d.quantity)).collect())
             && counts(self.mobs.iter().map(|d| (d.mob_id, d.kills)).collect())
     }
@@ -454,27 +479,15 @@ pub fn uploads(stats: &Stats, prices: &crate::prices::Book) -> Vec<Evidence> {
         if !stats.rules.upload || run.active < f64::from(stats.rules.min_upload_seconds) {
             continue;
         }
-        let mut groups: Vec<Segment> = vec![];
-        for &i in &run.indices {
+        let groups = Segment::map_sections(run.indices.iter().map(|&i| {
             let seg = &stats.segments[i];
-            if groups.last().is_none_or(|g| g.map != seg.map) {
-                groups.push(Segment {
-                    start: seg.start,
-                    level: seg.level,
-                    job: seg.job,
-                    map: seg.map,
-                    ..Default::default()
-                })
-            }
-            let g = groups.last_mut().unwrap();
-            g.absorb(seg);
-            g.active += seg.duration();
-        }
+            (seg, seg.duration())
+        }));
         let rows: Vec<_> = groups
             .iter()
             .filter(|g| g.active >= 60.)
             .filter_map(|s| {
-                let (loot, cost, _) = prices.value(s);
+                let (loot, cost, _) = prices.map_value(s);
                 Some(Row {
                     map_id: s.map?,
                     job: s.job,
@@ -482,11 +495,16 @@ pub fn uploads(stats: &Stats, prices: &crate::prices::Book) -> Vec<Evidence> {
                     active_seconds: s.active.round_ties_even() as u32,
                     exp: s.exp,
                     kills: s.kills,
-                    kills_estimated: false,
+                    kills_estimated: run.kills_estimated,
                     mesos: s.mesos,
                     item_value: loot,
                     consume_cost: cost,
                     drops: top(&s.loot, 200)
+                        .into_iter()
+                        .map(|(item_id, quantity)| DropRow { item_id, quantity })
+                        .collect(),
+                    seen_kills: Some(s.seen_kills),
+                    seen_drops: top(&s.seen_drops, 200)
                         .into_iter()
                         .map(|(item_id, quantity)| DropRow { item_id, quantity })
                         .collect(),
@@ -662,13 +680,25 @@ mod tests {
         }
         s.account(Some(12345678), 301., Kill(88));
         s.account(Some(12345678), 302., Item(2020027, 2));
+        let ending = std::sync::Arc::make_mut(&mut s.rules);
+        ending.exclude_enabled = true;
+        ending.exclude_loot.insert(2020027);
         s.control("end", 303.);
-        let events = uploads(&s, &Default::default());
+        let mut prices = crate::prices::Book::default();
+        let rules = std::sync::Arc::make_mut(&mut prices.rules);
+        rules.exclude_enabled = true;
+        rules.exclude_loot.insert(2020027);
+        assert_eq!(prices.value(&s.runs[0]).0, 0);
+        s.segments[0].seen_kills = 1;
+        s.segments[0].seen_drops.insert(4000019, 1);
+        let events = uploads(&s, &prices);
         assert_eq!(events.len(), 1);
         let (route, data) = events[0].clean(304.).unwrap();
         assert_eq!(route, GRIND);
         let v: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(v["segments"][0]["item_value"], 1500);
+        assert_eq!(v["segments"][0]["seen_kills"], 1);
+        assert_eq!(v["segments"][0]["seen_drops"][0]["item_id"], 4000019);
         assert_eq!(v["segments"][0]["mobs"][0]["mob_id"], 88);
         assert!(v.get("combat").is_none());
         assert!(events[0].clean(4e6).is_err());

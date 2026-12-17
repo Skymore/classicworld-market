@@ -2,7 +2,7 @@
 //! store pet names or serials in history, logs or uploads.
 use crate::business::{short, word};
 use std::collections::HashMap;
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pet {
     item: u32,
     level: u8,
@@ -12,9 +12,19 @@ struct Pet {
     last: Option<f64>,
     home: Option<f64>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pets(HashMap<[u8; 8], Pet>);
 impl Pets {
+    // Tracker.carry_buffs fills missing serials only. A sighting on
+    // this connection takes priority over a previous channel's snapshot.
+    pub(crate) fn carry_from(&mut self, previous: &Self) {
+        for (&serial, old) in &previous.0 {
+            if self.0.len() >= 256 {
+                break;
+            }
+            self.0.entry(serial).or_insert_with(|| old.clone());
+        }
+    }
     pub fn observe(&mut self, d: &[u8], snapshot: bool, t: f64) -> u64 {
         let mut keys = Vec::new();
         let mut p = 2;

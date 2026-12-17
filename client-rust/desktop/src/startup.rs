@@ -17,6 +17,22 @@ pub(super) struct Connect {
 }
 
 impl Connect {
+    pub(super) fn reattach(epoch: u64) -> Self {
+        Self {
+            last_epoch: epoch,
+            ..Self::default()
+        }
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.selecting
+            .as_ref()
+            .is_some_and(|c| matches!(c.phase, Phase::Changing(_)))
+    }
+    fn known(&self, epoch: u64) -> bool {
+        // A resident collector may have resumed on an ordinary portal
+        // without observing this session's original channel handshake.
+        epoch > self.last_epoch || (self.last_epoch == 0 && self.expected_room.is_none())
+    }
     pub(super) fn recover_bindings(epoch: u64, room: u8) -> Self {
         Self {
             last_epoch: epoch,
@@ -27,7 +43,7 @@ impl Connect {
     pub(super) fn needs_reset(&self, epoch: u64, place: Option<(u8, u8)>, v: &View) -> bool {
         self.selecting.is_none()
             && self.opened.is_none()
-            && ((epoch > self.last_epoch && place.is_some())
+            && ((self.known(epoch) && place.is_some())
                 || v.channel.is_some_and(|(_, picked, _)| picked.is_some()))
     }
     pub(super) fn status(&self) -> String {
@@ -62,7 +78,7 @@ impl Connect {
         epoch: u64,
     ) -> Result<ChangeStep> {
         use ChangeStep::*;
-        if !listening {
+        if !listening || !connected {
             return Ok(Wait);
         }
         if v.shop || v.leave.is_some() {
@@ -91,11 +107,6 @@ impl Connect {
                     if epoch != c.epoch {
                         return Err("未确认换线结果，已保留扫描进度".into());
                     }
-                    // During channel handoff the old socket can disappear well
-                    // before the new one exists. No input until reconnected.
-                    if !connected {
-                        return Ok(Wait);
-                    }
                     if self.attempt >= 3 {
                         return Err("尝试了 3 个频道，未收到新地图".into());
                     }
@@ -113,9 +124,6 @@ impl Connect {
             if epoch != c.epoch {
                 return Err("选择频道时连接已变化".into());
             }
-            if !connected {
-                return Ok(Wait);
-            }
             if c.at.elapsed() > Duration::from_secs(3) {
                 // No Return was sent, so this does not consume a channel.
                 self.attempt = self.attempt.saturating_sub(1);
@@ -124,7 +132,7 @@ impl Connect {
             return c.select(v);
         }
 
-        if let Some((ch, _)) = place.filter(|_| epoch > self.last_epoch) {
+        if let Some((ch, _)) = place.filter(|_| self.known(epoch)) {
             if !(1..=40).contains(&ch) {
                 return Err("不支持的频道".into());
             }
@@ -139,7 +147,7 @@ impl Connect {
         if epoch != self.last_epoch {
             return Err("请进入自由市场后再扫描".into());
         }
-        if !connected || self.retry_at.is_some_and(|t| Instant::now() < t) {
+        if self.retry_at.is_some_and(|t| Instant::now() < t) {
             return Ok(Wait);
         }
         if self.opened.is_none() {
@@ -303,6 +311,28 @@ mod tests {
             c.step(&View::default(), true, true, Some((21, 9)), 9)?,
             Accepted
         );
+        Ok(())
+    }
+    #[test]
+    fn disconnection_requires_fresh_evidence_and_a_resident_portal_is_usable() -> Result<()> {
+        let v = View::default();
+        let mut c = Connect::default();
+        assert_eq!(c.step(&v, true, false, Some((5, 6)), 0)?, Wait);
+        assert_eq!(c.step(&v, true, true, Some((5, 6)), 0)?, Accepted);
+        let mut c = Connect::reattach(7);
+        assert_eq!(c.step(&v, true, true, None, 7)?, Key(VK_ESCAPE));
+        assert_eq!(
+            c.step(&selector(5, None), true, true, None, 7)?,
+            Key(VK_RIGHT)
+        );
+        assert!(!c.pending());
+        assert_eq!(
+            c.step(&selector(5, Some(6)), true, true, None, 7)?,
+            Key(VK_RETURN)
+        );
+        assert!(c.pending());
+        assert_eq!(c.step(&v, true, true, Some((6, 6)), 7)?, Wait);
+        assert_eq!(c.step(&v, true, true, Some((6, 6)), 8)?, Accepted);
         Ok(())
     }
     #[test]

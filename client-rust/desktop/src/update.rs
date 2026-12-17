@@ -386,7 +386,7 @@ fn supervise(dir: &Path, c: &Candidate, child: &mut std::process::Child) -> Resu
     }
     quarantine(dir, c)?;
     Err(format!(
-        "{} 异常退出，已回退到 OneBanana v{}。未自动恢复采集或跑店",
+        "{} 异常退出，已回退到 OneBanana v{}。正在恢复采集，扫描需手动启动",
         c.version,
         env!("CARGO_PKG_VERSION")
     )
@@ -738,6 +738,48 @@ mod tests {
     }
 }
 
+// Exercise the actual parent wait path across extended idle periods.
+// The fixture is this test binary only. It has no GUI, collector or network.
+#[test]
+#[ignore = "explicit long-running local supervisor test"]
+fn late_failure_after_idle() -> Result<()> {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let seconds = std::env::var("ONEBANANA_UPDATE_SOAK_SECONDS")?.parse::<u64>()?;
+    assert!((1..=86400).contains(&seconds));
+    if std::env::var_os("ONEBANANA_UPDATE_SOAK_CHILD").is_some() {
+        std::thread::sleep(Duration::from_secs(seconds));
+        std::process::exit(27);
+    }
+    let dir = std::env::temp_dir().join(crate::account::random()?);
+    fs::create_dir(&dir)?;
+    let candidate = Candidate {
+        hash: digest(b"fixture-program"),
+        archive: digest(b"fixture-archive"),
+        version: "v0.0.1".into(),
+        path: dir.clone(),
+    };
+    remember(&dir, &candidate)?;
+    assert!(previously_installed(&dir, &candidate));
+    let start = Instant::now();
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", "update::late_failure_after_idle"])
+        .env("ONEBANANA_UPDATE_SOAK_CHILD", "1")
+        .stdout(Stdio::null())
+        .stdin(Stdio::null())
+        .spawn()?;
+    eprintln!("watching fixture {} for {seconds}s", child.id());
+    assert!(supervise(&dir, &candidate, &mut child).is_err());
+    assert_eq!(child.wait()?.code(), Some(27));
+    assert!(start.elapsed() >= Duration::from_secs(seconds));
+    assert!(!previously_installed(&dir, &candidate));
+    assert!(dir.join(format!("blocked-{}", candidate.archive)).is_file());
+    assert!(dir.join(format!("failed-{}", candidate.hash)).is_file());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
 #[cfg(test)]
 #[test]
 fn verify_local_package() -> Result<()> {

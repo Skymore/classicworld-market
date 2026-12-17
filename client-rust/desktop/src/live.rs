@@ -60,6 +60,24 @@ pub fn verified(
         peer.port(),
     )))
 }
+// Invoked by Packet Monitor only on unknown loopback SYNs. Require the
+// socket owner to be both in the previous snapshot and still a game process.
+fn loopback_owner(pids: &HashSet<u32>, a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    if !a.ip().is_loopback() || !b.ip().is_loopback() {
+        return false;
+    }
+    let mut owners = HashMap::new();
+    if read_owners(pids, &mut Vec::new(), &mut owners).is_err() {
+        return false;
+    }
+    let Some(pid) = owners
+        .get(&(a.ip(), a.port(), b.ip(), b.port()))
+        .or_else(|| owners.get(&(b.ip(), b.port(), a.ip(), a.port())))
+    else {
+        return false;
+    };
+    game_pids().is_ok_and(|current| current.contains(pid))
+}
 fn topology(owners: &HashSet<Flow>) -> [usize; 4] {
     let mut counts = [0; 4];
     for &(remote, _, _, _) in owners {
@@ -79,9 +97,14 @@ pub fn accelerator_status() -> Result<String> {
     )
 }
 fn owned(pids: &HashSet<u32>) -> io::Result<HashSet<Flow>> {
-    read_owners(pids, &mut Vec::new())
+    read_owners(pids, &mut Vec::new(), &mut HashMap::new())
 }
-fn read_owners(pids: &HashSet<u32>, buf: &mut Vec<u32>) -> io::Result<HashSet<Flow>> {
+fn read_owners(
+    pids: &HashSet<u32>,
+    buf: &mut Vec<u32>,
+    by_pid: &mut HashMap<Flow, u32>,
+) -> io::Result<HashSet<Flow>> {
+    by_pid.clear();
     let mut result = HashSet::new();
     if pids.is_empty() {
         return Ok(result);
@@ -150,12 +173,14 @@ fn read_owners(pids: &HashSet<u32>, buf: &mut Vec<u32>) -> io::Result<HashSet<Fl
                     }
                 };
                 if pids.contains(&pid) && (3..=5).contains(&state) {
-                    result.insert((
+                    let flow = (
                         r.to_canonical(),
                         u16::from_be(rp as u16),
                         l.to_canonical(),
                         u16::from_be(lp as u16),
-                    ));
+                    );
+                    result.insert(flow);
+                    by_pid.insert(flow, pid);
                 }
             }
             break;
@@ -165,101 +190,24 @@ fn read_owners(pids: &HashSet<u32>, buf: &mut Vec<u32>) -> io::Result<HashSet<Fl
 }
 #[derive(Default)]
 struct Session {
+    pid: u32,
+    feed: Option<std::sync::Arc<crate::route::Feed>>,
     wire: Connection,
+    pending_role: Option<resume::Role>,
     state: State,
     name: String,
 }
-// A single short-lived resume point for an idle update or a clean restart.
-// The file lives outside all upload directories. Only its creating Windows
-// user can unseal it. A fresh game connection or changed PID never inherits it.
-const RESUME_SALT: &[u8] = b"OneBanana/native-resume/1";
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResumePoint {
-    saved: f64,
-    owner: String,
-    cursor: crate::wire::Cursor,
-}
-fn owner_key(pid: u32, flow: &Flow) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(format!("{pid}/{flow:?}")))
-}
-impl ResumePoint {
-    fn save(
-        path: &std::path::Path,
-        pid: u32,
-        flow: &Flow,
-        cursor: crate::wire::Cursor,
-        time: f64,
-    ) -> Result<()> {
-        use std::io::Write;
-        let point = Self {
-            saved: time,
-            owner: owner_key(pid, flow),
-            cursor,
-        };
-        let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        serde_json::to_writer(&mut zip, &point)?;
-        let encrypted = crate::identity::protect_bytes(&zip.finish()?, true, RESUME_SALT)?;
-        if encrypted.len() > 4096 {
-            return Err("恢复信息超限".into());
+impl Session {
+    fn disconnect(&self, stats: &mut Stats, recorder: &mut crate::recording::Recorder, time: f64) {
+        if let Some(feed) = &self.feed {
+            feed.lock().unwrap().invalidate(&self.name);
         }
-        let mut output = std::fs::File::create_new(path)?;
-        output.write_all(&encrypted)?;
-        Ok(())
-    }
-    fn take(path: &std::path::Path, time: f64) -> Option<Self> {
-        use std::io::Read;
-        use std::os::windows::fs::MetadataExt;
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
-            return None;
+        if stats.disconnect(&self.state, time) {
+            recorder.disconnect(time, &self.name);
         }
-        let mut data = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(4097)
-            .read_to_end(&mut data)
-            .ok()?;
-        std::fs::remove_file(path).ok()?;
-        let sealed = crate::identity::protect_bytes(&data, false, RESUME_SALT).ok()?;
-        let mut decoded = Vec::new();
-        flate2::read::ZlibDecoder::new(&sealed[..])
-            .take(32769)
-            .read_to_end(&mut decoded)
-            .ok()?;
-        if decoded.len() > 32768 {
-            return None;
-        }
-        let point: Self = serde_json::from_slice(&decoded).ok()?;
-        (0.0..=300.)
-            .contains(&(time - point.saved))
-            .then_some(point)
-    }
-    fn restore(
-        self,
-        pids: &HashSet<u32>,
-        owners: &HashSet<Flow>,
-        time: f64,
-    ) -> Option<(Flow, Session)> {
-        if pids.len() != 1 || !(0.0..=300.).contains(&(time - self.saved)) {
-            return None;
-        }
-        let pid = *pids.iter().next()?;
-        let flow = *owners
-            .iter()
-            .find(|flow| owner_key(pid, flow) == self.owner)?;
-        Some((
-            flow,
-            Session {
-                wire: Connection::resume(self.cursor)?,
-                name: format!("resume-{time:.6}"),
-                // No previous actor, map, action, keys, inventory or automation.
-                ..Default::default()
-            },
-        ))
     }
 }
+pub(crate) mod resume;
 fn assist<'a>(
     memory: &mut crate::memory::Memory,
     stats: &Stats,
@@ -269,18 +217,41 @@ fn assist<'a>(
     if !stats.rules.enabled {
         return;
     }
-    let mut eligible =
-        sessions.filter(|s| s.state.actor.is_some() && t - s.state.assist.last_frame <= 2.);
-    let Some(one) = eligible.next() else { return };
-    if eligible.next().is_some() {
-        return;
+    // Read-only observations have no input target. Track every current
+    // character independently, ignoring the old stream during a reconnect.
+    for session in sessions {
+        let st = &mut session.state;
+        if st.actor.is_some()
+            && !st.retired(stats)
+            && (0.0..=2.).contains(&(t - st.assist.last_frame))
+        {
+            memory.observe(stats, st, t);
+        }
     }
-    memory.observe(stats, &mut one.state, t);
-    if !stats.rules.auto_potion && !stats.rules.auto_buff {
-        return;
+}
+fn health<'a>(
+    summary: &mut String,
+    stats: &Stats,
+    sessions: impl Iterator<Item = &'a Session>,
+    t: f64,
+) {
+    let mut hungry = 0;
+    let mut low = false;
+    for session in sessions {
+        let st = &session.state;
+        if st.retired(stats) || !(0.0..=15.).contains(&(t - st.assist.last_frame)) {
+            continue;
+        }
+        hungry += st.hungry(t);
+        low |= st
+            .hp
+            .is_some_and(|[hp, max]| hp > 0 && hp < st.assist.danger(max));
     }
-    if let Some((_, scan)) = one.state.help(t, stats) {
-        let _ = crate::assist::press(scan);
+    if hungry > 0 {
+        summary.push_str(&format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只"));
+    }
+    if low && stats.rules.hp_warn {
+        summary.push_str("\r\n低血量提醒    HP 低于当前地图的危险线");
     }
 }
 struct Sink<'a> {
@@ -288,7 +259,6 @@ struct Sink<'a> {
     recorder: &'a mut crate::recording::Recorder,
     queue: &'a std::path::Path,
     extra: &'a std::path::Path,
-    route: Option<&'a crate::route::Feed>,
     saved: &'a mut u64,
     failed: &'a mut u64,
 }
@@ -299,10 +269,11 @@ impl Sink<'_> {
             recorder,
             queue,
             extra,
-            route,
             saved,
             failed,
         } = self;
+        let feed = session.feed.clone();
+        let route = feed.as_deref();
         let mut gaps = session.wire.take_discontinuity().into_iter().peekable();
         let mut events = events.into_iter();
         for index in 0..=events.len() {
@@ -325,17 +296,22 @@ impl Sink<'_> {
                 }
             }
             let Some(event) = events.next() else { break };
+            if session.pending_role.is_some() {
+                if let Event::Server(frame) = &event {
+                    if let Some(old) = session.bind_role(stats, time, frame) {
+                        recorder.resume_gap(time, &session.name, old);
+                    }
+                }
+            }
             recorder.event(time, &session.name, &event);
             session.state.assist.last_frame = time;
-            if route.is_none() && stats.rules.enabled {
+            if stats.rules.enabled {
                 let help = &mut session.state.assist;
                 help.live = true;
-                if stats.rules.auto_potion || stats.rules.auto_buff {
-                    match &event {
-                        Event::Client(Some(212), data) => help.keys.edit(data),
-                        Event::Server(data) => help.keys.server(data),
-                        _ => (),
-                    }
+                match &event {
+                    Event::Client(Some(212), data) => help.keys.edit(data),
+                    Event::Server(data) => help.keys.server(data),
+                    _ => (),
                 }
             }
             match event {
@@ -370,7 +346,11 @@ impl Sink<'_> {
                     if let Some(track) = route {
                         let mut tracker = track.lock().unwrap();
                         if d.len() >= 2 && matches!(crate::business::short(&d, 0), 0x1a6 | 0x1a9) {
-                            tracker.enter(&session.name, session.state.location)
+                            tracker.enter(
+                                &session.name,
+                                session.state.location,
+                                crate::business::market::is_channel_entry(&d),
+                            )
                         }
                         if tracker.matches(&session.name) {
                             tracker.last = Some(Instant::now());
@@ -382,11 +362,7 @@ impl Sink<'_> {
                             {
                                 tracker.bag = crate::details::holdings(&session.state);
                             }
-                            if d.len() >= 2
-                                && matches!(crate::business::short(&d, 0), 0x577 | 0x57a)
-                            {
-                                tracker.listing = serde_json::Value::Null;
-                            }
+                            tracker.shop_signal(&d);
                             tracker.keys.server(&d)
                         }
                     }
@@ -400,8 +376,7 @@ impl Sink<'_> {
         }
     }
 }
-// Follow live preferences without silently arming an input or recording
-// permission that was absent (or subsequently disabled) at confirmation.
+// The recorder is opened with the capture. Stop immediately when disabled.
 struct RuntimeRules(std::sync::Arc<crate::settings::Settings>);
 impl RuntimeRules {
     fn apply(&mut self, stats: &mut Stats, recorder: &mut crate::recording::Recorder, t: f64) {
@@ -418,8 +393,6 @@ impl RuntimeRules {
             recorder.stop(t)
         }
         cfg.record_frames = recorder.active();
-        cfg.auto_buff &= cfg.enabled && stats.rules.auto_buff;
-        cfg.auto_potion &= cfg.enabled && stats.rules.auto_potion;
         stats.rules = std::sync::Arc::new(cfg);
         self.0 = next;
     }
@@ -438,13 +411,12 @@ pub fn capture(
     queue: &std::path::Path,
     mut emit: impl FnMut(String) -> bool,
     control: Option<std::sync::mpsc::Receiver<&'static str>>,
-    route: Option<&crate::route::Feed>,
+    feeds: Option<&crate::collector::Feeds>,
 ) -> Result<String> {
     let extra = queue.with_file_name("statistics");
-    let mut source = Source::new()?;
-    let (v4, v6, _) = source.counts();
+    let mut source = Source::recovering();
     let mut monitor = cw_transport::monitor::Monitor::open().ok();
-    if v4 + v6 == 0 && monitor.is_none() {
+    if !source.available() && monitor.is_none() {
         return Err(format!("需要管理员权限。Winsock {}", source.last_error).into());
     }
     let filter = |monitor: Option<&cw_transport::monitor::Monitor>, owners: &HashSet<Flow>| {
@@ -464,12 +436,12 @@ pub fn capture(
     };
     let mut burst = 0;
     let mut sessions = HashMap::<Flow, Session>::new();
-    let resume_file = (control.is_some() || route.is_some())
+    let resume_file = (control.is_some() || feeds.is_some())
         .then(|| crate::home().map(|p| p.join("native-resume.dpapi")))
         .transpose()?;
     let mut checkpoint = resume_file
         .as_deref()
-        .and_then(|path| ResumePoint::take(path, crate::now()));
+        .and_then(|path| resume::take(path, crate::now()));
     let mut stats = Stats::configured();
     let mut policy = RuntimeRules(stats.rules.clone());
     let mut display = crate::alerts::Display::new();
@@ -482,10 +454,17 @@ pub fn capture(
     let mut refresh = start;
     let mut notify = start;
     let history = crate::home()?.join("history");
-    let mut recovery = crate::history::Recovery::new(&history);
+    let mut recovery = crate::history::Recovery::new(&history, &extra);
+    if feeds.is_some() {
+        recovery.attach(&mut stats, crate::now())?;
+        if let Some(restart) = recovery.restarted_at() {
+            recorder.command(restart, "restart");
+        }
+    }
     let mut paused = false;
     let mut pids = HashSet::new();
     let mut owners = HashSet::new();
+    let mut by_pid = HashMap::new();
     let mut table = Vec::new();
     let mut v6flows = Vec::new();
     let mut counts = [0u64; 2];
@@ -520,7 +499,9 @@ pub fn capture(
             retry_at = now + Duration::from_millis(25);
         }
         if now >= refresh {
-            let snapshot = game_pids().and_then(|p| read_owners(&p, &mut table).map(|o| (p, o)));
+            let snapshot =
+                game_pids().and_then(|p| read_owners(&p, &mut table, &mut by_pid).map(|o| (p, o)));
+            let checked = snapshot.is_ok();
             (pids, owners) = match snapshot {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -528,28 +509,41 @@ pub fn capture(
                     (HashSet::new(), HashSet::new())
                 }
             };
-            if route.is_some() && pids.len() != 1 {
-                return Err("跨房需要唯一游戏进程".into());
-            }
             if let Some(m) = &monitor {
-                m.watch_connections(!pids.is_empty());
+                m.watch_connections(&pids, loopback_owner);
             }
             filter(monitor.as_ref(), &owners);
-            if let Some(feed) = route {
-                let mut tracker = feed.lock().unwrap();
-                tracker.listening = true;
-                tracker.connected = !owners.is_empty();
+            let receiving = source.available() || monitor.is_some();
+            if let Some(feeds) = feeds {
+                if receiving {
+                    feeds.refresh(
+                        &pids,
+                        &owners
+                            .iter()
+                            .filter_map(|k| by_pid.get(k).copied())
+                            .collect(),
+                    );
+                }
+                feeds.source(receiving);
             }
             v6flows = owners.iter().filter(|k| k.0.is_ipv6()).copied().collect();
-            if let Some((flow, session)) = checkpoint
-                .take()
-                .and_then(|p| p.restore(&pids, &owners, time))
-            {
-                sessions.insert(flow, session);
+            // A transient TCP-table error on startup should not consume a
+            // checkpoint before a valid ownership snapshot exists.
+            if let Some(points) = checkpoint.take_if(|_| checked && receiving) {
+                for (flow, mut session) in resume::restore(points, &pids, &by_pid, time) {
+                    session.feed = feeds.map(|f| f.get(session.pid));
+                    sessions.insert(flow, session);
+                }
             }
             sessions.retain(|k, s| {
-                let mut keep = owners.contains(k);
+                // Losing a single owner-table query is not a TCP close.
+                let mut keep = !checked || owners.contains(k) && by_pid.get(k) == Some(&s.pid);
                 if keep {
+                    if !receiving {
+                        s.feed = None;
+                    } else if s.feed.is_none() {
+                        s.feed = feeds.map(|f| f.get(s.pid));
+                    }
                     // Tick both directions even on idle sockets. A failed client
                     // copy never tears down the server stream or its ledger.
                     for client in [false, true] {
@@ -562,7 +556,6 @@ pub fn capture(
                                 recorder: &mut recorder,
                                 queue,
                                 extra: &extra,
-                                route,
                                 saved: &mut saved,
                                 failed: &mut failed,
                             }
@@ -576,9 +569,7 @@ pub fn capture(
                     }
                 }
                 if !keep {
-                    if let Some(feed) = route {
-                        feed.lock().unwrap().invalidate(&s.name);
-                    }
+                    s.disconnect(&mut stats, &mut recorder, time);
                 }
                 keep
             });
@@ -598,10 +589,22 @@ pub fn capture(
         }
         recovery.poll(now, &stats, time);
         if now >= notify {
+            if let Some(feeds) = feeds {
+                feeds.health(
+                    !owners.is_empty(),
+                    counts[0] > 0,
+                    start.elapsed(),
+                    sessions.values().any(|s| s.wire.decoding()),
+                    stats.shops > 0,
+                );
+            }
             policy.apply(&mut stats, &mut recorder, time);
             reminders.clear();
             for s in sessions.values_mut() {
-                reminders.extend(s.state.reminders(time, stats.rules.buff_warn_seconds))
+                reminders.extend(
+                    s.state
+                        .reminders(&stats, time, stats.rules.buff_warn_seconds),
+                )
             }
             if cfg!(feature = "internal-tools") {
                 summary=format!("系统补充源 {}    游戏进程 {}    TCP 连接 {}    上行 {}    下行 {}    解码中断 {}\r\n待上传店铺 {}    即将到期 Buff {:?}\r\n{}",if monitor.is_some(){"已连接"}else{"不可用"},pids.len(),owners.len(),counts[1],counts[0],errors,saved,reminders,stats.summary());
@@ -615,10 +618,7 @@ pub fn capture(
                 time,
                 sessions.values().map(|s| &s.state),
             );
-            let hungry: usize = sessions.values().map(|s| s.state.hungry(time)).sum();
-            if hungry > 0 {
-                summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
-            }
+            health(&mut summary, &stats, sessions.values(), time);
             if cfg!(feature = "internal-tools") {
                 let (ipv4, ipv6, _) = source.counts();
                 summary += &format!(
@@ -646,9 +646,6 @@ pub fn capture(
             if paused {
                 summary += "\r\n已请求暂停当前场次"
             }
-            if stats.rules.hp_warn && stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
-                summary += "\r\n低血量提醒    HP 不足 25%"
-            }
             if recovery.errors() > 0 {
                 summary += "\r\n恢复文件写入失败，请检查存储空间"
             }
@@ -656,13 +653,11 @@ pub fn capture(
                 summary += "\r\n本机录像已停止，写入失败或队列过载"
             }
             stats.tick(time);
-            if route.is_none() {
-                display.render(&mut stats, time, &reminders, &mut summary)
-            }
+            display.render(&mut stats, time, &reminders, &mut summary);
             if !emit(summary.clone()) {
                 break;
             }
-            if control.is_some() && route.is_none() && pids.len() == 1 {
+            if control.is_some() && pids.len() == 1 {
                 assist(&mut memory, &stats, sessions.values_mut(), time);
             }
             notify = now + Duration::from_millis(500);
@@ -673,10 +668,13 @@ pub fn capture(
         } else {
             None
         };
-        let may_refresh = now >= retry_at;
+        // A local SYN may have just been authorized on the callback thread.
+        // Recheck ownership before decoding even inside the raw-source throttle.
+        let from_monitor = packet.is_some();
+        let may_refresh = from_monitor || now >= retry_at;
         let mut rediscover = |owners: &mut HashSet<Flow>, v6flows: &mut Vec<Flow>| -> bool {
             retry_at = now + Duration::from_millis(25);
-            match read_owners(&pids, &mut table) {
+            match read_owners(&pids, &mut table, &mut by_pid) {
                 Ok(found) => *owners = found,
                 Err(_) => {
                     table_errors += 1;
@@ -736,7 +734,7 @@ pub fn capture(
         if !owners.contains(&direct)
             && !owners.contains(&reverse)
             && may_refresh
-            && (flags & 2 != 0 || (at < end && crate::wire::initial(&raw[at..end])))
+            && (from_monitor || flags & 2 != 0 || (at < end && crate::wire::initial(&raw[at..end])))
             && !rediscover(&mut owners, &mut v6flows)
         {
             continue;
@@ -748,12 +746,20 @@ pub fn capture(
         } else {
             continue;
         };
+        let Some(&pid) = by_pid.get(&k) else { continue };
+        // A four-tuple can be reused by a different game after a quick reconnect.
+        if sessions
+            .get(&k)
+            .is_some_and(|s| s.pid != pid || s.wire.replaced(client, seq, flags))
+        {
+            if let Some(old) = sessions.remove(&k) {
+                old.disconnect(&mut stats, &mut recorder, time);
+            }
+        }
         counts[usize::from(client)] += 1;
         if flags & 4 != 0 {
             if let Some(removed) = sessions.remove(&k) {
-                if let Some(feed) = route {
-                    feed.lock().unwrap().invalidate(&removed.name);
-                }
+                removed.disconnect(&mut stats, &mut recorder, time);
             }
             continue;
         }
@@ -763,6 +769,8 @@ pub fn capture(
         let session = sessions.entry(k).or_insert_with(|| {
             serial += 1;
             Session {
+                pid,
+                feed: feeds.map(|f| f.get(pid)),
                 name: format!("{time:.6}-{serial}"),
                 ..Default::default()
             }
@@ -771,9 +779,7 @@ pub fn capture(
             Err(_) => {
                 errors += 1;
                 if let Some(removed) = sessions.remove(&k) {
-                    if let Some(feed) = route {
-                        feed.lock().unwrap().invalidate(&removed.name);
-                    }
+                    removed.disconnect(&mut stats, &mut recorder, time);
                 }
             }
             Ok(events) => {
@@ -782,7 +788,6 @@ pub fn capture(
                     recorder: &mut recorder,
                     queue,
                     extra: &extra,
-                    route,
                     saved: &mut saved,
                     failed: &mut failed,
                 }
@@ -791,30 +796,47 @@ pub fn capture(
         }
         if flags & 1 != 0 {
             if let Some(removed) = sessions.remove(&k) {
-                if let Some(feed) = route {
-                    feed.lock().unwrap().invalidate(&removed.name);
-                }
+                removed.disconnect(&mut stats, &mut recorder, time);
             }
         }
     }
-    if let Some(path) = resume_file.filter(|_| pids.len() == 1) {
-        if let Some((flow, _, cursor)) = sessions
-            .iter()
-            .filter_map(|(flow, s)| Some((flow, s.state.assist.last_frame, s.wire.checkpoint()?)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            let _ = ResumePoint::save(
-                &path,
-                *pids.iter().next().unwrap(),
-                flow,
-                cursor,
-                crate::now(),
-            );
-        }
+    if let Some(path) = resume_file {
+        let active = sessions.iter().filter_map(|(flow, session)| {
+            if session.state.retired(&stats)
+                || by_pid.get(flow) != Some(&session.pid)
+                || !pids.contains(&session.pid)
+            {
+                return None;
+            }
+            Some((
+                session.pid,
+                *flow,
+                session.wire.checkpoint()?,
+                resume::Role::checkpoint(session, &stats),
+            ))
+        });
+        let _ = resume::save(&path, active, crate::now());
     }
-    recorder.command(crate::now(), "end");
+    let handoff = feeds.is_some_and(|f| f.handoff.load(std::sync::atomic::Ordering::Acquire));
+    if stats.frames > 0 && !handoff {
+        recorder.command(crate::now(), "end");
+    }
     let ok = recorder.close();
-    let mut text = finish(stats, history, recovery, failed, summary, &extra)?;
+    if handoff
+        && recovery
+            .handoff(&stats, crate::now(), &recorder.completed)
+            .unwrap_or(false)
+    {
+        return Ok("已交接当前场次".into());
+    }
+    let mut text = finish(
+        stats,
+        history,
+        recovery,
+        failed,
+        summary,
+        &recorder.completed,
+    )?;
     if !ok {
         text += "\r\n本机录像未完整保存，空间不足、写入失败或队列过载"
     }
@@ -823,20 +845,18 @@ pub fn capture(
 fn finish(
     mut stats: Stats,
     history: std::path::PathBuf,
-    recovery: crate::history::Recovery,
+    mut recovery: crate::history::Recovery,
     mut failed: u64,
     mut summary: String,
-    extra: &std::path::Path,
+    recordings: &[String],
 ) -> Result<String> {
     stats.control("end", crate::now());
     if stats.frames > 0 {
         let prices = crate::prices::Book::load();
-        for e in crate::evidence::uploads(&stats, &prices) {
-            if crate::sync::enqueue_extra(extra, &e, crate::now()).is_err() {
-                failed += 1
-            }
+        let path = crate::history::save(&history, &stats, &recovery.volumes(recordings))?;
+        if recovery.flush(&stats).is_err() {
+            failed += 1;
         }
-        let path = crate::history::save(&history, &stats)?;
         let errors = recovery.complete();
         summary = format!(
             "{}\r\n{}\r\n已保存摘要    {}\r\n入队失败 {failed} 条    恢复文件错误 {errors} 次",
@@ -856,10 +876,10 @@ pub fn relay(
 ) -> Result<String> {
     let mut bridge = crate::bridge::Bridge::open(config)?;
     let root = crate::home()?;
-    let queue = root.join("pending");
-    let extra = root.join("statistics");
+    let queue = crate::sync::outbox()?;
+    let extra = queue.with_file_name("statistics");
     let history = root.join("history");
-    let mut recovery = crate::history::Recovery::new(&history);
+    let mut recovery = crate::history::Recovery::new(&history, &extra);
     let mut stats = Stats::configured();
     let mut policy = RuntimeRules(stats.rules.clone());
     let mut display = crate::alerts::Display::new();
@@ -895,20 +915,17 @@ pub fn relay(
                 summary.clear();
             }
             let mut buff = Vec::new();
-            let mut hungry = 0;
             for (session, _) in sessions.values_mut() {
-                buff.extend(session.state.reminders(time, stats.rules.buff_warn_seconds));
-                hungry += session.state.hungry(time);
+                buff.extend(
+                    session
+                        .state
+                        .reminders(&stats, time, stats.rules.buff_warn_seconds),
+                );
             }
-            if !buff.is_empty() {
+            if cfg!(feature = "internal-tools") && !buff.is_empty() {
                 summary += &format!("\r\n即将到期 Buff {buff:?}")
             }
-            if hungry > 0 {
-                summary += &format!("\r\n宠物饱食度低于 20，请喂食    {hungry} 只")
-            }
-            if stats.rules.hp_warn && stats.hp.is_some_and(|[hp, max]| hp > 0 && hp * 4 <= max) {
-                summary += "\r\n低血量提醒    HP 不足 25%"
-            }
+            health(&mut summary, &stats, sessions.values().map(|s| &s.0), time);
             if recovery.errors() > 0 {
                 summary += "\r\n恢复文件写入失败，请检查存储空间"
             }
@@ -941,14 +958,24 @@ pub fn relay(
         recovery.poll(Instant::now(), &stats, time);
         let Some(chunk) = bridge.poll()? else {
             sessions.retain(
-                |_, (_, done): &mut (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)| {
-                    !done.load(std::sync::atomic::Ordering::Acquire)
+                |_, (session, done): &mut (Session, std::sync::Arc<std::sync::atomic::AtomicBool>)| {
+                    let closed = done.load(std::sync::atomic::Ordering::Acquire);
+                    if closed && !session.name.is_empty() {
+                        session.disconnect(&mut stats, &mut recorder, time);
+                    }
+                    !closed
                 },
             );
             continue;
         };
         if sessions.len() >= 64 && !sessions.contains_key(&chunk.id) {
-            sessions.retain(|_, (_, done)| std::sync::Arc::strong_count(done) > 1);
+            sessions.retain(|_, (session, done)| {
+                let keep = std::sync::Arc::strong_count(done) > 1;
+                if !keep && !session.name.is_empty() {
+                    session.disconnect(&mut stats, &mut recorder, time);
+                }
+                keep
+            });
             if sessions.len() >= 64 {
                 chunk.done.store(true, std::sync::atomic::Ordering::Release);
                 errors += 1;
@@ -974,13 +1001,13 @@ pub fn relay(
                 recorder: &mut recorder,
                 queue: &queue,
                 extra: &extra,
-                route: None,
                 saved: &mut saved,
                 failed: &mut failed,
             }
             .apply(session, time, events),
             Err(_) => {
                 errors += 1;
+                session.disconnect(&mut stats, &mut recorder, time);
                 session.name.clear();
                 done.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -989,7 +1016,14 @@ pub fn relay(
     recorder.command(crate::now(), "end");
     let ok = recorder.close();
     drop(sessions);
-    let result = finish(stats, history, recovery, failed, summary, &extra);
+    let result = finish(
+        stats,
+        history,
+        recovery,
+        failed,
+        summary,
+        &recorder.completed,
+    );
     // Finalize at stop time, not when an idle accelerator finally disconnects.
     while bridge.active() > 0 {
         emit(format!(
@@ -1024,33 +1058,82 @@ mod tests {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
             234,
         );
-        let flows = HashSet::from([flow]);
-        let save = || ResumePoint::save(&temp, 42, &flow, old.checkpoint().unwrap(), 1.);
+        let save = || {
+            resume::save(
+                &temp,
+                std::iter::once((42, flow, old.checkpoint().unwrap(), None)),
+                1.,
+            )
+        };
         save()?;
         let mut damaged = std::fs::read(&temp)?;
         damaged[0] ^= 1;
         std::fs::write(&temp, damaged)?;
-        assert!(ResumePoint::take(&temp, 2.).is_none());
+        assert!(resume::take(&temp, 2.).is_none());
         save()?;
-        assert!(ResumePoint::take(&temp, 302.).is_none());
-        for pids in [
-            HashSet::from([7]),
-            HashSet::from([42, 7]),
-            HashSet::from([42]),
+        assert!(resume::take(&temp, 302.).is_none());
+        for (pids, pid, count) in [
+            (HashSet::from([7]), 42, 0),
+            (HashSet::from([42]), 7, 0),
+            (HashSet::from([42, 7]), 7, 0),
+            (HashSet::from([42, 7]), 42, 1),
+            (HashSet::from([42]), 42, 1),
         ] {
             save()?;
-            let point = ResumePoint::take(&temp, 2.).unwrap();
+            let points = resume::take(&temp, 2.).unwrap();
             assert!(!temp.exists());
             assert_eq!(
-                point.restore(&pids, &flows, 2.).is_some(),
-                pids == HashSet::from([42])
+                resume::restore(points, &pids, &HashMap::from([(flow, pid)]), 2.).len(),
+                count
             );
         }
         save()?;
-        let point = ResumePoint::take(&temp, 2.).unwrap();
-        assert!(point
-            .restore(&HashSet::from([42]), &HashSet::new(), 2.)
-            .is_none());
+        let point = resume::take(&temp, 2.).unwrap();
+        assert!(resume::restore(point, &HashSet::from([42]), &HashMap::new(), 2.).is_empty());
+        let pids = HashSet::from([42, 7]);
+        let other = (flow.0, flow.1, flow.2, flow.3 + 1);
+        let owners = HashMap::from([(flow, 42), (other, 7)]);
+        let save_all = || {
+            resume::save(
+                &temp,
+                owners
+                    .iter()
+                    .map(|(k, pid)| (*pid, *k, old.checkpoint().unwrap(), None)),
+                1.,
+            )
+        };
+        save_all()?;
+        let sessions = resume::restore(resume::take(&temp, 2.).unwrap(), &pids, &owners, 2.);
+        assert_eq!(sessions.len(), 2);
+        assert_ne!(sessions[0].1.name, sessions[1].1.name);
+        for (k, session) in sessions {
+            assert_eq!(owners[&k], session.pid);
+            assert!(session.state.actor.is_none());
+            assert!(session.wire.checkpoint().is_none()); // unverified until fresh frame pair
+        }
+        save_all()?;
+        let before = resume::take(&temp, 2.).unwrap();
+        let swapped = HashMap::from([(flow, 7), (other, 42)]);
+        assert!(resume::restore(before, &pids, &swapped, 2.).is_empty());
+        save_all()?;
+        let before = resume::take(&temp, 2.).unwrap();
+        assert_eq!(
+            resume::restore(before, &HashSet::from([7]), &owners, 2.).len(),
+            1
+        );
+        save_all()?;
+        let mut damaged = std::fs::read(&temp)?;
+        damaged.pop();
+        std::fs::write(&temp, damaged)?;
+        assert!(resume::take(&temp, 2.).is_none());
+        assert!(crate::identity::protect_bytes(&[0; 4097], true, b"test").is_err());
+        assert!(crate::identity::protect_snapshot(&[0; 4097], true, b"").is_err());
+        let sealed = crate::identity::protect_snapshot(&[42; 5000], true, b"snapshot-a")?;
+        assert!(crate::identity::protect_snapshot(&sealed, false, b"snapshot-b").is_err());
+        assert_eq!(
+            crate::identity::protect_snapshot(&sealed, false, b"snapshot-a")?,
+            vec![42; 5000]
+        );
         Ok(())
     }
     #[test]

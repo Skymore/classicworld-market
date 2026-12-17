@@ -17,6 +17,8 @@ use std::{
 use windows_sys::Win32::Networking::WinHttp::*;
 #[path = "outbox.rs"]
 mod background;
+#[path = "upload_retry.rs"]
+mod retry;
 pub use background::{outbox, sending, start};
 pub fn retry_pending() -> Result<()> {
     background::notify(&outbox()?);
@@ -219,7 +221,7 @@ fn receive(
             null_mut(),
         ))?;
         if !(200..300).contains(&status) {
-            return Err(format!("HTTP {status}").into());
+            return Err(retry::Http::response(req.0, status).into());
         }
         let mut buf = [0u8; 32768];
         if stream {
@@ -262,6 +264,13 @@ fn receive(
         Ok(())
     }
 }
+pub(crate) fn retry_delay(error: &(dyn std::error::Error + 'static), backoff: u64) -> Option<u64> {
+    let response = retry::Http::parse(error);
+    if !retry::temporary(error) && !response.is_some_and(|r| r.status == 429) {
+        return None;
+    }
+    Some(backoff.max(response.and_then(|r| r.retry_after).map_or(0, u64::from)))
+}
 pub fn read(path: &Path) -> Result<Value> {
     let mut buf = Vec::new();
     File::open(path)?
@@ -272,8 +281,26 @@ pub fn read(path: &Path) -> Result<Value> {
     }
     Ok(serde_json::from_slice(&buf)?)
 }
+// map_context is deliberately outside the observation fingerprint. Keep
+// only these two validated integers on both sides of the durable queue.
+pub(crate) fn clean_market(v: &Value, now: f64) -> Result<Value> {
+    let upload = validate(v, now)?;
+    let mut clean = upload.clean_json();
+    if upload.source == market_core::protocol::Source::Packet {
+        let ctx = &v["map_context"];
+        if let (Some(channel), Some(map_id)) = (ctx["channel"].as_u64(), ctx["map_id"].as_u64()) {
+            let matches_location = upload.location.is_none_or(|loc| {
+                channel == u64::from(loc.channel) && map_id == 80002000 + u64::from(loc.room)
+            });
+            if matches_location && (1..=255).contains(&channel) && map_id < 1_000_000_000 {
+                clean["map_context"] = serde_json::json!({"channel":channel,"map_id":map_id});
+            }
+        }
+    }
+    Ok(clean)
+}
 pub fn enqueue(dir: &Path, v: &Value, now: f64) -> Result<()> {
-    let clean = validate(v, now)?.clean_json();
+    let clean = clean_market(v, now)?;
     let id = clean["observation_id"].as_str().ok_or("没有观测编号")?;
     let screen = clean["source"] == "screen"
         && id.starts_with("scr-")
@@ -297,7 +324,7 @@ pub fn enqueue_extra(dir: &Path, event: &Evidence, t: f64) -> Result<()> {
 fn store(dir: &Path, id: &str, data: &[u8]) -> Result<bool> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.json"));
-    if path.exists() || receipt(&path).exists() {
+    if path.exists() || receipt(&path).exists() || retry::rejected(&path) {
         return Ok(false);
     }
     let tmp = path.with_extension(format!("{}.part", std::process::id()));
@@ -350,18 +377,24 @@ struct MarketBatch {
     singles: bool,
 }
 impl MarketBatch {
-    fn flush(&mut self, send: &mut impl FnMut(&str, &[u8]) -> Result<Value>) -> Result<usize> {
+    fn flush(
+        &mut self,
+        pass: &mut retry::Pass,
+        send: &mut impl FnMut(&str, &[u8]) -> Result<Value>,
+    ) -> Result<usize> {
         let count = self.pending.len();
         if count == 0 {
             return Ok(0);
         }
-        if count > 1 && !self.singles {
+        let mut confirmed = 0;
+        let mut single = count == 1 || self.singles;
+        if !single {
             let mut body = br#"{"observations":["#.to_vec();
-            for (i, (_, record)) in self.pending.iter().enumerate() {
+            for (i, (_, data)) in self.pending.iter().enumerate() {
                 if i != 0 {
-                    body.push(b',')
+                    body.push(b',');
                 }
-                body.extend_from_slice(record)
+                body.extend_from_slice(data);
             }
             body.extend_from_slice(b"]}");
             match send(BATCH, &body) {
@@ -370,36 +403,47 @@ impl MarketBatch {
                         .as_array()
                         .filter(|r| ack["ok"] == true && r.len() == count)
                         .ok_or("批量回执不完整，保留队列")?;
-                    let mut confirmed = 0;
-                    for ((p, _), v) in self.pending.iter().zip(results) {
-                        if matches!(v["status"].as_u64(), Some(200 | 201)) {
-                            mark(p)?;
-                            confirmed += 1
+                    let mut failure = None;
+                    for ((path, data), v) in self.pending.iter().zip(results) {
+                        let result = match v["status"].as_u64().and_then(|v| u32::try_from(v).ok())
+                        {
+                            Some(200 | 201) => pass.accepted(path).map(|_| {
+                                confirmed += 1;
+                            }),
+                            Some(code) => {
+                                let mut http = retry::Http::status(code);
+                                http.date = ack["server_time"].as_f64();
+                                pass.reject(path, data, http)
+                            }
+                            None => Err("批量回执缺少状态，保留未确认记录".into()),
+                        };
+                        // An earlier bad row must never conceal later acknowledgements.
+                        if let Err(e) = result {
+                            failure.get_or_insert(e);
                         }
                     }
-                    if confirmed < count {
-                        return Err(
-                            format!("本批已确认 {confirmed} / {count} 条，其余记录保留").into()
-                        );
+                    if let Some(e) = failure {
+                        return Err(e);
                     }
                 }
-                Err(e) if matches!(e.to_string().as_str(), "HTTP 404" | "HTTP 405") => {
-                    self.singles = true
-                }
-                Err(e) => return Err(e),
+                Err(e) => match retry::Http::parse(e.as_ref()).map(|h| h.status) {
+                    Some(404 | 405) => {
+                        self.singles = true;
+                        single = true;
+                    }
+                    Some(400 | 413) => single = true, // rejected envelope: decide per row
+                    _ => return Err(e),
+                },
             }
         }
-        if count == 1 || self.singles {
-            for (p, data) in &self.pending {
-                if send(MARKET, data)?["ok"] != true {
-                    return Err("服务器未确认，保留队列".into());
-                }
-                mark(p)?;
+        if single {
+            for (path, data) in &self.pending {
+                confirmed += pass.single(send, MARKET, path, data)?;
             }
         }
         self.pending.clear();
         self.bytes = 0;
-        Ok(count)
+        Ok(confirmed)
     }
 }
 fn drain(
@@ -410,59 +454,91 @@ fn drain(
     if !dir.is_dir() {
         return Ok(0);
     }
+    let mut pass = retry::Pass::new(dir, now);
     let mut total = 0;
+    let mut processed = 0;
     let mut batch = MarketBatch::default();
+    let mut deferred = std::collections::HashSet::new();
+    let mut failure = None;
+    let mut metadata_error = None;
+    // A corrupted retry sidecar cannot authorize a retry. Keep that record
+    // untouched, but still flush unrelated observations before reporting it.
+    let mut ready = |pass: &mut retry::Pass, path: &Path| match pass.ready(path) {
+        Ok(ready) => ready,
+        Err(e) => {
+            metadata_error.get_or_insert(e);
+            false
+        }
+    };
     for entry in fs::read_dir(dir)? {
+        if processed >= 100 {
+            break;
+        }
         let entry = entry?;
         let p = entry.path();
         if !entry.file_type()?.is_file() || p.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        let Ok(v) = read(&p) else { continue };
+        let Ok(v) = read(&p) else {
+            continue;
+        };
         let stem = p.file_stem().and_then(|k| k.to_str()).unwrap_or_default();
-        let (route, data) = if dir.ends_with("statistics") {
+        if dir.ends_with("statistics") {
             let Ok(record) = serde_json::from_value::<Evidence>(v) else {
                 continue;
             };
             if stem != record.filename() {
                 continue;
             }
-            let Ok(clean) = record.clean(now) else {
+            let Ok((route, data)) = record.clean(now) else {
+                pass.retain_local(&p, "expired_or_invalid")?;
                 continue;
             };
-            clean
+            if deferred.contains(route) || !ready(&mut pass, &p) {
+                continue;
+            }
+            processed += 1;
+            match pass.single(&mut send, route, &p, &data) {
+                Ok(n) => total += n,
+                Err(e) if retry::temporary(e.as_ref()) => {
+                    deferred.insert(route);
+                    failure.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             if Some(stem) != v["observation_id"].as_str() {
                 continue;
             }
-            let Ok(upload) = validate(&v, now) else {
+            let Ok(upload) = clean_market(&v, now) else {
+                pass.retain_local(&p, "expired_or_invalid")?;
                 continue;
             };
-            let data = serde_json::to_vec(&upload.clean_json())?;
+            let data = serde_json::to_vec(&upload)?;
             if data.len() > 256 * 1024 {
+                pass.retain_local(&p, "oversize")?;
                 continue;
             }
             if batch.bytes + data.len() > 2 * 1024 * 1024 - 64 || batch.pending.len() >= 25 {
-                total += batch.flush(&mut send)?;
+                total += batch.flush(&mut pass, &mut send)?;
             }
+            if !ready(&mut pass, &p) {
+                continue;
+            }
+            processed += 1;
             batch.bytes += data.len();
             batch.pending.push((p, data));
-            if total + batch.pending.len() >= 100 {
-                break;
-            }
-            continue;
-        };
-        let ack = send(route, &data)?;
-        if ack["ok"] != true {
-            return Err("服务器未确认，保留队列".into());
-        }
-        mark(&p)?;
-        total += 1;
-        if total == 100 {
-            break;
         }
     }
-    Ok(total + batch.flush(&mut send)?)
+    total += batch.flush(&mut pass, &mut send)?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if let Some(e) = metadata_error {
+        // A bad sidecar in one directory must not suppress the other route.
+        return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
+    }
+    Ok(total)
 }
 pub fn upload(dir: &Path, member: &Path, progress: impl FnMut(String) -> bool) -> Result<String> {
     let n = send_queue(dir, member, progress)?;
@@ -579,17 +655,54 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn only_consistent_numeric_packet_map_context_survives() -> Result<()> {
+        let mut value = json!({"version":1,"world":"ClassicWorld","complete":true,"observation_id":"c".repeat(64),"observed_at":123,"title":"shop","shop_id":9,"items":[]});
+        for bad in [
+            json!({"channel":0,"map_id":1}),
+            json!({"channel":1,"map_id":-1}),
+            json!({"channel":256,"map_id":0}),
+            json!({"channel":1,"map_id":1_000_000_000}),
+            json!({"channel":"7","map_id":1}),
+            json!({"channel":7,"map_id":1.1}),
+        ] {
+            value["map_context"] = bad;
+            assert!(clean_market(&value, 123.)?.get("map_context").is_none());
+        }
+        value["map_context"] = json!({"channel":255,"map_id":10004040,"extra":"discard"});
+        assert_eq!(
+            clean_market(&value, 123.)?["map_context"],
+            json!({"channel":255,"map_id":10004040})
+        );
+        value["location"] = json!({"channel":255,"room":7});
+        assert!(clean_market(&value, 123.)?.get("map_context").is_none());
+        value["map_context"]["map_id"] = json!(80002007);
+        let clean = clean_market(&value, 123.)?;
+        assert_eq!(
+            clean["map_context"],
+            json!({"channel":255,"map_id":80002007})
+        );
+        assert_eq!(clean, clean_market(&clean, 123.)?);
+        value["source"] = json!("screen");
+        value["reader_version"] = json!("r1");
+        assert!(clean_market(&value, 123.)?.get("map_context").is_none());
+        Ok(())
+    }
+    #[test]
     fn market_batch_acks_and_fallback() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("cw-batch-{}-{}", std::process::id(), crate::now()));
         fs::create_dir(&dir)?;
         for i in 0..27 {
-            let v = json!({"version":1,"world":"ClassicWorld","complete":true,"observation_id":format!("{i:064x}"),"observed_at":123,"title":"test","shop_id":9,"items":[],"secret":"forbidden"});
+            let v = json!({"version":1,"world":"ClassicWorld","complete":true,"observation_id":format!("{i:064x}"),"observed_at":123,"title":"test","shop_id":9,"items":[],"map_context":{"channel":4,"map_id":80002022,"raw":"forbidden"},"secret":"forbidden"});
             enqueue(&dir, &v, 123.)?
         }
         assert!(drain(&dir, 123., |_, _| Ok(json!({"ok":true,"results":[]}))).is_err());
         assert!(drain(&dir, 123., |r, b| {
             assert_eq!(r, BATCH);
+            assert_eq!(
+                serde_json::from_slice::<Value>(b)?["observations"][0]["map_context"]["map_id"],
+                80002022
+            );
             assert!(!String::from_utf8_lossy(b).contains("forbidden"));
             assert_eq!(
                 serde_json::from_slice::<Value>(b)?["observations"]
@@ -606,12 +719,16 @@ mod tests {
         .is_err());
         let mut batch_calls = 0;
         assert_eq!(
-            drain(&dir, 123., |r, _| {
+            drain(&dir, 123., |r, b| {
                 if r == BATCH {
                     batch_calls += 1;
                     return Err("HTTP 404".into());
                 }
                 assert_eq!(r, MARKET);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(b)?["map_context"]["channel"],
+                    4
+                );
                 Ok(json!({"ok":true}))
             })?,
             3

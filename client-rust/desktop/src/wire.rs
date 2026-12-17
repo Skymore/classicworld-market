@@ -11,7 +11,7 @@ use des::{
 };
 use std::collections::HashMap;
 
-fn table(d: &[u8]) -> Option<HashMap<u16, u16>> {
+pub(crate) fn table(d: &[u8]) -> Option<HashMap<u16, u16>> {
     if d.len() < 14
         || d[..2] != [50, 0]
         || word(d, 2) as usize != d.len() - 6
@@ -190,7 +190,11 @@ impl Side {
         }
         let mut seq = stream.next;
         let mut iv = self.iv?;
-        if !self.buf.is_empty() {
+        // If the length header was split retain just its start position,
+        // requiring a verified pair as after a whole missed packet.
+        if (1..4).contains(&self.buf.len()) {
+            seq = seq.wrapping_sub(self.buf.len() as u32);
+        } else if !self.buf.is_empty() {
             let remaining =
                 (protocol::header(&self.buf, &iv, client)? + 4).checked_sub(self.buf.len())?;
             seq = seq.wrapping_add(remaining as u32);
@@ -246,6 +250,7 @@ impl Connection {
                 ),
             ],
             map,
+            resume_link: Some(true),
             ..Default::default()
         })
     }
@@ -257,6 +262,8 @@ pub struct Connection {
     map: HashMap<u16, u16>,
     // (event offset, client direction), only allocated when a gap occurs.
     discontinuity: Vec<(usize, bool)>,
+    // Set only by resume(). A new handshake drops this association.
+    resume_link: Option<bool>,
 }
 pub enum Event {
     Server(Vec<u8>),
@@ -264,6 +271,24 @@ pub enum Event {
 }
 type Decode<T> = Result<T, &'static str>;
 impl Connection {
+    /// Match the original health check. A loaded cursor is provisional until
+    /// a fresh pair of server headers has verified it.
+    pub fn decoding(&self) -> bool {
+        let server = &self.sides[0];
+        server.iv.is_some() && !server.failed && server.proof.is_none()
+    }
+    /// A half-captured server frame cannot carry a reliable XP/meso baseline.
+    pub fn at_boundary(&self) -> bool {
+        self.sides[0].buf.is_empty()
+    }
+    /// Called on the first decoded server event, never just on tuple reuse.
+    /// Some(false) verifies this stream, but data was skipped during restart.
+    pub fn take_resume_link(&mut self) -> Option<bool> {
+        if self.sides[0].proof.is_some() {
+            return None;
+        }
+        self.resume_link.take()
+    }
     pub fn take_discontinuity(&mut self) -> Vec<(usize, bool)> {
         std::mem::take(&mut self.discontinuity)
     }
@@ -309,6 +334,9 @@ impl Connection {
             }
             return Err("TCP gap");
         };
+        if !client && self.resume_link.is_some() {
+            self.resume_link = Some(false);
+        }
         side.iv = Some(iv);
         side.proof = None;
         side.buf.clear();
@@ -324,6 +352,18 @@ impl Connection {
         }
         self.decode(client, part, t)
     }
+    // A four-tuple can be reused before the next process table refresh.
+    // Let the owner retire the stale role, map and pending actions too.
+    pub fn replaced(&self, client: bool, seq: u32, flags: u8) -> bool {
+        if flags & 2 == 0 {
+            return false;
+        }
+        let side = &self.sides[usize::from(client)];
+        match side.syn {
+            Some(old) => old != seq,
+            None => self.sides.iter().any(|s| s.proof.is_some()) || (!client && side.iv.is_some()),
+        }
+    }
     pub fn feed(
         &mut self,
         client: bool,
@@ -332,8 +372,10 @@ impl Connection {
         data: &[u8],
         t: f64,
     ) -> Decode<Vec<Event>> {
-        if self.sides.iter().any(|s| s.proof.is_some())
-            && (flags & 2 != 0 || !client && data.starts_with(GREETING))
+        if self.replaced(client, seq, flags)
+            || (!client
+                && data.starts_with(GREETING)
+                && self.sides.iter().any(|s| s.proof.is_some()))
         {
             *self = Self::default();
         }
@@ -351,6 +393,11 @@ impl Connection {
         }
         // A greeting can be the first owned packet of a fast loopback flow.
         if side.stream.is_none() && (!client && initial(data) || client && side.iv.is_some()) {
+            // A delayed copy of the SYN-ACK from another source must not
+            // reset a valid stream first seen at the greeting.
+            if !client {
+                side.syn = Some(seq.wrapping_sub(1));
+            }
             side.stream = Some(Stream::new(seq.into()));
         }
         let Some(stream) = side.stream.as_mut() else {
@@ -370,6 +417,9 @@ impl Connection {
                 return Ok(vec![]);
             }
             if delta > 0 {
+                if !client {
+                    self.resume_link = Some(false);
+                }
                 *stream = Stream::new(seq.into());
             }
             side.proof = Some(10);
@@ -414,7 +464,7 @@ impl Connection {
                 if min == 0 || s.buf.len() < min {
                     break;
                 }
-                let Some((skip, _, key)) =
+                let Some((skip, lost, key)) =
                     protocol::align(&s.buf, iv, &SHUFFLE, index == 1, None, 64)
                 else {
                     const CAP: usize = 128 * 1024;
@@ -432,6 +482,9 @@ impl Connection {
                     });
                     break;
                 };
+                if index == 0 && (skip != 0 || lost != 0) {
+                    self.resume_link = Some(false);
+                }
                 s.buf.drain(..skip);
                 iv = key;
                 s.proof = None;
@@ -507,18 +560,21 @@ mod tests {
     }
     #[test]
     fn resume_requires_fresh_paired_headers_and_rolls_past_partial_frames() {
-        for partial in [true, false] {
+        for partial in 0..8 {
             let mut old = ready();
             let a = *b"abcd";
             let b = protocol::advance(&a, &SHUFFLE);
             let d = protocol::advance(&b, &SHUFFLE);
             old.map.insert(u16::from_le_bytes(*b"te"), 0);
-            if partial {
-                old.feed(false, 123, 16, &frame(a, false)[..5], 1.).unwrap();
+            if partial > 0 {
+                old.feed(false, 123, 16, &frame(a, false)[..partial], 1.)
+                    .unwrap();
             }
             let encoded = serde_json::to_vec(&old.checkpoint().unwrap()).unwrap();
             let mut c = Connection::resume(serde_json::from_slice(&encoded).unwrap()).unwrap();
             assert!(c.checkpoint().is_none());
+            assert_eq!(c.take_resume_link(), None);
+            assert!(!c.decoding());
             let mut up = frame(a, true);
             up.extend(frame(b, true));
             assert!(c.feed(true, 123, 16, &up, 1.5).unwrap().is_empty());
@@ -541,6 +597,37 @@ mod tests {
                 ]
             ));
             assert!(c.checkpoint().is_some());
+            assert!(c.decoding());
+            assert_eq!(c.take_resume_link(), Some(partial >= 4));
+            assert_eq!(c.take_resume_link(), None);
+        }
+    }
+    #[test]
+    fn reused_tuple_resets_both_directions_but_repeated_syn_is_harmless() {
+        for client in [true, false] {
+            let mut c = Connection::default();
+            c.feed(true, 42, 2, &[], 0.).unwrap();
+            let mut data = GREETING.to_vec();
+            data.extend(b"abcdabcd00");
+            c.feed(false, 0, 16, &data, 0.).unwrap();
+            c.map.insert(9, 0);
+            for (side, seq) in [(false, u32::MAX), (true, 42)] {
+                assert!(!c.replaced(side, seq, 18));
+                c.feed(side, seq, 18, &[], 0.).unwrap();
+                assert_eq!(c.sides[0].iv, Some(*b"abcd"));
+                assert_eq!(c.sides[1].iv, Some(*b"abcd"));
+                assert_eq!(c.map.len(), 1);
+            }
+            assert!(!c.replaced(client, 99, 16));
+            assert!(c.replaced(client, 99, 2));
+            c.feed(client, 99, 2, &[], 0.).unwrap();
+            assert!(c.map.is_empty());
+            assert!(c.sides.iter().all(|s| s.iv.is_none()));
+            assert!(c.checkpoint().is_none());
+            data[11..19].copy_from_slice(b"wxyzwxyz");
+            let next_seq = if client { 501 } else { 100 };
+            c.feed(false, next_seq, 16, &data, 0.).unwrap();
+            assert_eq!(c.sides[0].iv, Some(*b"wxyz"));
         }
     }
     #[test]

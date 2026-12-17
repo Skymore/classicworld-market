@@ -8,8 +8,9 @@ use std::{
     ptr::null_mut,
     sync::{
         mpsc::{self, Receiver, SyncSender},
-        Mutex,
+        Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::*};
 type H = *mut c_void;
@@ -40,11 +41,33 @@ struct Descriptor {
     missed_read: u32,
 }
 type Endpoints = (SocketAddr, SocketAddr);
+type Lookup = fn(&HashSet<u32>, SocketAddr, SocketAddr) -> bool;
+struct Loopback {
+    pids: Arc<HashSet<u32>>,
+    lookup: Lookup,
+    since: Instant,
+    attempts: u8,
+}
+impl Loopback {
+    fn permit(&mut self, now: Instant) -> bool {
+        // Bound the number of synchronous table queries on busy hosts.
+        if now.duration_since(self.since) >= Duration::from_millis(100) {
+            self.since = now;
+            self.attempts = 0;
+        }
+        if self.attempts >= 8 {
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
+}
 struct Filter {
     id: usize,
     flows: HashSet<Endpoints>,
     sender: SyncSender<Vec<u8>>,
     discover: bool,
+    loopback: Option<Loopback>,
     changed: bool,
     dropped: u64,
     probe: Option<[bool; 2]>,
@@ -91,7 +114,12 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
     {
         return;
     }
-    let Ok(mut lock) = FILTER.try_lock() else {
+    let bytes = std::slice::from_raw_parts(d.data.add(d.offset as usize), d.len as usize);
+    ingest(&FILTER, id, bytes);
+}
+
+fn ingest(slot: &Mutex<Option<Filter>>, id: usize, bytes: &[u8]) {
+    let Ok(mut lock) = slot.try_lock() else {
         return;
     };
     let Some(f) = lock
@@ -100,7 +128,6 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
     else {
         return;
     };
-    let bytes = std::slice::from_raw_parts(d.data.add(d.offset as usize), d.len as usize);
     if let Some(seen) = &mut f.probe {
         // Self-test only: detect the two constant loopback markers before
         // parsing link/IP headers. Never export or cache any bytes here.
@@ -121,13 +148,75 @@ unsafe extern "system" fn callback(id: usize, p: *const Descriptor) {
     let Some((raw, (a, b), syn)) = view(bytes) else {
         return;
     };
-    if f.flows.contains(&(a, b)) || f.flows.contains(&(b, a)) {
-        if f.sender.try_send(raw.to_vec()).is_err() {
-            f.dropped = f.dropped.saturating_add(1);
-        }
-    } else if syn && f.discover {
-        // Only a bit, no address or bytes of an unowned connection.
+    let known = f.flows.contains(&(a, b)) || f.flows.contains(&(b, a));
+    if !known && syn && f.discover {
+        // A local proxy can finish its handshake before the polling thread
+        // wakes. Only a SYN on loopback may prompt a synchronous PID lookup.
+        // Do not save any unowned addresses, bytes or lookup results.
         f.changed = true;
+        if !a.ip().is_loopback() || !b.ip().is_loopback() {
+            return;
+        }
+        let Some(check) = &mut f.loopback else {
+            return;
+        };
+        if !check.permit(Instant::now()) {
+            return;
+        }
+        let pids = Arc::clone(&check.pids);
+        let lookup = check.lookup;
+        drop(lock);
+        // No lock held across a system call or application callback.
+        if !std::panic::catch_unwind(|| lookup(&pids, a, b)).unwrap_or(false) {
+            return;
+        }
+        let Ok(mut guard) = slot.try_lock() else {
+            return;
+        };
+        let Some(current) = guard.as_mut().filter(|g| {
+            g.id == id
+                && g.loopback
+                    .as_ref()
+                    .is_some_and(|v| Arc::ptr_eq(&v.pids, &pids))
+        }) else {
+            return;
+        };
+        if current.flows.len() >= 64 {
+            return;
+        }
+        current.flows.insert((a, b));
+        current.changed = true;
+        current.send(raw);
+    } else if known {
+        f.send(raw);
+    }
+}
+
+impl Filter {
+    fn send(&mut self, raw: &[u8]) {
+        if self.sender.try_send(raw.to_vec()).is_err() {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+    fn watch(&mut self, pids: &HashSet<u32>, lookup: Lookup) {
+        self.discover = !pids.is_empty();
+        if !self.discover {
+            self.changed = false;
+            self.loopback = None;
+            self.flows.clear();
+        } else if !self
+            .loopback
+            .as_ref()
+            .is_some_and(|w| w.pids.as_ref() == pids)
+        {
+            self.flows.clear();
+            self.loopback = Some(Loopback {
+                pids: Arc::new(pids.clone()),
+                lookup,
+                since: Instant::now(),
+                attempts: 0,
+            });
+        }
     }
 }
 fn test_marker(bytes: &[u8], src: u16, dst: u16, marker: &[u8]) -> bool {
@@ -201,11 +290,10 @@ impl Monitor {
             .ok()
             .and_then(|g| g.as_ref().filter(|f| f.id == self.id).and_then(|f| f.probe))
     }
-    pub fn watch_connections(&self, on: bool) {
+    pub fn watch_connections(&self, pids: &HashSet<u32>, lookup: Lookup) {
         if let Ok(mut g) = FILTER.lock() {
             if let Some(f) = g.as_mut().filter(|f| f.id == self.id) {
-                f.discover = on;
-                f.changed = false;
+                f.watch(pids, lookup);
             }
         }
     }
@@ -280,6 +368,7 @@ impl Monitor {
                     flows: HashSet::new(),
                     sender: tx,
                     discover: false,
+                    loopback: None,
                     changed: false,
                     dropped: 0,
                     probe: None,
@@ -354,6 +443,84 @@ impl Drop for Monitor {
             }
             FreeLibrary(self.lib);
         }
+    }
+}
+
+#[test]
+fn fast_loopback_syn_requires_live_owner_before_forwarding_any_bytes() {
+    fn check(pids: &HashSet<u32>, a: SocketAddr, b: SocketAddr) -> bool {
+        pids.contains(&77) && a.port() == 50 && b.port() == 51
+    }
+    for ipv6 in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut f = Filter {
+            id: 42,
+            flows: HashSet::new(),
+            sender: tx,
+            discover: false,
+            loopback: None,
+            changed: false,
+            dropped: 0,
+            probe: None,
+        };
+        f.watch(&[78].into(), check);
+        let slot = Mutex::new(Some(f));
+        let mut syn = if ipv6 {
+            let mut ip = vec![0u8; 60];
+            ip[0] = 0x60;
+            ip[5] = 20;
+            ip[6] = 6;
+            ip[23] = 1;
+            ip[39] = 1;
+            ip
+        } else {
+            let mut ip = vec![0u8; 40];
+            ip[0] = 0x45;
+            ip[3] = 40;
+            ip[9] = 6;
+            ip[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+            ip
+        };
+        let offset = syn.len() - 20;
+        syn[offset..offset + 4].copy_from_slice(&[0, 50, 0, 51]);
+        syn[offset + 12] = 0x50;
+        syn[offset + 13] = 2;
+        let mut data = syn.clone();
+        data[offset..offset + 4].copy_from_slice(&[0, 51, 0, 50]);
+        data[offset + 13] = 16;
+        data.extend(b"hello");
+        data[if ipv6 { 5 } else { 3 }] += 5;
+        ingest(&slot, 42, &syn);
+        ingest(&slot, 42, &data);
+        assert!(rx.try_recv().is_err());
+        {
+            let mut guard = slot.lock().unwrap();
+            let filter = guard.as_mut().unwrap();
+            assert!(filter.flows.is_empty());
+            assert!(filter.changed);
+            filter.watch(&[77].into(), check);
+            assert!(filter.changed); // refresh must not erase a pending signal
+        }
+        let mut remote = syn.clone();
+        remote[if ipv6 { 8 } else { 12 }] = 10;
+        ingest(&slot, 42, &remote);
+        ingest(&slot, 42, &data);
+        ingest(&slot, 41, &syn);
+        assert!(rx.try_recv().is_err());
+        ingest(&slot, 42, &syn);
+        ingest(&slot, 42, &data);
+        ingest(&slot, 42, &data);
+        assert_eq!(rx.try_recv().unwrap(), syn);
+        assert_eq!(rx.try_recv().unwrap(), data);
+        {
+            let mut guard = slot.lock().unwrap();
+            let filter = guard.as_mut().unwrap();
+            assert_eq!(filter.dropped, 1);
+            filter.watch(&HashSet::new(), check);
+            assert!(!filter.changed && filter.flows.is_empty());
+        }
+        ingest(&slot, 42, &data);
+        assert!(rx.try_recv().is_err());
     }
 }
 

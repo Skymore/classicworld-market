@@ -1,6 +1,8 @@
 //! Single owner for the device token, login callback and sweep state.
 //! No synchronous HTTP in a window callback. User actions are never retried.
 use crate::buyer;
+mod heartbeat;
+mod migration;
 use crate::{
     account::{self, Login, Record},
     prices::Book,
@@ -32,6 +34,7 @@ const START: &str = "/api/v1/device/sweep/start";
 const STOP: &str = "/api/v1/device/sweep/stop";
 const REFUSE: &str = "/api/v1/device/sweep/refuse";
 pub const DEBUG: &str = "/api/v1/remote-debug/client";
+const NOT_SYNCED: &str = "云端状态暂未同步";
 const REASON: &str = "本机购买需以管理员启动并在本机确认";
 pub fn route(path: &str, post: bool) -> bool {
     if post {
@@ -196,7 +199,10 @@ struct Client {
     message: String,
     settlement_warning: bool,
     refresh: Instant,
-    report: Instant,
+    report: heartbeat::Report,
+    migration: Option<migration::Retry>,
+    profile: Instant,
+    state_check: Instant,
     plan: Instant,
     next_hints: Instant,
     first_hints: bool,
@@ -209,7 +215,10 @@ impl Client {
             invitation: None,
             offered: None,
             csrf: account::random()?,
-            record: Record::read(&home)?,
+            // A corrupt or currently unreadable device file must not
+            // disable the user's explicit browser login. Import still
+            // rechecks the existing file and refuses to overwrite it.
+            record: Record::read(&home).unwrap_or(None),
             home,
             login: None,
             send,
@@ -219,28 +228,15 @@ impl Client {
             message: String::new(),
             settlement_warning: false,
             refresh: now,
-            report: now,
+            report: heartbeat::Report::default(),
+            migration: None,
+            profile: now,
+            state_check: now,
             plan: now,
             next_hints: now,
             first_hints: true,
             recent: Default::default(),
         })
-    }
-    fn inherit(&mut self, old: &std::path::Path) -> Result<()> {
-        if self.record.is_some() || !crate::identity::inherit(&self.home, old)? {
-            return Ok(());
-        }
-        let record = if let Some(r) = Record::read(old)? {
-            r
-        } else {
-            let member = crate::identity::load(&self.home.join("member.json"))?;
-            Record::parse((self.send)(MIGRATE, Some(&member), Some(json!({})))?)?
-        };
-        if Record::read(&self.home)?.is_none() {
-            record.save(&self.home)?;
-            self.record = Some(record);
-        }
-        Ok(())
     }
     fn linked(&self) -> Result<&Record> {
         self.record.as_ref().ok_or_else(|| "请先登录账号".into())
@@ -254,6 +250,7 @@ impl Client {
         self.recent.clear();
         self.settlement_warning = false;
         self.message.clear();
+        self.report = heartbeat::Report::default();
         if let Some(r) = self.record.take() {
             r.clear(&self.home)?;
         }
@@ -280,7 +277,7 @@ impl Client {
     }
     fn status(&self) -> Value {
         let Some(r) = &self.record else {
-            return json!({"linked":false,"login_pending":self.login.is_some(),"device":null,"account":null,"sweep":null});
+            return json!({"linked":false,"login_pending":self.login.as_ref().is_some_and(Login::active),"device":null,"account":null,"sweep":null});
         };
         let message = if self.settlement_warning {
             "扫货结算尚未同步，请先核对上次交易"
@@ -390,7 +387,9 @@ impl Client {
         self.record = Some(r);
         self.refresh = Instant::now();
         self.plan = self.refresh;
-        self.report = self.refresh;
+        self.profile = self.refresh;
+        self.report = heartbeat::Report::default();
+        self.state_check = self.refresh;
         Ok(())
     }
     fn watch(&mut self, v: &Value) -> Result<Value> {
@@ -407,7 +406,9 @@ impl Client {
         }
         if path == "/api/v1/device/login" {
             if get {
-                return Ok(json!({"pending":self.login.is_some(),"csrf":self.csrf}));
+                return Ok(
+                    json!({"pending":self.login.as_ref().is_some_and(Login::active),"csrf":self.csrf}),
+                );
             }
             return self.command("login", &Value::Null);
         }
@@ -455,6 +456,7 @@ impl Client {
         match name {
             "watch" => return self.watch(v),
             "login" if self.record.is_none() => {
+                self.cancel_import()?;
                 let login = Login::new()?;
                 login.open()?;
                 self.login = Some(login);
@@ -465,10 +467,19 @@ impl Client {
             "logout" => {
                 buyer::cancel();
                 self.login = None;
+                self.cancel_import()?;
+                if self.record.is_none() {
+                    return Ok(self.status());
+                }
                 let result = self.call(LOGOUT, Some(json!({})));
+                let pending = result.is_err() && self.record.is_some();
                 self.forget()?;
-                if result.is_err() {
-                    return Err("本机已退出，服务器撤销未确认，请在官网检查设备".into());
+                // Signing out locally always completes, even when offline.
+                // Never retry a logout using the next signed-in device.
+                if pending {
+                    let mut status = self.status();
+                    status["revocation_confirmed"] = false.into();
+                    return Ok(status);
                 }
             }
             "devices" => {
@@ -565,29 +576,18 @@ impl Client {
                     )?;
                     if trade.recent_only {
                         // A missing target list must never fall back to a full tour.
-                        let data = self.call(TARGETS, None);
-                        if let Ok(ref data) = data {
-                            if data["run"] == trade.run
-                                && data["plan_version"] == trade.version
-                                && data["live"] == false
-                            {
-                                trade.targets.lock().unwrap().refresh(
-                                    false,
-                                    data,
-                                    &trade.plan,
-                                    crate::now(),
-                                );
-                            }
-                        }
+                        self.refresh_recent(&trade, Instant::now());
                         if !trade.valid() || !trade.targets.lock().unwrap().has_recent(crate::now())
                         {
                             trade.leave();
                             return Err("近期目标不可用或已过期，未开始跑店".into());
                         }
                     }
+                    let recent_only = trade.recent_only;
                     buyer::install(std::sync::Arc::new(trade))?;
                     self.first_hints = true;
-                    self.next_hints = Instant::now();
+                    self.next_hints =
+                        Instant::now() + Duration::from_secs(if recent_only { 15 } else { 0 });
                     a["run"]["participant"]["state"] = "active".into();
                     self.apply(&a)?;
                 }
@@ -605,6 +605,19 @@ impl Client {
         }
         Ok(self.status())
     }
+    fn refresh_recent(&mut self, t: &buyer::Trade, now: Instant) {
+        self.next_hints = now + Duration::from_secs(15);
+        // A recent-only invitation never falls back to visiting the whole
+        // market. A failed or mismatched refresh revokes old destinations.
+        let reply = self.call(TARGETS, None).ok().filter(|_| t.valid());
+        t.targets.lock().unwrap().refresh_recent(
+            reply.as_ref(),
+            &t.run,
+            t.version,
+            &t.plan,
+            crate::now(),
+        );
+    }
     fn poll(&mut self) -> Result<()> {
         if let Some(login) = self.login.take() {
             if !login.poll(|body| {
@@ -619,7 +632,35 @@ impl Client {
             }
         }
         let now = Instant::now();
-        if self.record.is_none() || now < self.refresh {
+        self.retry_import(now)?;
+        if self.record.is_none() {
+            return Ok(());
+        }
+        if now >= self.state_check {
+            self.state_check = now + Duration::from_millis(500);
+            let mut body = limits();
+            body["executor"] = executor();
+            body["game"] = json!({"connected":crate::desktop::connected()});
+            body["shared_sweep"] = true.into();
+            body["recent_scan"] = true.into();
+            let state = json!({"client_version":env!("CARGO_PKG_VERSION"),"sweep":body});
+            if let Some(r) = &self.record {
+                if self
+                    .report
+                    .tick(now, state, &r.token, self.send)
+                    .is_err_and(|e| e.to_string() == "HTTP 401")
+                {
+                    self.forget()?;
+                    return Err("登录已失效，请重新登录".into());
+                }
+            }
+        }
+        if now < self.refresh {
+            if now >= self.next_hints {
+                if let Some(t) = buyer::current().filter(|t| t.recent_only && t.valid()) {
+                    self.refresh_recent(&t, now);
+                }
+            }
             return Ok(());
         }
         self.refresh = now + Duration::from_secs(10);
@@ -629,6 +670,8 @@ impl Client {
                 t.leave();
                 self.recent = t.recent.lock().unwrap().clone();
                 self.message = "本机已停止购买".into();
+            } else if now >= self.next_hints && t.recent_only {
+                self.refresh_recent(&t, now);
             } else if now >= self.next_hints && t.plan["scan"]["mode"] == "priority" {
                 let initial = self.first_hints;
                 self.next_hints = now + Duration::from_secs(if initial { 2 } else { 8 });
@@ -649,25 +692,22 @@ impl Client {
                 }
             }
         }
-        if now >= self.report && buyer::current().is_none() {
+        if now >= self.profile && buyer::current().is_none() {
             let _ = self.reconcile();
-            let mut body = limits();
-            body["executor"] = executor();
-            body["game"] = json!({"connected":crate::desktop::connected()});
-            body["shared_sweep"] = true.into();
-            body["recent_scan"] = true.into();
-            self.call(
-                STATE,
-                Some(json!({"client_version":env!("CARGO_PKG_VERSION"),"sweep":body})),
-            )?;
-            self.report = now + Duration::from_secs(50);
             let mut info = self.call(ACCOUNT, None)?;
             info["token"] = self.linked()?.token.clone().into();
             let record = Record::parse(info)?;
-            if record.device.id != self.linked()?.device.id {
-                return Err("设备编号不匹配".into());
+            let old = self.linked()?;
+            if record.device.id != old.device.id || record.account.id != old.account.id {
+                return Err("设备或账号编号不匹配".into());
+            }
+            if record.device.name != old.device.name
+                || record.account.nickname != old.account.nickname
+            {
+                record.save(&self.home)?;
             }
             self.record = Some(record);
+            self.profile = now + Duration::from_secs(60);
         }
         let data = self.call(SWEEP, None)?;
         self.apply(&data)?;
@@ -675,6 +715,9 @@ impl Client {
             self.plan = now + Duration::from_secs(20);
             let data = self.call(PLAN, None)?;
             self.rules = rules(&data["plan"], &self.book);
+        }
+        if self.message == NOT_SYNCED {
+            self.message.clear();
         }
         self.refresh = Instant::now() + Duration::from_secs(if self.run.is_null() { 5 } else { 2 });
         Ok(())
@@ -757,7 +800,7 @@ impl Bridge {
                             c.plan = c.refresh;
                         }
                         if let Err(e) = c.poll() {
-                            c.message = "云端状态暂未同步".into();
+                            c.message = NOT_SYNCED.into();
                             if c.record.is_none() {
                                 let _ = reply.try_send(json!({"notice":e.to_string()}));
                             }
@@ -881,6 +924,9 @@ pub unsafe fn drain(h: HWND) {
         } else if let Some(s) = msg["notice"].as_str() {
             crate::desktop::notice(s)
         } else {
+            if msg["data"]["revocation_confirmed"] == false {
+                crate::desktop::notice("本机已退出，服务器撤销未确认，请在官网检查设备");
+            }
             if msg["data"]["linked"].is_boolean() {
                 LOCAL_ID.set(msg["data"]["device"]["id"].as_str().map(str::to_owned))
             }
@@ -927,7 +973,7 @@ mod tests {
             STATE => {
                 assert_eq!(b["sweep"]["executor"]["ready"], false);
                 assert!(b["sweep"].get("holdings").is_none());
-                json!({})
+                json!({"ok":true})
             }
             SWEEP => json!({"run":null}),
             PLAN => json!({"plan":{"watches":[{"item_id":2000001,"groups":[{"id":"a","cap":3}]}]}}),
@@ -945,6 +991,98 @@ mod tests {
             LOGOUT => json!({"ok":true}),
             _ => panic!("unexpected route"),
         })
+    }
+    #[test]
+    fn inherited_login_retries_only_until_user_cancels_or_server_refuses() -> Result<()> {
+        let root = std::env::temp_dir().join(account::random()?);
+        let old = root.join("old");
+        std::fs::create_dir_all(&old)?;
+        let config = json!({"endpoint":"https://mxd.ruit.me","token":"x".repeat(43),"member_id":"a".repeat(24)});
+        std::fs::write(old.join("member.json"), serde_json::to_vec(&config)?)?;
+        for case in ["reconnect", "restart", "cancel", "unauthorized", "changed"] {
+            let dir = root.join(case);
+            let mut c = Client::new(dir.clone(), |route, _, _| {
+                assert_eq!(route, MIGRATE);
+                Err("HTTP 503".into())
+            })?;
+            let start = Instant::now();
+            c.inherit(&old)?;
+            assert!(c.migration.is_some());
+            assert!(c.record.is_none());
+            c.send = |_, _, _| panic!("unexpected migration retry");
+            c.retry_import(start + Duration::from_secs(5))?;
+            if case == "cancel" {
+                let status = c.command("logout", &Value::Null)?;
+                assert_eq!(status["linked"], false);
+            } else if case == "unauthorized" {
+                c.send = |_, _, _| Err("HTTP 401".into());
+                c.retry_import(Instant::now() + Duration::from_secs(11))?;
+            } else if case == "changed" {
+                let mut switched = config.clone();
+                switched["token"] = "y".repeat(43).into();
+                std::fs::write(dir.join("member.json"), serde_json::to_vec(&switched)?)?;
+            }
+            let success: Transport = |route, _, _| {
+                assert_eq!(route, MIGRATE);
+                fake(TOKEN, None, Some(json!({})))
+            };
+            if case == "reconnect" {
+                c.send = success;
+                c.retry_import(Instant::now() + Duration::from_secs(11))?;
+                assert!(c.record.is_some());
+            }
+            drop(c);
+            let transport: Transport = if case == "restart" {
+                success
+            } else {
+                |_, _, _| panic!("unexpected migration on restart")
+            };
+            let mut c = Client::new(dir, transport)?;
+            c.inherit(&old)?;
+            assert!(c.migration.is_none());
+            assert_eq!(c.record.is_some(), matches!(case, "reconnect" | "restart"));
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn corrupt_local_record_allows_explicit_login_but_no_silent_import() -> Result<()> {
+        let root = std::env::temp_dir().join(account::random()?);
+        let current = root.join("current");
+        let previous = root.join("old");
+        std::fs::create_dir_all(&current)?;
+        std::fs::create_dir_all(&previous)?;
+        let file = current.join("device-token.bin");
+        std::fs::write(&file, b"broken")?;
+        let mut c = Client::new(current.clone(), |_, _, _| panic!("no automatic exchange"))?;
+        assert_eq!(c.status()["linked"], false);
+        assert!(c.inherit(&previous).is_err());
+        assert_eq!(std::fs::read(&file)?, b"broken");
+        c.send = fake;
+        c.exchange(json!({}))?;
+        assert_eq!(Record::read(&current)?.unwrap().account.id, "account");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn offline_logout_still_clears_local_session_and_pending_login() -> Result<()> {
+        let dir = std::env::temp_dir().join(account::random()?);
+        let mut c = Client::new(dir.clone(), fake)?;
+        c.login = Some(Login::new()?);
+        c.send = |_, _, _| panic!("pending sign-in has no remote session");
+        assert_eq!(c.command("logout", &Value::Null)?["login_pending"], false);
+        c.send = fake;
+        c.exchange(json!({}))?;
+        c.send = |route, _, _| {
+            assert_eq!(route, LOGOUT);
+            Err("HTTP 503".into())
+        };
+        let status = c.command("logout", &Value::Null)?;
+        assert_eq!(status["linked"], false);
+        assert_eq!(status["revocation_confirmed"], false);
+        assert!(Record::read(&dir)?.is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn migrate_pre_device_account_only_once() -> Result<()> {
@@ -986,7 +1124,9 @@ mod tests {
         assert_eq!(c.status()["login_pending"], false);
         c.exchange(json!({}))?;
         assert!(c.status().get("login_pending").is_none());
+        c.message = NOT_SYNCED.into();
         c.poll()?;
+        assert_eq!(c.status()["sweep"]["message"], "");
         let profile = c.watch(&json!({"get":true,"path":"/api/v1/account"}))?;
         assert_eq!(profile["public_id"], "account");
         let mut w = json!({"path":"/api/v1/account/data","get":false,"body":{"account":"account","operations":[{"kind":"watch","key":"1"}]}});

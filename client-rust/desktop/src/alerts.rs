@@ -77,7 +77,6 @@ pub struct Display {
     pub(crate) book: Book,
     prices: crate::prices::Refresh,
     voice: Option<SyncSender<String>>,
-    buffs: Vec<i32>,
     recent: String,
     until: f64,
 }
@@ -87,7 +86,6 @@ impl Display {
             book: Book::load(),
             prices: Default::default(),
             voice: None,
-            buffs: vec![],
             recent: String::new(),
             until: 0.,
         }
@@ -100,21 +98,36 @@ impl Display {
         let rules = &s.rules;
         let field = |key: &str| rules.overlay.fields.iter().any(|f| f == key);
         let has_overlay = overlay_speaking(*LAST_OVERLAY.lock().unwrap(), Instant::now());
-        for &id in buffs {
-            if rules.buff_sound && !(has_overlay && field("buffs")) && !self.buffs.contains(&id) {
-                self.say(format!("{} 即将结束", crate::assist::name(id)))
+        if rules.buff_sound && !(has_overlay && field("buffs")) {
+            for id in buffs
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let message = if id < 0 {
+                    format!("{} 已结束", self.book.name(id.unsigned_abs()))
+                } else if crate::details::proc(id as u32) {
+                    format!("{} 已触发", crate::assist::name(id))
+                } else {
+                    format!("请补充 {}", crate::assist::name(id))
+                };
+                self.say(message);
             }
         }
-        self.buffs = buffs.to_vec();
         while let Some((id, qty, party)) = s.alerts.pop_front() {
             if party && !rules.drop_party
-                || rules
-                    .override_for(id, false)
-                    .is_some_and(|(_, v)| v == "不计入")
+                || qty != 0
+                    && rules
+                        .override_for(id, false)
+                        .is_some_and(|(_, v)| v == "不计入")
             {
                 continue;
             }
-            let price = self.book.price(id, false);
+            let price = if qty == 0 {
+                self.book.ground_price(id, None)
+            } else {
+                self.book.price(id, false)
+            };
             let stars = tier(
                 id,
                 if rules.drop_tiers || qty == 0 {

@@ -87,7 +87,9 @@ fn bind_socket(addr: SocketAddr, index: Option<u32>, only_v6: bool) -> io::Resul
         sock.set_only_v6(true)?;
     }
     sock.bind(&addr.into())?;
-    sock.set_recv_buffer_size(4 * 1024 * 1024)?;
+    // A restricted provider may reject a larger buffer. Its default is
+    // still preferable to losing this interface entirely.
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(true)?;
     let level = RCVALL_IPLEVEL;
     let params = RCVALL_IF {
@@ -142,6 +144,8 @@ pub struct Datagram {
 pub struct Source {
     open: Vec<(Binding, Socket)>,
     fds: Vec<WSAPOLLFD>,
+    discovered: BTreeSet<Binding>,
+    next: usize,
     buf: Box<[MaybeUninit<u8>]>,
     due: Instant,
     pub failed: usize,
@@ -154,10 +158,24 @@ impl Source {
         s.refresh()?;
         Ok(s)
     }
+    /// Keep retrying address enumeration when a supplementary receiver
+    /// can already run, e.g. while a virtual adapter is initializing.
+    pub fn recovering() -> Self {
+        let mut s = Self::empty();
+        if let Err(error) = s.refresh() {
+            s.last_error = error.raw_os_error().unwrap_or(-1);
+        }
+        s
+    }
+    pub fn available(&self) -> bool {
+        !self.open.is_empty()
+    }
     fn empty() -> Self {
         Self {
             open: vec![],
             fds: vec![],
+            discovered: BTreeSet::new(),
+            next: 0,
             buf: Box::new_uninit_slice(65575),
             due: Instant::now(),
             failed: 0,
@@ -185,12 +203,13 @@ impl Source {
         active: BTreeSet<Binding>,
         mut bind: impl FnMut(SocketAddr) -> io::Result<Socket>,
     ) {
+        let previous = self.changes;
         let n = self.open.len();
         self.open.retain(|(k, _)| active.contains(k));
         self.changes += (n - self.open.len()) as u64;
         self.failed = 0;
         self.last_error = 0;
-        for k in active {
+        for &k in &active {
             if self.open.iter().any(|(b, _)| *b == k) {
                 continue;
             }
@@ -205,6 +224,14 @@ impl Source {
                 }
             }
         }
+        if self.changes != previous {
+            self.fds.clear();
+        } else if self.discovered != active {
+            // Packet Monitor also has to rediscover adapters that Winsock
+            // could not bind. Retrying the same failures is not a change.
+            self.changes += 1;
+        }
+        self.discovered = active;
     }
     pub fn poll(&mut self) -> io::Result<Option<Datagram>> {
         self.poll_for(25)
@@ -225,12 +252,13 @@ impl Source {
             }
             return Ok(None);
         }
-        self.fds.clear();
-        self.fds.extend(self.open.iter().map(|(_, s)| WSAPOLLFD {
-            fd: s.as_raw_socket() as _,
-            events: POLLIN,
-            revents: 0,
-        }));
+        if self.fds.is_empty() {
+            self.fds.extend(self.open.iter().map(|(_, s)| WSAPOLLFD {
+                fd: s.as_raw_socket() as _,
+                events: POLLIN,
+                revents: 0,
+            }));
+        }
         // SAFETY: contiguous initialized array, no socket can close during this call.
         let rc = unsafe { WSAPoll(self.fds.as_mut_ptr(), self.fds.len() as u32, timeout) };
         if rc < 0 {
@@ -238,13 +266,20 @@ impl Source {
             if e.raw_os_error() == Some(WSAENOTSOCK) {
                 self.changes += self.open.len() as u64;
                 self.open.clear();
+                self.fds.clear();
                 return Ok(None);
             }
             return Err(e);
         }
-        let Some(i) = self.fds.iter().position(|p| p.revents != 0) else {
+        if rc == 0 {
+            return Ok(None);
+        }
+        // Start after the last served socket without moving all sockets
+        // or allocating a new descriptor array on every datagram.
+        let Some(i) = ready_index(&self.fds, self.next) else {
             return Ok(None);
         };
+        self.next = i + 1;
         let ((_, addr), sock) = &self.open[i];
         let result = match sock.recv_from(&mut self.buf) {
             Ok((n, from)) => {
@@ -270,14 +305,21 @@ impl Source {
             }
             Err(e) => {
                 self.open.swap_remove(i);
+                self.fds.clear();
                 self.changes += 1;
                 self.last_error = e.raw_os_error().unwrap_or(-1);
                 return Ok(None);
             }
         };
-        self.open.rotate_left(i + 1);
         Ok(result)
     }
+}
+
+fn ready_index(fds: &[WSAPOLLFD], next: usize) -> Option<usize> {
+    let start = next.min(fds.len());
+    (start..fds.len())
+        .chain(0..start)
+        .find(|&i| fds[i].revents != 0)
 }
 
 pub type Flow = (String, u16, String, u16);
@@ -370,7 +412,37 @@ mod tests {
         src.sync([].into(), bind);
         assert_eq!(src.counts(), (0, 0, 0));
         src.sync([(9, v4.1)].into(), bind);
-        assert_eq!(src.changes, 5);
+        assert_eq!(src.changes, 6);
+    }
+    #[test]
+    fn refused_adapter_changes_topology_only_on_add_remove_or_replacement() {
+        let mut src = Source::empty();
+        let v6 = (8, "[::1]:0".parse().unwrap());
+        let refused = |_| Err(io::Error::from_raw_os_error(10013));
+        src.sync([v6].into(), refused);
+        assert_eq!(src.changes, 1);
+        for _ in 0..8 {
+            src.sync([v6].into(), refused);
+        }
+        assert_eq!(src.changes, 1);
+        src.sync([(9, v6.1)].into(), refused);
+        assert_eq!(src.changes, 2);
+        src.sync([].into(), refused);
+        assert_eq!((src.changes, src.failed), (3, 0));
+    }
+    #[test]
+    fn fair_poll_wraps_when_bindings_disappear() {
+        let fds = [POLLIN, 0, POLLIN, 0].map(|revents| WSAPOLLFD {
+            fd: 0,
+            events: POLLIN,
+            revents,
+        });
+        assert_eq!(ready_index(&fds, 0), Some(0));
+        assert_eq!(ready_index(&fds, 1), Some(2));
+        assert_eq!(ready_index(&fds, 3), Some(0));
+        assert_eq!(ready_index(&fds[..2], 3), Some(0));
+        assert_eq!(ready_index(&fds[1..2], 0), None);
+        assert_eq!(ready_index(&[], 3), None);
     }
     #[test]
     fn ipv6_unique_owner_only() {

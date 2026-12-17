@@ -214,7 +214,93 @@ fn share(run: &Value, opts: &Value) -> Result<Value> {
     if a["ok"] != true || a["url"] != url {
         return Err("分享地址无效".into());
     }
+    if let Some(id) = run["id"].as_str() {
+        let path = share_path(&crate::home()?.join("history"), id);
+        // A successful remote share must still return its URL if the local disk is full.
+        let _ = crate::grind_cloud::write(&path, &json!({"code":code}));
+    }
     Ok(json!({"code":code,"url":url}))
+}
+fn share_path(history: &std::path::Path, id: &str) -> std::path::PathBuf {
+    history.join("links").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(id.as_bytes()))
+    ))
+}
+pub fn attach_shares(history: &std::path::Path, runs: &mut [Value], old: Vec<Value>) {
+    let mut links = std::collections::HashMap::new();
+    for row in &old {
+        if let (Some(id), Some(url)) = (row["id"].as_str(), row["url"].as_str()) {
+            if url
+                .strip_prefix("https://mxd.ruit.me/g/")
+                .is_some_and(valid_code)
+            {
+                links.insert(id, url);
+            }
+        }
+    }
+    for run in runs {
+        let Some(id) = run["id"].as_str() else {
+            continue;
+        };
+        let url = crate::sync::read(&share_path(history, id))
+            .ok()
+            .and_then(|v| {
+                v["code"]
+                    .as_str()
+                    .filter(|s| valid_code(s))
+                    .map(|code| format!("https://mxd.ruit.me/g/{code}"))
+            })
+            .or_else(|| links.get(id).map(|s| s.to_string()));
+        run["share_url"] = json!(url);
+    }
+}
+#[test]
+fn share_links_persist_and_only_the_latest_valid_local_link_wins() -> Result<()> {
+    let base = std::env::temp_dir().join(crate::account::random()?);
+    let mut runs = [json!({"id":"a"}), json!({"id":"b"}), json!({"id":"c"})];
+    let url = "https://mxd.ruit.me/g/ABCDEFGHJKLMNPQR";
+    crate::grind_cloud::write(&share_path(&base, "b"), &json!({"code":"ABCDEFGHJKLMNPQS"}))?;
+    attach_shares(
+        &base,
+        &mut runs,
+        vec![
+            json!({"id":"a","url":url}),
+            json!({"id":"a","url":"https://example.invalid/"}),
+            json!({"id":"b","url":url}),
+        ],
+    );
+    assert_eq!(runs[0]["share_url"], url);
+    assert_eq!(
+        runs[1]["share_url"],
+        "https://mxd.ruit.me/g/ABCDEFGHJKLMNPQS"
+    );
+    assert!(runs[2]["share_url"].is_null());
+    std::fs::remove_dir_all(base)?;
+    Ok(())
+}
+fn lookup(id: &Value, live: bool) -> Result<Value> {
+    let id = id
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .ok_or("无效记录编号")?;
+    let find = |runs: &Value| runs.as_array()?.iter().find(|v| v["id"] == id).cloned();
+    if live {
+        if let Some(row) = desktop::grind_live().and_then(|s| find(&s["runs"])) {
+            return Ok(row);
+        }
+    }
+    Ok(find(&desktop::history_limit(500)?).unwrap_or(Value::Null))
+}
+fn resolve(cache: &HistoryCache, id: &Value) -> Result<Value> {
+    if let Ok(v) = cache.find(id) {
+        return Ok(v);
+    }
+    let v = lookup(id, true)?;
+    if v.is_null() {
+        return Err("找不到刷图记录".into());
+    }
+    Ok(summary(&v, true, true))
 }
 pub fn valid_code(s: &str) -> bool {
     s.len() == 16
@@ -241,56 +327,91 @@ fn report(v: &Value) -> Result<Value> {
     }
     Ok(json!({"message":"报告已提交","report_id":id}))
 }
-fn calibration() -> Result<Value> {
-    let dir = crate::home()?.join("frames");
-    let mut paths = dir
-        .read_dir()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "gz" || x == "jsonl"))
-        .collect::<Vec<_>>();
-    paths.sort();
+fn calibration_inputs(dir: &std::path::Path, limit: u64) -> Result<(Vec<std::path::PathBuf>, u64)> {
+    // The newest volume is always eligible, even if it alone exceeds
+    // the budget. Read the selected sequence oldest first, preserving
+    // character and inventory state across volume boundaries.
+    let mut paths = crate::repair::files(dir)?;
+    paths.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
     let mut bytes = 0u64;
-    let mut stats = crate::business::Stats::totals();
-    let mut n = 0;
-    for path in paths.iter().rev().take(12) {
-        bytes += path.metadata()?.len();
-        if bytes > 64 * 1024 * 1024 {
+    let mut chosen = vec![];
+    for path in paths {
+        let n = bytes.saturating_add(path.metadata()?.len());
+        if !chosen.is_empty() && n > limit {
             break;
         }
-        if crate::replay::run(path, &mut stats).is_ok() {
-            n += 1
-        }
+        chosen.push(path);
+        bytes = n;
     }
-    let message = if n == 0 {
+    chosen.sort();
+    Ok((chosen, bytes))
+}
+fn calibration() -> Result<Value> {
+    let root = crate::home()?;
+    let (chosen, bytes) = calibration_inputs(&root.join("frames"), 96 * 1024 * 1024)?;
+    let mut stats = crate::business::Stats::totals();
+    let message = if chosen.is_empty() {
         "未找到客户端录像，等待实时数据"
     } else {
+        crate::replay::run_files(&chosen, &mut stats, &mut |_| true, None)?;
         "已核对本机录像"
     };
-    Ok(json!({"summary":checks(&stats),"files":n,"message":message}))
+    let report = json!({"summary":checks(),"files":chosen.len(),"at":crate::now(),"bytes":bytes,"message":message,
+        "evidence":{"frames":stats.frames,"rejected":stats.rejected}});
+    if !chosen.is_empty() {
+        crate::grind_cloud::write(&root.join("calibration.json"), &report)?;
+    }
+    Ok(report)
 }
-pub fn checks(s: &crate::business::Stats) -> Value {
-    let pairs = [
-        ("经验字段", s.exp > 0),
-        ("等级与职业", s.level.is_some() && s.job.is_some()),
-        ("击杀与怪物", s.kills > 0),
-        ("拾取归属", s.items > 0),
-        ("怪物种类", s.segments.iter().any(|p| !p.mobs.is_empty())),
-        ("Buff", s.buffs > 0),
+pub fn checks() -> Value {
+    // Match grind_calibrate.summary(verified_profile()). Counters from one
+    // recording neither invalidate verified fields nor prove damage taken.
+    let mut rows = [
+        "经验字段",
+        "等级与职业",
+        "当前经验",
+        "击杀与怪物",
+        "拾取归属",
+        "怪物种类",
+        "Buff",
+    ]
+    .map(|label| json!({"label":label,"state":"已确认"}))
+    .to_vec();
+    rows.push(json!({"label":"攻击、技能与受伤","state":"录制中，等待标定"}));
+    Value::Array(rows)
+}
+#[test]
+fn verified_profile_and_calibration_volume_selection() -> Result<()> {
+    use std::fs;
+    let profile = checks();
+    assert_eq!(profile.as_array().unwrap().len(), 8);
+    assert_eq!(profile[2]["label"], "当前经验");
+    assert_eq!(profile[7]["state"], "录制中，等待标定");
+    let dir = std::env::temp_dir().join(crate::account::random()?);
+    fs::create_dir(&dir)?;
+    for i in [2, 1, 3] {
+        let path = dir.join(format!("frames_{i}.jsonl"));
+        fs::write(&path, b"test")?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(i + 1))?;
+    }
+    fs::write(dir.join("frames_3.jsonl.gz"), b"duplicate")?;
+    fs::write(dir.join("other.jsonl"), b"unrelated")?;
+    assert_eq!(
+        calibration_inputs(&dir, 8)?,
         (
-            "攻击、技能与受伤",
-            s.combat.attacks > 0 || s.combat.casts > 0,
-        ),
-    ];
-    Value::Array(
-        pairs
-            .into_iter()
-            .map(|(label, seen)| json!({"label":label,"state":if seen{"已确认"}else{"待采集"}}))
-            .collect(),
-    )
+            vec![dir.join("frames_2.jsonl"), dir.join("frames_3.jsonl")],
+            8
+        )
+    );
+    assert_eq!(
+        calibration_inputs(&dir, 3)?,
+        (vec![dir.join("frames_3.jsonl")], 4)
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
 }
 struct Task {
     id: u64,
@@ -342,8 +463,9 @@ impl HistoryCache {
 }
 fn execute(req: &Task, cache: &HistoryCache) -> Result<Value> {
     match req.name.as_str() {
-        "compare" => compare(&cache.find(&req.input)?),
-        "share" => share(&cache.find(&req.input["id"])?, &req.input),
+        "run" => lookup(&req.input, false),
+        "compare" => compare(&resolve(cache, &req.input)?),
+        "share" => share(&resolve(cache, &req.input["id"])?, &req.input),
         "report_bug" => report(&req.input),
         "calibrate" if cfg!(feature = "internal-tools") => calibration(),
         _ => Err("未知操作".into()),
@@ -389,8 +511,10 @@ pub fn dispatch(id: u64, req: &Value) -> bool {
     };
     if !matches!(
         (req["method"].as_str(), name),
-        (Some("grind"), "history" | "compare" | "share" | "calibrate")
-            | (Some("command"), "report_bug")
+        (
+            Some("grind"),
+            "history" | "run" | "compare" | "share" | "calibrate"
+        ) | (Some("command"), "report_bug")
     ) {
         return false;
     }

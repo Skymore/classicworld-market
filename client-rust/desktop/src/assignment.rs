@@ -80,6 +80,15 @@ pub struct Session {
 }
 impl Session {
     pub fn open() -> Result<Self> {
+        #[cfg(test)]
+        if crate::sweep::simulation::active() {
+            return Ok(Self {
+                token: Arc::new("fixture".into()),
+                id: "local".into(),
+                api: crate::sweep::simulation::assignment,
+                active: None,
+            });
+        }
         let p = crate::home()?.join("member.json");
         if !p.try_exists()? {
             crate::identity::register()?;
@@ -270,6 +279,102 @@ mod tests {
         assert_eq!(b["channel"], 7);
         assert_eq!(path, EXPECTED.with_borrow(|s| *s));
         Ok(json!({"ok":true}))
+    }
+    #[test]
+    #[ignore = "real-time local lease endurance test, no game or network"]
+    fn room_lease_endurance() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        static HEARTBEATS: AtomicUsize = AtomicUsize::new(0);
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        static REVOKED: AtomicUsize = AtomicUsize::new(0);
+        static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        let seconds = std::env::var("ONEBANANA_LEASE_SECONDS")
+            .unwrap_or_else(|_| "120".into())
+            .parse::<u64>()?;
+        assert!((10..=86400).contains(&seconds));
+        let started = Instant::now();
+        let mut s = Session {
+            token: Default::default(),
+            id: "test-session".into(),
+            active: None,
+            api: |path, _, body| {
+                let b = body.unwrap();
+                assert_eq!(b["session_id"], "test-session");
+                if path == CLAIM {
+                    let n = COMPLETED.load(Ordering::Acquire);
+                    return Ok(
+                        json!({"assignment":{"room":1+n%20,"lease_id":"local-only","round_id":n.to_string(),"ttl_seconds":30}}),
+                    );
+                }
+                assert_eq!(b["lease_id"], "local-only");
+                assert!((1..=40).contains(&b["channel"].as_u64().unwrap()));
+                match path {
+                    BEAT => {
+                        let n = HEARTBEATS.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n.is_multiple_of(37) {
+                            REVOKED.fetch_add(1, Ordering::AcqRel);
+                            return Err("HTTP 409".into());
+                        }
+                        if n.is_multiple_of(13) {
+                            DROPPED.fetch_add(1, Ordering::AcqRel);
+                            return Err("transient".into());
+                        }
+                    }
+                    DONE => {
+                        COMPLETED.fetch_add(1, Ordering::AcqRel);
+                    }
+                    RELEASE => {
+                        RELEASED.fetch_add(1, Ordering::AcqRel);
+                    }
+                    _ => panic!("unexpected API"),
+                }
+                Ok(json!({"ok":true,"ttl_seconds":30}))
+            },
+        };
+        let mut saved = None;
+        let mut pauses = 0;
+        let mut lost = 0;
+        let mut next = 60;
+        let mut phase = 0;
+        while started.elapsed().as_secs() < seconds {
+            let mut t = s.claim(saved.take(), &mut |_| true)?;
+            assert_eq!(
+                usize::from(t.room),
+                1 + COMPLETED.load(Ordering::Acquire) % 20
+            );
+            let at = Instant::now();
+            loop {
+                let elapsed = started.elapsed().as_secs();
+                if elapsed >= next || elapsed >= seconds {
+                    eprintln!("lease elapsed={elapsed} beats={} dropped={} lost={lost} pauses={pauses} completed={} released={}",HEARTBEATS.load(Ordering::Acquire),DROPPED.load(Ordering::Acquire),COMPLETED.load(Ordering::Acquire),RELEASED.load(Ordering::Acquire));
+                    next += 60;
+                }
+                if check().is_err() {
+                    assert!(s.finish(true).is_err());
+                    lost += 1;
+                    saved = Some(t);
+                    break;
+                }
+                if elapsed >= seconds || at.elapsed().as_secs() >= 65 {
+                    let complete = phase % 3 != 0 && elapsed < seconds;
+                    s.finish(complete)?;
+                    if !complete {
+                        pauses += 1;
+                        saved = Some(t);
+                    }
+                    phase += 1;
+                    break;
+                }
+                t.channel = 1 + ((elapsed / 3) % 40) as u8;
+                s.channel(t.channel);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        assert_eq!(lost, REVOKED.load(Ordering::Acquire));
+        assert_eq!(lost + pauses, RELEASED.load(Ordering::Acquire));
+        assert!(HEARTBEATS.load(Ordering::Acquire) > 0);
+        check()
     }
     #[test]
     fn round_and_room_must_both_match() -> Result<()> {

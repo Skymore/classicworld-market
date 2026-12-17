@@ -14,12 +14,30 @@ fn crypt(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
     protect_bytes(bytes, protect, &[])
 }
 pub(crate) fn protect_bytes(bytes: &[u8], protect: bool, salt: &[u8]) -> Result<Vec<u8>> {
+    crypt_bounded(bytes, protect, salt, 4096)
+}
+
+pub(crate) const SNAPSHOT_LIMIT: usize = 2 * 1024 * 1024;
+/// Only for local state snapshots with purpose-specific entropy. This does
+/// not widen the credential, account or installed-version limits.
+pub(crate) fn protect_snapshot(bytes: &[u8], protect: bool, salt: &[u8]) -> Result<Vec<u8>> {
+    if salt.is_empty() {
+        return Err("需要恢复用途标识".into());
+    }
+    let out = crypt_bounded(bytes, protect, salt, SNAPSHOT_LIMIT)?;
+    if out.len() > SNAPSHOT_LIMIT {
+        return Err("恢复信息超限".into());
+    }
+    Ok(out)
+}
+
+fn crypt_bounded(bytes: &[u8], protect: bool, salt: &[u8], limit: usize) -> Result<Vec<u8>> {
     let extra = CRYPT_INTEGER_BLOB {
         cbData: salt.len() as u32,
         pbData: salt.as_ptr().cast_mut(),
     };
     let entropy = if salt.is_empty() { null() } else { &extra };
-    if bytes.is_empty() || bytes.len() > 4096 {
+    if bytes.is_empty() || bytes.len() > limit {
         return Err("身份数据长度无效".into());
     }
     let input = CRYPT_INTEGER_BLOB {

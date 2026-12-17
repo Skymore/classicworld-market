@@ -410,13 +410,18 @@ mod probe {
         let mut report = json!({"ipv4":v4,"ipv6":v6,"loopback":loopback,"failed_binds":src.failed,"last_error":src.last_error,"cases":rows,"capture_pass":ok});
         report["loopback6_bindings"] = alternatives;
         report["monitor_error"] = json!(monitor.as_ref().err());
-        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-site")) {
+        let mode = std::env::args().nth(1);
+        if mode.as_deref() == Some("--check-site") {
             for (key, v6) in [("site_tcp", false), ("site_tcp6", true)] {
                 report[key] = match official(&mut src, mon, v6) {
                     Ok(row) => row,
                     Err(e) => json!({"connected":false,"error":e.raw_os_error()}),
                 };
             }
+        }
+        // Elevated loopback-only checks can return aggregate results to the
+        // unelevated launcher without connecting to the public website.
+        if matches!(mode.as_deref(), Some("--check-site" | "--check-local")) {
             let path = std::env::current_exe()?.with_extension("result.json");
             std::fs::File::create_new(path)?.write_all(report.to_string().as_bytes())?;
         }

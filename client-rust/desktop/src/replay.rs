@@ -19,6 +19,7 @@ struct Row<'a> {
     i: Option<u16>,
     n: Option<usize>,
     a: Option<&'a str>,
+    previous: Option<&'a str>,
 }
 // Fast path only for the canonical server records emitted by the old
 // JSONL recorder. No general-purpose JSON shortcuts: any different spacing,
@@ -83,6 +84,7 @@ fn recorded_server<'a>(line: &'a [u8], out: &mut Vec<u8>) -> Option<Row<'a>> {
         c: None,
         i: None,
         a: None,
+        previous: None,
     })
 }
 #[test]
@@ -251,7 +253,10 @@ fn local_chart_and_totals_parity() -> Result<()> {
         assert_eq!(row["exp"], b.net_exp());
         assert_eq!(row["mesos"], b.mesos);
         assert_eq!(row["kills"], b.kills);
-        assert_eq!(row["active_seconds"], b.active);
+        // Tracker.summary rounds seconds for the UI. The full-precision
+        // accounting clock must still agree between both replay paths.
+        assert_eq!(a.active.to_bits(), b.active.to_bits());
+        assert_eq!(row["active_seconds"], b.active.round_ties_even());
         assert_eq!(a.loot, b.loot);
         assert_eq!(a.consumption, b.consumption);
         assert_eq!(a.pet_uses, b.pet_uses);
@@ -268,9 +273,19 @@ pub fn run_files(
     paths: &[std::path::PathBuf],
     stats: &mut Stats,
     progress: &mut impl FnMut(String) -> bool,
+    index: Option<&mut crate::repair::Index>,
+) -> Result<()> {
+    run_observed(paths, stats, progress, index, |_, _, _| Ok(()))
+}
+fn run_observed(
+    paths: &[std::path::PathBuf],
+    stats: &mut Stats,
+    progress: &mut impl FnMut(String) -> bool,
     mut index: Option<&mut crate::repair::Index>,
+    mut observe: impl FnMut(&Stats, &Sessions, f64) -> Result<()>,
 ) -> Result<()> {
     let mut states = Sessions::default();
+    let mut restarting = HashMap::<String, (crate::live::resume::Role, bool)>::new();
     stats.ledgers.clear();
     let mut last = 0.;
     let mut tick = 0.;
@@ -342,7 +357,51 @@ pub fn run_files(
             }
             last = r.t;
             if let Some(a) = r.a {
-                stats.control(a, r.t);
+                if a == "restart" {
+                    // Only a successfully resumed update emits this boundary.
+                    // Preserve verified identities, not stale bags, keys,
+                    // parties, anonymous streams or transient character state.
+                    restarting.clear();
+                    for (name, slot) in &states.names {
+                        if let Some(role) =
+                            crate::live::resume::Role::snapshot(&states.slots[*slot].1, stats)
+                        {
+                            restarting.insert(name.clone(), (role, true));
+                        }
+                    }
+                    states = Sessions::default();
+                    let pending = crate::grind_restart::Resume::prepare(stats, r.t, 0);
+                    stats.control("end", r.t);
+                    stats.ledgers.clear();
+                    if let Some(open) = pending {
+                        let _ = open.restore(stats, r.t);
+                        // The live DPAPI snapshot excludes per-stream carry.
+                        for ledger in stats.ledgers.values_mut() {
+                            ledger.carry = Default::default();
+                        }
+                    }
+                } else if a == "resume_gap" {
+                    if let (Some(name), Some(previous)) = (r.s, r.previous) {
+                        if !name.is_empty()
+                            && name.len() <= 128
+                            && !states.names.contains_key(name)
+                            && !restarting.contains_key(name)
+                        {
+                            if let Some((role, _)) = restarting.remove(previous) {
+                                restarting.insert(name.to_owned(), (role, false));
+                            }
+                        }
+                    }
+                } else if a == "disconnect" {
+                    // Only the scoped marker emitted by Recorder::disconnect.
+                    // Missing/evicted sessions must not create a replacement.
+                    if let Some(&slot) = r.s.and_then(|name| states.names.get(name)) {
+                        let state = std::mem::take(&mut states.slots[slot].1);
+                        stats.disconnect(&state, r.t);
+                    }
+                } else {
+                    stats.control(a, r.t);
+                }
                 stats.commands += 1;
                 continue;
             }
@@ -367,7 +426,9 @@ pub fn run_files(
                 stats.tick(r.t);
                 tick = r.t;
             }
+            observe(stats, &states, r.t)?;
             let st = states.state(name, r.t);
+            st.assist.last_frame = r.t;
             let s = &mut *stats;
             let version = r.n.unwrap_or_default();
             let mut prior = None;
@@ -375,12 +436,20 @@ pub fn run_files(
                 st.client(
                     s,
                     r.t,
-                    r.i.map(|v| business::normalize(v, r.t, version, true)),
+                    st.replay_action(&d, r.i.map(|v| business::normalize(v, r.t, version, true))),
                     &d,
                 );
             } else {
                 let op = business::normalize(short(&d, 0), r.t, version, false);
                 d[..2].copy_from_slice(&op.to_le_bytes());
+                if !restarting.is_empty() {
+                    if let Some((role, continuous)) = restarting.remove(name) {
+                        role.apply(st, s, r.t, &d, continuous);
+                    }
+                }
+                if op == 0x32 {
+                    st.replay_table(&d, r.t);
+                }
                 if let Some(ix) = &mut index {
                     if op == 0x7e {
                         prior = Some((st.level, st.experience, st.balance));
@@ -419,5 +488,114 @@ pub fn run_files(
     }
     stats.control("end", last);
     stats.runs.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(())
+}
+
+// A wall-clock replay of an uninterrupted, opt-in private file list. The
+// baseline uses identical packet times without a UI or recovery worker.
+#[cfg(test)]
+#[test]
+#[ignore = "needs a local contiguous CW_REPLAY_SAMPLES list and real elapsed time"]
+fn paced_desktop_replay() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let manifest = std::env::var_os("CW_REPLAY_SAMPLES").ok_or("CW_REPLAY_SAMPLES missing")?;
+    let files: Vec<std::path::PathBuf> = serde_json::from_reader(File::open(manifest)?)?;
+    let dir = std::env::temp_dir().join(crate::account::random()?);
+    let mut recovery = crate::history::Recovery::new(&dir, &dir.join("statistics"));
+    let mut reference = Stats::configured();
+    std::sync::Arc::make_mut(&mut reference.rules).upload = false;
+    reference.saved_clock = true;
+    let mut paced = reference.clone();
+    assert!(!recovery.attach(&mut paced, crate::now())?);
+    run_files(&files, &mut reference, &mut |_| true, None)?;
+    assert!(reference.frames > 0);
+    eprintln!("market shops={} rows={}", reference.shops, reference.rows);
+    eprintln!(
+        "baseline frames={} client={} runs={} rejected={}",
+        reference.frames,
+        reference.client,
+        reference.runs.len(),
+        reference.rejected
+    );
+    let mut first = None;
+    let mut next = 0.;
+    let mut check = 0.;
+    let mut views = 0;
+    let book = crate::prices::Book::load();
+    let started = Instant::now();
+    run_observed(
+        &files,
+        &mut paced,
+        &mut |_| true,
+        None,
+        |stats, states, t| {
+            if t < next {
+                return Ok(());
+            }
+            let elapsed = t - *first.get_or_insert(t);
+            next = t + 0.5;
+            if let Some(wait) = Duration::from_secs_f64(elapsed).checked_sub(started.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            crate::desktop::publish(stats, &book, t, states.slots.iter().map(|(_, s)| s));
+            let live = crate::desktop::grind_live().ok_or("missing live state")?;
+            assert_eq!(live["frames"].as_u64(), Some(stats.frames));
+            assert!(live["runs"].is_array());
+            views += 1;
+            recovery.poll(Instant::now(), stats, t);
+            assert_eq!(recovery.errors(), 0);
+            if elapsed >= check {
+                eprintln!(
+                    "elapsed={} frames={} client={} views={} completed={} errors={}",
+                    started.elapsed().as_secs(),
+                    stats.frames,
+                    stats.client,
+                    views,
+                    stats.runs.len(),
+                    recovery.errors()
+                );
+                check = elapsed + 300.;
+            }
+            Ok(())
+        },
+    )?;
+    recovery.flush(&paced)?;
+    let path = crate::history::save(&dir, &paced, &[])?;
+    assert_eq!(recovery.complete(), 0);
+    let reread = crate::history::stats(&path)?;
+    let result = |s: &Stats| {
+        serde_json::json!({
+            "frames":s.frames,"client":s.client,"rejected":s.rejected,
+            "exp":s.exp,"mesos":s.mesos,"kills":s.kills,"loot":s.loot,"used":s.consumption,
+            "shops":s.shops,"rows":s.rows,"price_sum":s.price_sum,"stock_sum":s.stock_sum,
+            "segments":s.segments,"runs":s.runs
+        })
+    };
+    let same = result(&reference) == result(&paced);
+    // Compare persistence with a JSON round-trip, including floating-point parsing.
+    let expected: Stats = serde_json::from_slice(&serde_json::to_vec(&paced)?)?;
+    let restored = result(&expected) == result(&reread)
+        && paced
+            .runs
+            .iter()
+            .zip(&reread.runs)
+            .all(|(a, b)| a.actor == b.actor && a.name == b.name)
+        && paced
+            .segments
+            .iter()
+            .zip(&reread.segments)
+            .all(|(a, b)| a.actor == b.actor && a.name == b.name);
+    eprintln!(
+        "final elapsed={} views={} frames={} client={} runs={} same={} restored={}",
+        started.elapsed().as_secs(),
+        views,
+        paced.frames,
+        paced.client,
+        paced.runs.len(),
+        same,
+        restored
+    );
+    std::fs::remove_dir_all(dir)?;
+    assert!(same && restored);
     Ok(())
 }

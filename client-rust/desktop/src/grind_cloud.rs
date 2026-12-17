@@ -52,7 +52,7 @@ const PATHS: &[&str] = &[
     "/performance/other_per_10k",
     "/performance/per_hour",
 ];
-fn write(path: &Path, v: &Value) -> Result<()> {
+pub(crate) fn write(path: &Path, v: &Value) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(path.parent().ok_or("同步目录无效")?)?;
     let tmp = path.with_extension(format!(
@@ -287,20 +287,21 @@ fn queue(dir: &Path, run: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub fn finished(s: &Stats) {
+pub fn finished(s: &Stats) -> Result<()> {
     if !s.rules.upload || !settings::current().upload || s.runs.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(login) = OWNER.lock().unwrap().clone() else {
-        return;
+        return Ok(());
     };
     let book = crate::prices::Book::load();
     for seg in &s.runs {
         let row = crate::details::row(seg, s, &book, "ended", None, seg.last);
         if let Some(run) = clean(&row, login.since) {
-            let _ = login.enqueue(&run);
+            login.enqueue(&run)?;
         }
     }
+    Ok(())
 }
 fn drain(dir: &Path, post: &mut impl FnMut(&str, Value) -> Result<Value>) -> Result<()> {
     let folder = dir.join("outbox");
@@ -521,6 +522,7 @@ mod tests {
     fn shared_fields_have_three_way_merge_and_no_input_controls() -> Result<()> {
         let mut local = Settings::default();
         local.overlay.x = Some(123);
+        local.record_frames = false;
         let mut reply = json!({"linked":true,"version":5,"value":{
             "start_events":7,"performance":{"per_hour":12.0,"future":99},
             "overlay":{"theme":"cute","x":456,"mouse_through":true},

@@ -41,6 +41,25 @@ pub struct Record {
     pub device: Device,
     pub account: Account,
 }
+// The previous collector and the replacement process can briefly read the
+// same encrypted file during upgrade. Retry only transient Windows locks.
+fn replace_locked(
+    mut replace: impl FnMut() -> std::io::Result<()>,
+    mut pause: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    for _ in 1..20 {
+        match replace() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(32 | 33)) =>
+            {
+                pause(Duration::from_millis(25))
+            }
+            result => return result,
+        }
+    }
+    replace()
+}
 impl Record {
     pub fn parse(v: Value) -> Result<Self> {
         let r: Self = serde_json::from_value(v).map_err(|_| "设备登录响应无效")?;
@@ -74,7 +93,7 @@ impl Record {
             f.write_all(&bytes)?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&temp, dir.join(FILE))?;
+            replace_locked(|| fs::rename(&temp, dir.join(FILE)), std::thread::sleep)?;
             Ok(())
         })();
         if result.is_err() {
@@ -122,6 +141,9 @@ impl Login {
             verifier: random()?,
             expiry: Instant::now() + Duration::from_secs(900),
         })
+    }
+    pub fn active(&self) -> bool {
+        Instant::now() < self.expiry
     }
     fn uri(&self) -> String {
         format!("http://{}/callback", self.host)
@@ -191,7 +213,7 @@ impl Login {
         result
     }
     pub fn poll(&self, exchange: impl FnOnce(Value) -> Result<()>) -> Result<bool> {
-        if Instant::now() >= self.expiry {
+        if !self.active() {
             return Err("登录已超时".into());
         }
         let mut socket = match self.socket.accept() {
@@ -200,16 +222,28 @@ impl Login {
             _ => return Err("登录回调不可用".into()),
         };
         let Some(value) = read_header(&mut socket).and_then(|s| self.parse(&s)) else {
-            respond(socket, false);
+            respond(socket, Callback::Failed);
             return Ok(false);
         };
-        let res = match value {
-            Some(code) if Instant::now() < self.expiry => exchange(
-                json!({"code":code,"verifier":self.verifier,"redirect_uri":self.uri(),"client_version":env!("CARGO_PKG_VERSION")}),
-            ),
-            _ => Err("已取消登录".into()),
+        if !self.active() {
+            respond(socket, Callback::Expired);
+            return Err("登录已超时".into());
+        }
+        let Some(code) = value else {
+            respond(socket, Callback::Cancelled);
+            return Err("已取消登录".into());
         };
-        respond(socket, res.is_ok());
+        let res = exchange(
+            json!({"code":code,"verifier":self.verifier,"redirect_uri":self.uri(),"client_version":env!("CARGO_PKG_VERSION")}),
+        );
+        respond(
+            socket,
+            if res.is_ok() {
+                Callback::SignedIn
+            } else {
+                Callback::Failed
+            },
+        );
         res.map(|_| true)
     }
 }
@@ -235,14 +269,21 @@ fn read_header(s: &mut TcpStream) -> Option<String> {
     }
     None
 }
-fn respond(mut s: TcpStream, ok: bool) {
+enum Callback {
+    SignedIn,
+    Cancelled,
+    Expired,
+    Failed,
+}
+fn respond(mut s: TcpStream, outcome: Callback) {
     let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-    let (status, text) = if ok {
-        ("200 OK", "已登录 OneBanana，可以关闭此页。")
-    } else {
-        ("400 Bad Request", "登录未完成，请返回 OneBanana。")
+    let (status, text) = match outcome {
+        Callback::SignedIn => ("200 OK", "已登录 OneBanana，可以关闭此页。"),
+        Callback::Cancelled => ("400 Bad Request", "已取消登录，可以关闭此页。"),
+        Callback::Expired => ("400 Bad Request", "登录已超时，请返回 OneBanana 重新登录。"),
+        Callback::Failed => ("400 Bad Request", "登录未完成，请返回 OneBanana。"),
     };
-    let _=write!(s,"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len());
+    let _=write!(s,"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len());
 }
 #[cfg(test)]
 mod tests {
@@ -280,6 +321,59 @@ mod tests {
         login.expiry = Instant::now();
         assert!(login.poll(|_| panic!()).is_err());
         Ok(())
+    }
+    #[test]
+    fn cancel_requires_matching_state_and_never_exchanges() -> Result<()> {
+        let login = Login::new()?;
+        for state in ["wrong", login.state.as_str()] {
+            let mut socket = TcpStream::connect(&login.host)?;
+            write!(
+                socket,
+                "GET /callback?error=access_denied&state={state} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                login.host
+            )?;
+            let answer = login.poll(|_| panic!("cancel must not exchange"));
+            let mut page = String::new();
+            socket.read_to_string(&mut page)?;
+            assert!(page.starts_with("HTTP/1.1 400"));
+            assert!(!page.contains(&login.state));
+            if state == login.state {
+                assert_eq!(answer.unwrap_err().to_string(), "已取消登录");
+                assert!(page.contains("已取消登录"));
+            } else {
+                assert!(!answer?);
+                assert!(!page.contains("已取消登录"));
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn sharing_violations_are_retried_for_a_bounded_time() {
+        let mut attempts = 0;
+        let mut waited = Duration::ZERO;
+        replace_locked(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| waited += d,
+        )
+        .unwrap();
+        assert_eq!(waited, Duration::from_millis(50));
+        let mut waited = Duration::ZERO;
+        assert!(replace_locked(
+            || Err(std::io::Error::from_raw_os_error(5)),
+            |d| waited += d
+        )
+        .is_err());
+        assert_eq!(waited, Duration::from_millis(475));
+        assert!(
+            replace_locked(|| Err(std::io::Error::from_raw_os_error(2)), |_| panic!()).is_err()
+        );
     }
     #[test]
     fn credential_lifecycle() -> Result<()> {
